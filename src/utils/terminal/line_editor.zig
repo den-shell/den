@@ -15,6 +15,7 @@
 const std = @import("std");
 const posix = std.posix;
 const builtin = @import("builtin");
+const zunic = @import("zunic");
 
 // Import from sibling modules
 const Terminal = @import("terminal.zig").Terminal;
@@ -2579,23 +2580,12 @@ pub const LineEditor = struct {
         self.cursor += 1;
         self.length += 1;
 
-        // Editing the middle of wrapped input needs absolute row positioning.
-        if (self.terminal_prompt_anchor and self.cursor < self.length) {
+        if (self.cursor < self.length) {
+            self.finishGraphemeAtCursor();
             try self.redrawLine();
             return;
         }
-
-        // Redraw from cursor to end
-        try self.writeBytes(self.buffer[self.cursor - 1 .. self.length]);
-
-        // Move cursor back to correct position
-        if (self.cursor < self.length) {
-            const back_count = self.length - self.cursor;
-            var i: usize = 0;
-            while (i < back_count) : (i += 1) {
-                try self.writeBytes("\x1B[D"); // ESC [ D = cursor left
-            }
-        }
+        try self.writeBytes(self.buffer[self.cursor - 1 .. self.cursor]);
 
         // Update and display suggestion only if cursor is at end and threshold met
         if (self.autosuggestions and self.cursor == self.length and self.length >= self.suggestion_min_chars) {
@@ -2623,57 +2613,13 @@ pub const LineEditor = struct {
 
     fn backspace(self: *LineEditor) !void {
         if (self.cursor == 0) return;
-
-        // Save state for undo
-        self.saveUndoState();
-
-        // Clear history search when user types
-        self.clearHistorySearch();
-
-        // Clear old suggestion from screen if present
-        if (self.suggestion != null) {
-            try self.writeBytes("\x1b[0K"); // Clear from cursor to end of line
-        }
-
-        // Delete the whole codepoint before the cursor (1-4 bytes), not one byte,
-        // so a multibyte character isn't left as a dangling continuation byte.
-        const del = self.prevCodepointLen();
-        const start = self.cursor - del;
-        var i = start;
-        while (i < self.length - del) : (i += 1) {
-            self.buffer[i] = self.buffer[i + del];
-        }
-
-        self.cursor = start;
-        self.length -= del;
-
-        // Move cursor back one display column, reprint the tail, clear, reposition.
-        try self.writeBytes("\x1B[D"); // Move cursor left one column
-        try self.writeBytes(self.buffer[self.cursor..self.length]);
-        try self.writeBytes(" "); // Clear the freed cell
-        try self.writeBytes("\x1B[K"); // Clear to end of line
-
-        // Move cursor back by display columns (codepoints) in the tail, +1 for
-        // the space printed above.
-        var back_count: usize = 1;
-        var p = self.cursor;
-        while (p < self.length) : (p += utf8SeqLen(self.buffer[p])) back_count += self.widthAt(p);
-        var j: usize = 0;
-        while (j < back_count) : (j += 1) {
-            try self.writeBytes("\x1B[D");
-        }
-
-        // Update and display suggestion only if cursor is at end and threshold met
+        try self.deleteGrapheme(self.graphemeAt(self.cursor - 1));
         if (self.autosuggestions and self.cursor == self.length and self.length >= self.suggestion_min_chars) {
-            try self.updateSuggestion();
-            try self.displaySuggestion();
+            try self.refreshSuggestionUnlessBusy();
         }
     }
 
-    /// Insert a full multibyte UTF-8 codepoint given its lead byte. The
-    /// continuation bytes are read from the terminal so the whole codepoint is
-    /// placed atomically and the cursor advances one display column — this is
-    /// what makes typing accented/CJK/emoji characters work.
+    /// Read a multibyte UTF-8 codepoint before inserting it into the buffer.
     fn insertUtf8(self: *LineEditor, lead: u8) !void {
         var bytes: [4]u8 = undefined;
         bytes[0] = lead;
@@ -2707,6 +2653,7 @@ pub const LineEditor = struct {
         for (bytes[0..got], 0..) |b, k| self.buffer[self.cursor + k] = b;
         self.cursor += got;
         self.length += got;
+        self.finishGraphemeAtCursor();
 
         // Wrap-aware repaint (positions the cursor correctly across rows).
         try self.redrawLine();
@@ -2823,6 +2770,7 @@ pub const LineEditor = struct {
         const cursor = self.length;
         self.appendLiteral(tail);
         self.cursor = cursor;
+        self.finishGraphemeAtCursor();
         try self.redrawLine();
     }
 
@@ -2857,25 +2805,21 @@ pub const LineEditor = struct {
     }
 
     fn deleteChar(self: *LineEditor) !void {
-        // Delete the whole codepoint at the cursor (1-4 bytes), not one byte.
-        const del = self.curCodepointLen();
-        if (del == 0) return;
+        if (self.cursor == self.length) return;
+        try self.deleteGrapheme(self.graphemeAt(self.cursor));
+    }
 
-        // Save state for undo
+    fn deleteGrapheme(self: *LineEditor, span: zunic.Span) !void {
         self.saveUndoState();
-
-        // Clear history search when user deletes
         self.clearHistorySearch();
+        self.clearSuggestion();
+        self.suggestion_pending = false;
 
-        // Shift the tail left by the codepoint's byte length
-        var i = self.cursor;
-        while (i < self.length - del) : (i += 1) {
-            self.buffer[i] = self.buffer[i + del];
-        }
-
-        self.length -= del;
-
-        // Wrap-aware repaint (positions the cursor correctly across rows).
+        const tail_len = self.length - span.end.value;
+        std.mem.copyForwards(u8, self.buffer[span.start.value .. span.start.value + tail_len], self.buffer[span.end.value..self.length]);
+        self.length -= span.end.value - span.start.value;
+        self.cursor = span.start.value;
+        self.finishGraphemeAtCursor();
         try self.redrawLine();
     }
 
@@ -2894,71 +2838,20 @@ pub const LineEditor = struct {
         return 1;
     }
 
-    /// Byte length of the codepoint ending just before the cursor (0 at start).
-    fn prevCodepointLen(self: *LineEditor) usize {
-        if (self.cursor == 0) return 0;
-        var i = self.cursor - 1;
-        var n: usize = 1;
-        while (i > 0 and isUtf8Continuation(self.buffer[i]) and n < 4) : (i -= 1) {
-            n += 1;
+    /// Scan from the beginning so boundaries also account for regional-indicator pairs.
+    fn graphemeAt(self: *const LineEditor, offset: usize) zunic.Span {
+        var clusters = zunic.text(self.buffer[0..self.length]).graphemes().iterator();
+        while (clusters.next()) |span| {
+            if (offset < span.end.value) return span;
         }
-        return n;
+        unreachable;
     }
 
-    /// Byte length of the codepoint at the cursor (0 at end), clamped to length.
-    fn curCodepointLen(self: *LineEditor) usize {
-        if (self.cursor >= self.length) return 0;
-        var n = utf8SeqLen(self.buffer[self.cursor]);
-        if (self.cursor + n > self.length) n = self.length - self.cursor;
-        return n;
-    }
-
-    /// Decode the codepoint at `bytes[0..]` (whose length is `len`), best-effort.
-    fn decodeCodepoint(bytes: []const u8, len: usize) u21 {
-        if (len == 0 or bytes.len == 0) return 0;
-        return switch (len) {
-            1 => bytes[0],
-            2 => (@as(u21, bytes[0] & 0x1F) << 6) | (bytes[1] & 0x3F),
-            3 => (@as(u21, bytes[0] & 0x0F) << 12) | (@as(u21, bytes[1] & 0x3F) << 6) | (bytes[2] & 0x3F),
-            4 => (@as(u21, bytes[0] & 0x07) << 18) | (@as(u21, bytes[1] & 0x3F) << 12) | (@as(u21, bytes[2] & 0x3F) << 6) | (bytes[3] & 0x3F),
-            else => bytes[0],
-        };
-    }
-
-    /// Number of terminal columns a codepoint occupies: 0 for combining marks,
-    /// 2 for East-Asian wide / emoji, 1 otherwise. Covers the common wide ranges
-    /// (it is not the full Unicode width database, but matches CJK + emoji which
-    /// is what trips up cursor math in practice).
-    fn codepointWidth(cp: u21) usize {
-        if (cp == 0) return 0;
-        // Zero-width: combining marks, ZWJ/ZWNJ, variation selectors.
-        if ((cp >= 0x0300 and cp <= 0x036F) or
-            (cp >= 0x200B and cp <= 0x200F) or
-            (cp >= 0xFE00 and cp <= 0xFE0F) or
-            (cp >= 0x1AB0 and cp <= 0x1AFF) or
-            (cp >= 0x1DC0 and cp <= 0x1DFF)) return 0;
-        // Wide (2-column) ranges: CJK, Hangul, Kana, fullwidth forms, emoji.
-        if ((cp >= 0x1100 and cp <= 0x115F) or // Hangul Jamo
-            (cp >= 0x2E80 and cp <= 0x303E) or // CJK radicals, Kangxi
-            (cp >= 0x3041 and cp <= 0x33FF) or // Hiragana..CJK symbols
-            (cp >= 0x3400 and cp <= 0x4DBF) or // CJK Ext A
-            (cp >= 0x4E00 and cp <= 0x9FFF) or // CJK Unified
-            (cp >= 0xA000 and cp <= 0xA4CF) or // Yi
-            (cp >= 0xAC00 and cp <= 0xD7A3) or // Hangul syllables
-            (cp >= 0xF900 and cp <= 0xFAFF) or // CJK compat
-            (cp >= 0xFE30 and cp <= 0xFE4F) or // CJK compat forms
-            (cp >= 0xFF00 and cp <= 0xFF60) or // Fullwidth forms
-            (cp >= 0xFFE0 and cp <= 0xFFE6) or
-            (cp >= 0x1F300 and cp <= 0x1FAFF) or // emoji & symbols
-            (cp >= 0x20000 and cp <= 0x3FFFD)) return 2; // CJK Ext B+
-        return 1;
-    }
-
-    /// Display-column width of the codepoint whose bytes start at buffer[idx].
-    fn widthAt(self: *LineEditor, idx: usize) usize {
-        const len = utf8SeqLen(self.buffer[idx]);
-        const end = @min(idx + len, self.length);
-        return codepointWidth(decodeCodepoint(self.buffer[idx..end], end - idx));
+    /// An insertion or deletion can join the text on either side of the caret.
+    fn finishGraphemeAtCursor(self: *LineEditor) void {
+        if (self.cursor == self.length) return;
+        const span = self.graphemeAt(self.cursor);
+        if (span.start.value < self.cursor) self.cursor = span.end.value;
     }
 
     /// Total display columns of buffer[from..to].
@@ -2967,29 +2860,18 @@ pub const LineEditor = struct {
     }
 
     fn textDisplayWidth(text: []const u8) usize {
-        var cols: usize = 0;
-        var p: usize = 0;
-        while (p < text.len) {
-            const len = @min(utf8SeqLen(text[p]), text.len - p);
-            cols += codepointWidth(decodeCodepoint(text[p .. p + len], len));
-            p += len;
-        }
-        return cols;
+        return zunic.text(text).width();
     }
 
     fn moveCursorLeft(self: *LineEditor) !void {
-        const n = self.prevCodepointLen();
-        if (n == 0) return;
-        self.cursor -= n;
-        // Wrap-aware repaint so the cursor can cross row boundaries (a relative
-        // \x1B[D cannot move up a row when the cursor is at column 0).
+        if (self.cursor == 0) return;
+        self.cursor = self.graphemeAt(self.cursor - 1).start.value;
         try self.redrawLine();
     }
 
     fn moveCursorRight(self: *LineEditor) !void {
-        const n = self.curCodepointLen();
-        if (n == 0) return;
-        self.cursor += n;
+        if (self.cursor == self.length) return;
+        self.cursor = self.graphemeAt(self.cursor).end.value;
         try self.redrawLine();
     }
 
@@ -4016,10 +3898,10 @@ pub const LineEditor = struct {
                 i += 1;
                 continue;
             }
-            const len = utf8SeqLen(p[i]);
-            const end = @min(i + len, p.len);
-            cols += codepointWidth(decodeCodepoint(p[i..end], end - i));
-            i = end;
+            var clusters = zunic.text(p[i..]).graphemes().measured().iterator();
+            const span = clusters.next().?;
+            cols += @as(usize, span.columns);
+            i += span.end.value;
         }
         return cols;
     }
@@ -4058,15 +3940,15 @@ pub const LineEditor = struct {
                 i += 1;
                 continue;
             }
-            const len = utf8SeqLen(p[i]);
-            const end = @min(i + len, p.len);
-            const cw = codepointWidth(decodeCodepoint(p[i..end], end - i));
+            var clusters = zunic.text(p[i..]).graphemes().measured().iterator();
+            const span = clusters.next().?;
+            const cw = @as(usize, span.columns);
             if (col + cw > w) {
                 row += 1;
                 col = 0;
             }
             col += cw;
-            i = end;
+            i += span.end.value;
         }
         return .{ .rows = row, .last_col = col };
     }
@@ -4125,6 +4007,27 @@ pub const LineEditor = struct {
         try self.writeBytes("\r\x1B[0J");
     }
 
+    const CellPosition = struct { row: usize, col: usize };
+
+    fn inputLayout(self: *const LineEditor, cols: usize, start: CellPosition) struct {
+        cursor: CellPosition,
+        end: CellPosition,
+    } {
+        var position = start;
+        var cursor: ?CellPosition = null;
+        var clusters = zunic.text(self.buffer[0..self.length]).graphemes().measured().iterator();
+        while (clusters.next()) |span| {
+            const width = @min(@as(usize, span.columns), cols);
+            if (width > 0 and position.col + width > cols) {
+                position.row += 1;
+                position.col = 0;
+            }
+            if (cursor == null and self.cursor < span.end.value) cursor = position;
+            position.col += width;
+        }
+        return .{ .cursor = cursor orelse position, .end = position };
+    }
+
     /// Wrap-aware full-line repaint. Repaints the prompt + buffer and positions
     /// the cursor at its true (row, col), correctly handling lines that wrap
     /// across multiple terminal rows AND prompts that span multiple rows (an
@@ -4135,18 +4038,12 @@ pub const LineEditor = struct {
         else |_|
             80;
 
-        // The prompt may span several rows (multi-line or wider than the
-        // terminal); the buffer continues from where it ends.
-        const layout = self.promptLayout(cols);
-        const prow = layout.rows; // rows the prompt spans below its first row
-        const pcol = layout.last_col; // column where the buffer begins
-
-        const total_tail = pcol + self.displayWidth(0, self.length);
-        const cursor_tail = pcol + self.displayWidth(0, self.cursor);
-
-        const last_row = prow + total_tail / cols;
-        const cursor_row = prow + cursor_tail / cols;
-        const cursor_col = cursor_tail % cols;
+        const prompt = self.promptLayout(cols);
+        const input = self.inputLayout(cols, .{ .row = prompt.rows, .col = prompt.last_col });
+        const wraps_at_end = input.end.col == cols;
+        const last_row = input.end.row + @intFromBool(wraps_at_end);
+        const cursor_col = input.cursor.col % cols;
+        const cursor_row = input.cursor.row + @intFromBool(input.cursor.col == cols);
 
         var buf: [32]u8 = undefined;
 
@@ -4173,7 +4070,7 @@ pub const LineEditor = struct {
         }
 
         // If content fills the last row exactly, step into the next row.
-        if (total_tail > 0 and total_tail % cols == 0) {
+        if (wraps_at_end) {
             try self.writeBytes("\r\n");
         }
 
@@ -4258,18 +4155,19 @@ pub const LineEditor = struct {
         const layout = self.promptLayout(cols);
         // Leave the final cell of the row empty: filling it puts the terminal in
         // a deferred-wrap state where the cursor's column is ambiguous.
-        const used = (layout.last_col + self.displayWidth(0, self.length)) % cols;
+        const end = self.inputLayout(cols, .{ .row = layout.rows, .col = layout.last_col }).end;
+        const used = end.col % cols;
         const room = cols - used - 1;
         if (room == 0) return;
 
-        // Take whole codepoints only, up to the columns left on this row.
+        // Take whole graphemes only, up to the columns left on this row.
         var bytes: usize = 0;
         var width: usize = 0;
-        while (bytes < sugg.len) {
-            const len = @min(utf8SeqLen(sugg[bytes]), sugg.len - bytes);
-            const w = codepointWidth(decodeCodepoint(sugg[bytes .. bytes + len], len));
+        var clusters = zunic.text(sugg).graphemes().measured().iterator();
+        while (clusters.next()) |span| {
+            const w = @as(usize, span.columns);
             if (width + w > room) break;
-            bytes += len;
+            bytes = span.end.value;
             width += w;
         }
         if (width == 0) return;
@@ -4715,6 +4613,8 @@ test "completion grid width uses terminal columns for Unicode" {
     try std.testing.expectEqual(@as(usize, 2), LineEditor.textDisplayWidth("界"));
     try std.testing.expectEqual(@as(usize, 1), LineEditor.textDisplayWidth("e\u{301}"));
     try std.testing.expectEqual(@as(usize, 2), LineEditor.textDisplayWidth("🚀"));
+    try std.testing.expectEqual(@as(usize, 5), LineEditor.textDisplayWidth("界e\u{301}👩‍💻"));
+    try std.testing.expectEqual(@as(usize, 4), LineEditor.textDisplayWidth("🇨🇦🇺🇸"));
 }
 
 test "completion word replacement preserves text after cursor" {
@@ -5623,6 +5523,27 @@ test "bracketed paste inserts the text exactly and does not submit it" {
     try std.testing.expect(s.editor.pasted);
     // What was drawn is the text itself, not a copy with `$u` doubled.
     try std.testing.expect(std.mem.indexOf(u8, s.screen.items, "$uMAIL") == null);
+}
+
+test "interactive editing moves and deletes whole graphemes" {
+    var s: Session = undefined;
+    s.init(PASTE_START ++ "a👩‍💻e\u{301}🇨🇦🇺🇸z" ++ PASTE_END ++
+        "\x1b[D\x1b[D\x1b[D\x1b[3~\x7f\x1b[D\x1b[C!\r");
+    defer s.deinit();
+    const line = try s.submit();
+    defer std.testing.allocator.free(line);
+    try std.testing.expectEqualStrings("a👩‍💻!🇺🇸z", line);
+}
+
+test "a wide grapheme wraps before the last available cell" {
+    var s: Session = undefined;
+    s.init("");
+    defer s.deinit();
+    s.editor.appendLiteral("abc界");
+    s.editor.cursor = 3;
+    const layout = s.editor.inputLayout(4, .{ .row = 0, .col = 0 });
+    try std.testing.expectEqual(LineEditor.CellPosition{ .row = 1, .col = 0 }, layout.cursor);
+    try std.testing.expectEqual(LineEditor.CellPosition{ .row = 1, .col = 2 }, layout.end);
 }
 
 test "a paste without Enter runs nothing" {

@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  ZIG_VERSION: '0.17.0-dev.2313+5b9147ed5'
+  ZIG_VERSION: '0.17.1'
 
 jobs:
   build:
@@ -90,12 +90,12 @@ jobs:
         shell: bash
         run: |
           mkdir -p dist
-          cp "zig-out/bin/${{ matrix.binary }}" dist/
+          cp "zig-out/bin/${{ matrix.binary }}" LICENSE.md dist/
           cd dist
           if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            zip "${{ matrix.artifact }}-${{ steps.version.outputs.VERSION }}.zip" "${{ matrix.binary }}"
+            zip "${{ matrix.artifact }}-${{ steps.version.outputs.VERSION }}.zip" "${{ matrix.binary }}" LICENSE.md
           else
-            tar -czf "${{ matrix.artifact }}-${{ steps.version.outputs.VERSION }}.tar.gz" "${{ matrix.binary }}"
+            tar -czf "${{ matrix.artifact }}-${{ steps.version.outputs.VERSION }}.tar.gz" "${{ matrix.binary }}" LICENSE.md
           fi
 
       - name: Upload artifact

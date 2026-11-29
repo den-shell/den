@@ -33,6 +33,8 @@ pub fn build(b: *std.Build) void {
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "version", package_version);
 
+    const unicode = b.dependency("zunic", .{ .target = target, .optimize = optimize }).module("zunic");
+
     // Create a module for our source with target
     const den_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
@@ -54,6 +56,7 @@ pub fn build(b: *std.Build) void {
     });
     compat_module.link_libc = true;
     den_module.addImport("compat", compat_module);
+    den_module.addImport("zunic", unicode);
     den_module.addImport("windows_compat", windows_compat_module);
     den_module.addOptions("build_options", build_options);
 
@@ -155,6 +158,7 @@ pub fn build(b: *std.Build) void {
         });
         release_compat_module.link_libc = true;
         release_module.addImport("compat", release_compat_module);
+        release_module.addImport("zunic", b.dependency("zunic", .{ .target = release_target, .optimize = .small }).module("zunic"));
         release_module.addImport("windows_compat", release_windows_compat_module);
         release_module.addOptions("build_options", build_options);
 
@@ -240,6 +244,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_module.addImport("compat", compat_module);
+    test_module.addImport("zunic", unicode);
     test_module.addOptions("build_options", build_options);
     const unit_tests = b.addTest(.{
         .root_module = test_module,
@@ -685,6 +690,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    terminal_test_module.addImport("zunic", unicode);
     terminal_test_module.link_libc = true;
 
     const terminal_tests = b.addTest(.{
