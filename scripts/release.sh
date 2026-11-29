@@ -68,9 +68,9 @@ for platform_config in "${PLATFORMS[@]}"; do
     # Copy binary
     cp "$binary_path" "$temp_dir/den/"
 
-    # Copy additional files if they exist
+    # Include the notice and the optional README
     [ -f "$PROJECT_ROOT/README.md" ] && cp "$PROJECT_ROOT/README.md" "$temp_dir/den/" || true
-    [ -f "$PROJECT_ROOT/LICENSE" ] && cp "$PROJECT_ROOT/LICENSE" "$temp_dir/den/" || true
+    cp "$PROJECT_ROOT/LICENSE.md" "$temp_dir/den/"
 
     # Create version file
     echo "$VERSION" > "$temp_dir/den/VERSION"
