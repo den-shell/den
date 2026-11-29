@@ -426,12 +426,12 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
 }
 
 /// Execute the CLI command
-pub fn execute(cli_args: CliArgs) !void {
+pub fn execute(cli_args: CliArgs) !u8 {
     // When --norc is set, skip config loading by passing null config_path
     // and signaling the shell to use defaults only
     const effective_config_path = if (cli_args.norc) null else cli_args.config_path;
     switch (cli_args.command) {
-        .interactive, .shell => try runInteractiveShell(cli_args.allocator, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = true }),
+        .interactive, .shell => return runInteractiveShell(cli_args.allocator, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = true }),
         .exec => try execCommand(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
         .complete => try getCompletions(cli_args.allocator, cli_args.args),
         .completion => try generateCompletion(cli_args.allocator, cli_args.args),
@@ -449,6 +449,7 @@ pub fn execute(cli_args: CliArgs) !void {
         .serve => try runSessionServer(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc),
         .connect => try runSessionClient(cli_args.args),
     }
+    return 0;
 }
 
 /// Start a distributed shell-session server. Forks a Den shell per connection.
@@ -492,8 +493,8 @@ fn runSessionServer(allocator: std.mem.Allocator, args: []const []const u8, conf
             _ = std.c.dup2(conn, 1);
             _ = std.c.dup2(conn, 2);
             _ = std.c.close(conn);
-            runInteractiveShell(allocator, config_path, norc, false, .{ .interactive = true }) catch {};
-            std.c._exit(0);
+            const exit_code = runInteractiveShell(allocator, config_path, norc, false, .{ .interactive = true }) catch 1;
+            std.c._exit(exit_code);
         } else {
             // Parent: hand the connection to the child and keep accepting.
             _ = std.c.close(conn);
@@ -521,7 +522,7 @@ fn runLspServer(allocator: std.mem.Allocator) !void {
 }
 
 /// Start interactive shell
-fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !void {
+fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
     var den_shell = if (norc)
         try shell.Shell.initNoConfig(allocator)
     else
@@ -533,6 +534,7 @@ fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, n
     if (!norc) den_shell.sourceStartupFiles(mode);
 
     try den_shell.run();
+    return @truncate(@as(u32, @bitCast(den_shell.last_exit_code)));
 }
 
 /// Execute a single command

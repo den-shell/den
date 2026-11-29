@@ -174,7 +174,7 @@ jobs:
 
           echo "=== All E2E tests passed! ==="
 
-      - name: Verify directory markers with a real terminal
+      - name: Verify directory markers and exit status with a real terminal
         run: |
           python3 - <<'PY'
           import errno
@@ -199,18 +199,21 @@ jobs:
                   os.chdir(root)
                   os.execve(den, [den, '--norc', '-i'], env)
 
+              def read_terminal():
+                  try:
+                      return os.read(terminal, 4096)
+                  except OSError as error:
+                      # Linux PTYs report EIO when the slave closes.
+                      if error.errno != errno.EIO:
+                          raise
+                      return b''
+
               def read_until(marker):
                   data = bytearray()
                   deadline = time.monotonic() + 8
                   while marker not in data and time.monotonic() < deadline:
                       if select.select([terminal], [], [], 0.1)[0]:
-                          try:
-                              chunk = os.read(terminal, 4096)
-                          except OSError as error:
-                              # Linux PTYs report EIO when the slave closes.
-                              if error.errno != errno.EIO:
-                                  raise
-                              break
+                          chunk = read_terminal()
                           if not chunk:
                               break
                           data.extend(chunk)
@@ -229,9 +232,24 @@ jobs:
                       uri = b'\x1b]7;file://' + urllib.parse.quote(str(folder)).encode() + b'\x1b\\'
                       offset = output.index(uri, offset) + len(uri)
                       offset = output.index(line, offset) + len(line)
+                  prompt_end = b'\x1b]133;B\x1b\\'
+                  if prompt_end not in data:
+                      read_until(prompt_end)
+                  os.write(terminal, b'exit 7\r')
+                  deadline = time.monotonic() + 8
+                  while time.monotonic() < deadline:
+                      reaped, status = os.waitpid(pid, os.WNOHANG)
+                      if reaped:
+                          pid = 0
+                          assert os.waitstatus_to_exitcode(status) == 7, status
+                          break
+                      if select.select([terminal], [], [], 0.1)[0]:
+                          read_terminal()
+                  else:
+                      raise AssertionError('Den did not exit after exit 7')
               finally:
                   os.close(terminal)
-                  if os.waitpid(pid, os.WNOHANG)[0] == 0:
+                  if pid and os.waitpid(pid, os.WNOHANG)[0] == 0:
                       try:
                           os.kill(pid, signal.SIGTERM)
                       except ProcessLookupError:
