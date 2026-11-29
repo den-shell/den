@@ -342,6 +342,7 @@ pub fn build(b: *std.Build) void {
     api_test_module.addImport("compat", compat_module);
     // plugins/api.zig reaches src/shell.zig, which reads its version from
     // build_options -- same reason expansion_test_module needs it below.
+    api_test_module.addImport("zunic", unicode);
     api_test_module.addOptions("build_options", build_options);
 
     const api_tests = b.addTest(.{
@@ -516,6 +517,7 @@ pub fn build(b: *std.Build) void {
     });
     expansion_test_module.addImport("compat", compat_module);
     // src/shell.zig reads the version from build_options.
+    expansion_test_module.addImport("zunic", unicode);
     expansion_test_module.addOptions("build_options", build_options);
 
     const expansion_tests = b.addTest(.{
@@ -974,6 +976,7 @@ pub fn build(b: *std.Build) void {
     });
     cli_module.addImport("compat", compat_module);
     cli_module.addImport("windows_compat", windows_compat_module);
+    cli_module.addImport("zunic", unicode);
     cli_module.addOptions("build_options", build_options);
 
     const cli_test_module = b.createModule(.{
