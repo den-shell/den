@@ -273,14 +273,15 @@ pub fn getHoverInfo(
     allocator: std.mem.Allocator,
 ) !?HoverResult {
     const line_text = getLineAt(document_text, position.line);
-    const word_range = getWordRangeAt(line_text, position.character);
+    const byte_col = utf16ToUtf8Offset(line_text, position.character);
+    const word_range = getWordRangeAt(line_text, byte_col);
     if (word_range.start == word_range.end) return null;
 
     const word = line_text[word_range.start..word_range.end];
 
     const range = Range{
-        .start = .{ .line = position.line, .character = @intCast(word_range.start) },
-        .end = .{ .line = position.line, .character = @intCast(word_range.end) },
+        .start = .{ .line = position.line, .character = utf8ToUtf16Offset(line_text, word_range.start) },
+        .end = .{ .line = position.line, .character = utf8ToUtf16Offset(line_text, word_range.end) },
     };
 
     // Check if it is a $-variable
@@ -349,11 +350,46 @@ pub fn freeHoverResult(result: HoverResult, allocator: std.mem.Allocator) void {
 
 const WordRange = struct { start: usize, end: usize };
 
-/// Find the start and end byte offsets of the word at the given column.
-fn getWordRangeAt(line: []const u8, col: u32) WordRange {
+fn utf16ToUtf8Offset(line: []const u8, utf16_col: u32) usize {
+    var i: usize = 0;
+    var units: u32 = 0;
+    while (i < line.len and units < utf16_col) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step = @min(seq_len, line.len - i);
+        const cp = if (step == seq_len)
+            (std.unicode.utf8Decode(line[i .. i + step]) catch 0xFFFD)
+        else
+            0xFFFD;
+        const code_units: u32 = if (cp >= 0x10000) 2 else 1;
+        if (units + code_units > utf16_col) break;
+        units += code_units;
+        i += step;
+    }
+    return i;
+}
+
+fn utf8ToUtf16Offset(line: []const u8, byte_offset: usize) u32 {
+    const limit = @min(byte_offset, line.len);
+    var i: usize = 0;
+    var units: u32 = 0;
+    while (i < limit) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step = @min(seq_len, limit - i);
+        const cp = if (step == seq_len)
+            (std.unicode.utf8Decode(line[i .. i + step]) catch 0xFFFD)
+        else
+            0xFFFD;
+        units += if (cp >= 0x10000) 2 else 1;
+        i += step;
+    }
+    return units;
+}
+
+/// Find the start and end byte offsets of the word at the given UTF-8 byte column.
+fn getWordRangeAt(line: []const u8, col: usize) WordRange {
     if (line.len == 0) return .{ .start = 0, .end = 0 };
 
-    const c: usize = @min(col, @as(u32, @intCast(line.len)));
+    const c: usize = @min(col, line.len);
 
     // Walk backwards to find the start of the word
     var start: usize = c;

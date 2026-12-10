@@ -74,6 +74,35 @@ pub fn freeDiagnostics(items: []Diagnostic, allocator: std.mem.Allocator) void {
 // Unmatched quotes
 // ---------------------------------------------------------------------------
 
+fn isCommentStart(text: []const u8, idx: usize) bool {
+    if (idx == 0) return true;
+    return switch (text[idx - 1]) {
+        ' ', '\t', '\n', '\r', ';', '|', '&', '(', '{' => true,
+        else => false,
+    };
+}
+
+fn utf16Step(text: []const u8, idx: usize) struct { bytes: usize, units: u32 } {
+    const b = text[idx];
+    if (b < 0x80) return .{ .bytes = 1, .units = 1 };
+    const seq_len = std.unicode.utf8ByteSequenceLength(b) catch return .{ .bytes = 1, .units = 1 };
+    if (idx + seq_len > text.len) return .{ .bytes = 1, .units = 1 };
+    const cp = std.unicode.utf8Decode(text[idx .. idx + seq_len]) catch return .{ .bytes = 1, .units = 1 };
+    return .{ .bytes = seq_len, .units = if (cp >= 0x10000) 2 else 1 };
+}
+
+fn utf8ToUtf16Col(line: []const u8, byte_offset: usize) u32 {
+    const limit = @min(byte_offset, line.len);
+    var i: usize = 0;
+    var col: u32 = 0;
+    while (i < limit) {
+        const s = utf16Step(line, i);
+        col += s.units;
+        i += @min(s.bytes, limit - i);
+    }
+    return col;
+}
+
 fn checkUnmatchedQuotes(
     text: []const u8,
     allocator: std.mem.Allocator,
@@ -87,19 +116,33 @@ fn checkUnmatchedQuotes(
     var double_quote_start = Position{ .line = 0, .character = 0 };
     var i: usize = 0;
 
-    while (i < text.len) : (i += 1) {
+    while (i < text.len) {
         const c = text[i];
 
         if (c == '\n') {
             line += 1;
             col = 0;
+            i += 1;
             continue;
         }
 
-        // Skip escaped characters inside double-quoted strings
-        if (c == '\\' and in_double_quote and i + 1 < text.len) {
-            i += 1;
-            col += 2;
+        // Skip shell comments outside quotes (e.g. `# don't warn here`)
+        if (c == '#' and !in_single_quote and !in_double_quote and isCommentStart(text, i)) {
+            while (i < text.len and text[i] != '\n') : (i += 1) {}
+            continue;
+        }
+
+        // Skip escaped characters outside single quotes (both unquoted and double-quoted)
+        if (c == '\\' and !in_single_quote and i + 1 < text.len) {
+            if (text[i + 1] == '\n') {
+                line += 1;
+                col = 0;
+                i += 2;
+            } else {
+                const next_step = utf16Step(text, i + 1);
+                col += 1 + next_step.units;
+                i += 1 + next_step.bytes;
+            }
             continue;
         }
 
@@ -110,6 +153,9 @@ fn checkUnmatchedQuotes(
                 in_single_quote = true;
                 single_quote_start = .{ .line = line, .character = col };
             }
+            col += 1;
+            i += 1;
+            continue;
         } else if (c == '"' and !in_single_quote) {
             if (in_double_quote) {
                 in_double_quote = false;
@@ -117,9 +163,14 @@ fn checkUnmatchedQuotes(
                 in_double_quote = true;
                 double_quote_start = .{ .line = line, .character = col };
             }
+            col += 1;
+            i += 1;
+            continue;
         }
 
-        col += 1;
+        const step = utf16Step(text, i);
+        col += step.units;
+        i += step.bytes;
     }
 
     if (in_single_quote) {
@@ -169,11 +220,35 @@ fn checkUnmatchedBrackets(
     var col: u32 = 0;
     var in_single_quote = false;
     var in_double_quote = false;
+    var i: usize = 0;
 
-    for (text) |c| {
+    while (i < text.len) {
+        const c = text[i];
+
         if (c == '\n') {
             line += 1;
             col = 0;
+            i += 1;
+            continue;
+        }
+
+        // Skip shell comments outside quotes
+        if (c == '#' and !in_single_quote and !in_double_quote and isCommentStart(text, i)) {
+            while (i < text.len and text[i] != '\n') : (i += 1) {}
+            continue;
+        }
+
+        // Respect backslash escapes outside single quotes
+        if (c == '\\' and !in_single_quote and i + 1 < text.len) {
+            if (text[i + 1] == '\n') {
+                line += 1;
+                col = 0;
+                i += 2;
+            } else {
+                const next_step = utf16Step(text, i + 1);
+                col += 1 + next_step.units;
+                i += 1 + next_step.bytes;
+            }
             continue;
         }
 
@@ -181,11 +256,13 @@ fn checkUnmatchedBrackets(
         if (c == '\'' and !in_double_quote) {
             in_single_quote = !in_single_quote;
             col += 1;
+            i += 1;
             continue;
         }
         if (c == '"' and !in_single_quote) {
             in_double_quote = !in_double_quote;
             col += 1;
+            i += 1;
             continue;
         }
 
@@ -229,7 +306,9 @@ fn checkUnmatchedBrackets(
             }
         }
 
-        col += 1;
+        const step = utf16Step(text, i);
+        col += step.units;
+        i += step.bytes;
     }
 
     // Any remaining openers on the stack are unmatched
@@ -291,35 +370,38 @@ fn checkUnclosedBlocks(
         if (is_newline or at_end) {
             const line_text = text[line_start..i];
             const trimmed = std.mem.trimStart(u8, line_text, " \t");
-            const first_word = firstWord(trimmed);
-            const col: u32 = @intCast(pointerDiff(trimmed, line_text));
+            // Skip full-line comments
+            if (trimmed.len > 0 and trimmed[0] != '#') {
+                const first_word = firstWord(trimmed);
+                const col: u32 = utf8ToUtf16Col(line_text, pointerDiff(trimmed, line_text));
 
-            if (std.mem.eql(u8, first_word, "if")) {
-                // Only count as block opener if not a single-line `if ... fi`
-                if (!lineContains(trimmed, "fi")) {
-                    try stack.append(allocator, .{ .kind = .if_block, .pos = .{ .line = line, .character = col } });
+                if (std.mem.eql(u8, first_word, "if")) {
+                    // Only count as block opener if not a single-line `if ... fi`
+                    if (!lineContainsKeyword(trimmed, "fi")) {
+                        try stack.append(allocator, .{ .kind = .if_block, .pos = .{ .line = line, .character = col } });
+                    }
+                } else if (std.mem.eql(u8, first_word, "for")) {
+                    if (!lineContainsKeyword(trimmed, "done")) {
+                        try stack.append(allocator, .{ .kind = .for_block, .pos = .{ .line = line, .character = col } });
+                    }
+                } else if (std.mem.eql(u8, first_word, "while") or std.mem.eql(u8, first_word, "until")) {
+                    if (!lineContainsKeyword(trimmed, "done")) {
+                        try stack.append(allocator, .{ .kind = .while_block, .pos = .{ .line = line, .character = col } });
+                    }
+                } else if (std.mem.eql(u8, first_word, "case")) {
+                    if (!lineContainsKeyword(trimmed, "esac")) {
+                        try stack.append(allocator, .{ .kind = .case_block, .pos = .{ .line = line, .character = col } });
+                    }
+                } else if (std.mem.eql(u8, first_word, "fi")) {
+                    _ = popBlockMatching(&stack, .if_block);
+                } else if (std.mem.eql(u8, first_word, "done")) {
+                    // `done` closes the most recent for or while
+                    if (popBlockMatching(&stack, .while_block) == null) {
+                        _ = popBlockMatching(&stack, .for_block);
+                    }
+                } else if (std.mem.eql(u8, first_word, "esac")) {
+                    _ = popBlockMatching(&stack, .case_block);
                 }
-            } else if (std.mem.eql(u8, first_word, "for")) {
-                if (!lineContains(trimmed, "done")) {
-                    try stack.append(allocator, .{ .kind = .for_block, .pos = .{ .line = line, .character = col } });
-                }
-            } else if (std.mem.eql(u8, first_word, "while")) {
-                if (!lineContains(trimmed, "done")) {
-                    try stack.append(allocator, .{ .kind = .while_block, .pos = .{ .line = line, .character = col } });
-                }
-            } else if (std.mem.eql(u8, first_word, "case")) {
-                if (!lineContains(trimmed, "esac")) {
-                    try stack.append(allocator, .{ .kind = .case_block, .pos = .{ .line = line, .character = col } });
-                }
-            } else if (std.mem.eql(u8, first_word, "fi")) {
-                _ = popBlockMatching(&stack, .if_block);
-            } else if (std.mem.eql(u8, first_word, "done")) {
-                // `done` closes the most recent for or while
-                if (popBlockMatching(&stack, .while_block) == null) {
-                    _ = popBlockMatching(&stack, .for_block);
-                }
-            } else if (std.mem.eql(u8, first_word, "esac")) {
-                _ = popBlockMatching(&stack, .case_block);
             }
 
             line += 1;
@@ -378,8 +460,45 @@ fn firstWord(text: []const u8) []const u8 {
     return trimmed;
 }
 
-fn lineContains(line: []const u8, keyword: []const u8) bool {
-    return std.mem.indexOf(u8, line, keyword) != null;
+/// Check whether `keyword` appears as a whole unquoted shell word (outside
+/// comments and quotes) on `line`, so substrings like `"file.txt"` never match `"fi"`.
+fn lineContainsKeyword(line: []const u8, keyword: []const u8) bool {
+    var in_single = false;
+    var in_double = false;
+    var i: usize = 0;
+    while (i < line.len) {
+        const c = line[i];
+        if (c == '\\' and !in_single and i + 1 < line.len) {
+            i += 2;
+            continue;
+        }
+        if (c == '#' and !in_single and !in_double and isCommentStart(line, i)) break;
+        if (c == '\'' and !in_double) {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if (c == '"' and !in_single) {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if (!in_single and !in_double and !isShellTokenDelim(c)) {
+            const start = i;
+            while (i < line.len and !isShellTokenDelim(line[i]) and line[i] != '\'' and line[i] != '"') : (i += 1) {}
+            if (std.mem.eql(u8, line[start..i], keyword)) return true;
+            continue;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn isShellTokenDelim(c: u8) bool {
+    return switch (c) {
+        ' ', '\t', '\r', '\n', ';', '|', '&', '(', ')', '{', '}' => true,
+        else => false,
+    };
 }
 
 fn pointerDiff(inner: []const u8, outer: []const u8) usize {
@@ -413,6 +532,24 @@ fn checkUnknownEscapes(
             continue;
         }
 
+        if (c == '#' and !in_single_quote and !in_double_quote and isCommentStart(text, i)) {
+            while (i < text.len and text[i] != '\n') : (i += 1) {}
+            continue;
+        }
+
+        if (c == '\\' and !in_single_quote and !in_double_quote and i + 1 < text.len) {
+            if (text[i + 1] == '\n') {
+                line += 1;
+                col = 0;
+                i += 2;
+            } else {
+                const ns = utf16Step(text, i + 1);
+                col += 1 + ns.units;
+                i += 1 + ns.bytes;
+            }
+            continue;
+        }
+
         if (c == '\'' and !in_double_quote) {
             in_single_quote = !in_single_quote;
             col += 1;
@@ -429,7 +566,13 @@ fn checkUnknownEscapes(
 
         if (c == '\\' and in_double_quote and i + 1 < text.len) {
             const next = text[i + 1];
-            if (next != '\n' and std.mem.indexOfScalar(u8, valid_escapes, next) == null) {
+            if (next == '\n') {
+                line += 1;
+                col = 0;
+                i += 2;
+                continue;
+            }
+            if (std.mem.indexOfScalar(u8, valid_escapes, next) == null) {
                 const msg = try std.fmt.allocPrint(allocator, "Unknown escape sequence '\\{c}'", .{next});
                 try results.append(allocator, .{
                     .range = .{
@@ -442,13 +585,15 @@ fn checkUnknownEscapes(
                     .owned = true,
                 });
             }
-            i += 2;
-            col += 2;
+            const ns = utf16Step(text, i + 1);
+            i += 1 + ns.bytes;
+            col += 1 + ns.units;
             continue;
         }
 
-        col += 1;
-        i += 1;
+        const step = utf16Step(text, i);
+        col += step.units;
+        i += step.bytes;
     }
 }
 

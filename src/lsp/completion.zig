@@ -238,8 +238,8 @@ pub fn getCompletions(
     // Extract the current line from the document
     const line_text = getLineAt(document_text, position.line);
 
-    // Get the text up to the cursor position on this line
-    const cursor_col: usize = @min(position.character, @as(u32, @intCast(line_text.len)));
+    // Convert LSP UTF-16 character offset to a valid UTF-8 byte boundary
+    const cursor_col = utf16ToUtf8Offset(line_text, position.character);
     const text_before_cursor = line_text[0..cursor_col];
 
     // Determine what kind of completion to provide based on context
@@ -316,6 +316,24 @@ pub fn freeCompletions(items: []CompletionItem, allocator: std.mem.Allocator) vo
         }
     }
     allocator.free(items);
+}
+
+fn utf16ToUtf8Offset(line: []const u8, utf16_col: u32) usize {
+    var i: usize = 0;
+    var units: u32 = 0;
+    while (i < line.len and units < utf16_col) {
+        const seq_len = std.unicode.utf8ByteSequenceLength(line[i]) catch 1;
+        const step = @min(seq_len, line.len - i);
+        const cp = if (step == seq_len)
+            (std.unicode.utf8Decode(line[i .. i + step]) catch 0xFFFD)
+        else
+            0xFFFD;
+        const code_units: u32 = if (cp >= 0x10000) 2 else 1;
+        if (units + code_units > utf16_col) break;
+        units += code_units;
+        i += step;
+    }
+    return i;
 }
 
 // ---------------------------------------------------------------------------

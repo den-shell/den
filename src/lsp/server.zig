@@ -65,17 +65,26 @@ const DocumentStore = struct {
     }
 
     fn open(self: *DocumentStore, uri: []const u8, text: []const u8) !void {
-        const uri_owned = try self.allocator.dupe(u8, uri);
-        errdefer self.allocator.free(uri_owned);
         const text_owned = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(text_owned);
-        try self.map.put(uri_owned, text_owned);
+
+        const gop = try self.map.getOrPut(uri);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+            gop.value_ptr.* = text_owned;
+        } else {
+            errdefer _ = self.map.remove(uri);
+            gop.key_ptr.* = try self.allocator.dupe(u8, uri);
+            gop.value_ptr.* = text_owned;
+        }
     }
 
     fn change(self: *DocumentStore, uri: []const u8, text: []const u8) !void {
         if (self.map.getEntry(uri)) |entry| {
+            // Allocate replacement before freeing old text so OOM never leaves a dangling pointer.
+            const new_text = try self.allocator.dupe(u8, text);
             self.allocator.free(entry.value_ptr.*);
-            entry.value_ptr.* = try self.allocator.dupe(u8, text);
+            entry.value_ptr.* = new_text;
         }
     }
 
@@ -139,6 +148,9 @@ pub const LspServer = struct {
     // Transport: read Content-Length framed JSON-RPC messages from stdin
     // ------------------------------------------------------------------
 
+    const max_content_length: usize = 16 * 1024 * 1024; // 16 MiB cap against OOM DoS
+    const max_header_line_bytes: usize = 64 * 1024;
+
     fn readMessage(self: *LspServer) ![]u8 {
         var content_length: ?usize = null;
 
@@ -152,16 +164,19 @@ pub const LspServer = struct {
                 break;
             }
 
-            // Parse "Content-Length: <number>"
-            const prefix = "Content-Length: ";
-            if (std.mem.startsWith(u8, header_line, prefix)) {
-                const value_str = header_line[prefix.len..];
-                content_length = try std.fmt.parseInt(usize, value_str, 10);
+            // Parse "Content-Length: <number>" case-insensitively
+            const prefix = "content-length:";
+            if (header_line.len >= prefix.len and std.ascii.eqlIgnoreCase(header_line[0..prefix.len], prefix)) {
+                const value_str = std.mem.trim(u8, header_line[prefix.len..], " \t");
+                const parsed_len = try std.fmt.parseInt(usize, value_str, 10);
+                if (parsed_len > max_content_length) return error.ContentTooLarge;
+                content_length = parsed_len;
             }
             // Other headers (e.g. Content-Type) are silently ignored.
         }
 
         const length = content_length orelse return error.MissingContentLength;
+        if (length > max_content_length) return error.ContentTooLarge;
 
         const body = try self.allocator.alloc(u8, length);
         errdefer self.allocator.free(body);
@@ -176,8 +191,8 @@ pub const LspServer = struct {
         return body;
     }
 
-    /// Read a single line terminated by \r\n.  Returns the line *without*
-    /// the trailing \r\n.
+    /// Read a single line terminated by \r\n or \n. Returns the line without
+    /// the trailing terminator.
     fn readLine(self: *LspServer) ![]u8 {
         var buf: std.ArrayList(u8) = .empty;
         errdefer buf.deinit(self.allocator);
@@ -186,33 +201,29 @@ pub const LspServer = struct {
             var byte_buf: [1]u8 = undefined;
             const n = readStdin(&byte_buf) catch |err| {
                 if (buf.items.len > 0) {
-                    return try self.allocator.dupe(u8, buf.items);
+                    return try buf.toOwnedSlice(self.allocator);
                 }
                 return err;
             };
             if (n == 0) {
                 if (buf.items.len > 0) {
-                    return try self.allocator.dupe(u8, buf.items);
+                    return try buf.toOwnedSlice(self.allocator);
                 }
                 return error.EndOfStream;
             }
 
             const byte = byte_buf[0];
 
-            if (byte == '\r') {
-                // Expect \n to follow
-                var skip: [1]u8 = undefined;
-                _ = readStdin(&skip) catch {};
-                const result = try self.allocator.dupe(u8, buf.items);
-                buf.deinit(self.allocator);
-                return result;
-            }
             if (byte == '\n') {
-                const result = try self.allocator.dupe(u8, buf.items);
-                buf.deinit(self.allocator);
-                return result;
+                // Strip optional preceding '\r' (handles both CRLF and LF without
+                // blindly consuming a non-'\n' byte following a bare '\r').
+                if (buf.items.len > 0 and buf.items[buf.items.len - 1] == '\r') {
+                    buf.items.len -= 1;
+                }
+                return try buf.toOwnedSlice(self.allocator);
             }
 
+            if (buf.items.len >= max_header_line_bytes) return error.HeaderLineTooLong;
             try buf.append(self.allocator, byte);
         }
     }
@@ -404,9 +415,18 @@ pub const LspServer = struct {
             return;
         };
 
+        const line_u32 = std.math.cast(u32, pos_line) orelse {
+            try self.sendResult(id, "[]");
+            return;
+        };
+        const char_u32 = std.math.cast(u32, pos_char) orelse {
+            try self.sendResult(id, "[]");
+            return;
+        };
+
         const items = try completion.getCompletions(
             doc_text,
-            .{ .line = @intCast(pos_line), .character = @intCast(pos_char) },
+            .{ .line = line_u32, .character = char_u32 },
             self.allocator,
         );
         defer completion.freeCompletions(items, self.allocator);
@@ -468,9 +488,18 @@ pub const LspServer = struct {
             return;
         };
 
+        const line_u32 = std.math.cast(u32, pos_line) orelse {
+            try self.sendResult(id, "null");
+            return;
+        };
+        const char_u32 = std.math.cast(u32, pos_char) orelse {
+            try self.sendResult(id, "null");
+            return;
+        };
+
         const hover_result = try hover.getHoverInfo(
             doc_text,
-            .{ .line = @intCast(pos_line), .character = @intCast(pos_char) },
+            .{ .line = line_u32, .character = char_u32 },
             self.allocator,
         );
 
@@ -590,7 +619,11 @@ pub const LspServer = struct {
     fn writeJsonValue(self: *LspServer, buf: *std.ArrayList(u8), value: ?std.json.Value) !void {
         if (value) |v| {
             switch (v) {
-                .integer => |n| try appendSignedInt(buf, self.allocator, @as(i32, @intCast(n))),
+                .integer => |n| {
+                    var num_buf: [32]u8 = undefined;
+                    const s = std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch "0";
+                    try buf.appendSlice(self.allocator, s);
+                },
                 .string => |s| try writeJsonString(buf, self.allocator, s),
                 .null => try buf.appendSlice(self.allocator, "null"),
                 else => try buf.appendSlice(self.allocator, "null"),
