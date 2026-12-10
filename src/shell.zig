@@ -436,9 +436,36 @@ pub const Shell = struct {
         });
     }
 
+    /// Drop setgid/setuid privileges immediately and fail closed if the OS
+    /// refuses to lower effective IDs back to real IDs.
+    pub fn dropPrivilegesIfElevated() void {
+        if (comptime builtin.os.tag == .windows) return;
+
+        const real_gid = std.c.getgid();
+        const effective_gid = std.c.getegid();
+        if (real_gid != effective_gid) {
+            IO.eprint("den: warning: running with elevated group privileges, dropping to real gid\n", .{}) catch {};
+            if (std.c.setgid(real_gid) != 0 or std.c.getegid() != real_gid) {
+                IO.eprint("den: fatal: failed to drop group privileges\n", .{}) catch {};
+                std.c._exit(1);
+            }
+        }
+
+        const real_uid = std.c.getuid();
+        const effective_uid = std.c.geteuid();
+        if (real_uid != effective_uid) {
+            IO.eprint("den: warning: running with elevated privileges, dropping to real uid\n", .{}) catch {};
+            if (std.c.setuid(real_uid) != 0 or std.c.geteuid() != real_uid) {
+                IO.eprint("den: fatal: failed to drop user privileges\n", .{}) catch {};
+                std.c._exit(1);
+            }
+        }
+    }
+
     /// Initialize shell with a custom config path
     /// If config_path is provided, it takes priority over default search paths
     pub fn initWithConfig(allocator: std.mem.Allocator, config_path: ?[]const u8) !Shell {
+        dropPrivilegesIfElevated();
         // Load configuration from files and environment variables (with source tracking)
         const config_result = config_loader.loadConfigWithPathAndSource(allocator, config_path) catch config_loader.ConfigLoadResult{
             .config = types.DenConfig{},
@@ -449,6 +476,7 @@ pub const Shell = struct {
 
     /// Internal: initialize shell with a pre-resolved config result
     fn initWithConfigResult(allocator: std.mem.Allocator, config_result: config_loader.ConfigLoadResult) !Shell {
+        dropPrivilegesIfElevated();
         const config = config_result.config;
         const config_source = config_result.source;
 
@@ -706,16 +734,6 @@ pub const Shell = struct {
             .zstyles = .{},
             .autoloads = std.StringHashMap(void).init(allocator),
         };
-
-        // Detect setuid condition and drop privileges
-        if (comptime builtin.os.tag != .windows) {
-            const real_uid = std.c.getuid();
-            const effective_uid = std.c.geteuid();
-            if (real_uid != effective_uid) {
-                IO.eprint("den: warning: running with elevated privileges, dropping to real uid\n", .{}) catch {};
-                _ = std.c.setuid(real_uid);
-            }
-        }
 
         // Detect if stdin is a TTY
         if (comptime builtin.os.tag != .windows) {
