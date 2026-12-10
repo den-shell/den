@@ -135,36 +135,47 @@ pub const Closure = struct {
         return try buf.toOwnedSlice(self.allocator);
     }
 
-    /// Convert this mutable builder closure to the lightweight `Value.Closure`
+    /// Convert this mutable builder closure to an owned `Value.Closure`
     /// representation used in the runtime value system.
-    /// The returned `Value.Closure` borrows slices from this Closure, so
-    /// this Closure must outlive the returned value (or callers must dupe).
-    pub fn toValueClosure(self: *const Closure) @import("value.zig").Value.Closure {
+    /// The returned `Value.Closure` owns all of its slices and strings and
+    /// must be freed via `Value.deinit(allocator)` (or `Value.Closure.deinit`).
+    pub fn toValueClosure(self: *const Closure) !@import("value.zig").Value.Closure {
         const Value = @import("value.zig").Value;
 
-        // Build params slice
-        const params = self.allocator.alloc(Value.Closure.Param, self.params.items.len) catch
-            return .{ .params = &.{}, .body_source = "", .captures = &.{} };
+        const params = try self.allocator.alloc(Value.Closure.Param, self.params.items.len);
+        errdefer self.allocator.free(params);
+        var params_filled: usize = 0;
+        errdefer for (params[0..params_filled]) |p| self.allocator.free(p.name);
         for (self.params.items, 0..) |name, i| {
-            params[i] = .{ .name = name };
+            params[i] = .{ .name = try self.allocator.dupe(u8, name) };
+            params_filled = i + 1;
         }
 
-        // Build captures slice
         const cap_count = self.captures.count();
-        const captures = self.allocator.alloc(Value.Closure.Capture, cap_count) catch
-            return .{ .params = params, .body_source = "", .captures = &.{} };
+        const captures = try self.allocator.alloc(Value.Closure.Capture, cap_count);
+        errdefer self.allocator.free(captures);
+        var caps_filled: usize = 0;
+        errdefer for (captures[0..caps_filled]) |c| {
+            self.allocator.free(c.name);
+            var mv = c.value;
+            mv.deinit(self.allocator);
+        };
         var it = self.captures.iterator();
         var idx: usize = 0;
         while (it.next()) |entry| {
+            const cname = try self.allocator.dupe(u8, entry.key_ptr.*);
+            errdefer self.allocator.free(cname);
+            const cval = try self.allocator.dupe(u8, entry.value_ptr.*);
             captures[idx] = .{
-                .name = entry.key_ptr.*,
-                .value = .{ .string = entry.value_ptr.* },
+                .name = cname,
+                .value = .{ .string = cval },
             };
+            caps_filled = idx + 1;
             idx += 1;
         }
 
-        // Join body into a single source string
-        const body_source = self.bodyAsString() catch "";
+        const body_source = try self.bodyAsString();
+        errdefer if (body_source.len > 0) self.allocator.free(body_source);
 
         return .{
             .params = params,
@@ -342,4 +353,22 @@ test "Closure clone" {
     try cloned.addParam("z");
     try std.testing.expectEqual(@as(usize, 3), cloned.paramCount());
     try std.testing.expectEqual(@as(usize, 2), original.paramCount());
+}
+
+test "Closure toValueClosure owns memory and frees cleanly via Value.deinit" {
+    const allocator = std.testing.allocator;
+    const Value = @import("value.zig").Value;
+
+    var c = Closure.init(allocator);
+    try c.addParam("x");
+    try c.addBodyLine("echo $x");
+    try c.addCapture("k", "v");
+
+    var v = Value{ .closure = try c.toValueClosure() };
+    // Destroy builder first to verify Value.Closure has no dangling borrows
+    c.deinit();
+
+    var v_clone = try v.clone(allocator);
+    v.deinit(allocator);
+    v_clone.deinit(allocator);
 }

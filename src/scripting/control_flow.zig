@@ -311,11 +311,17 @@ pub const ControlFlowExecutor = struct {
         self.shell.loop_depth += 1;
         defer self.shell.loop_depth -= 1;
 
-        // Expand each item (handles array variables like ${arr[@]})
-        var expanded_items = std.ArrayList([]const u8).empty;
+        // Track quote metadata per expanded item so quoted items like "*.txt"
+        // or elements of "${arr[@]}" are never subjected to pathname globbing.
+        const ExpandedItem = struct {
+            value: []const u8,
+            quoted: bool,
+        };
+
+        var expanded_items = std.ArrayList(ExpandedItem).empty;
         defer {
             for (expanded_items.items) |item| {
-                self.allocator.free(item);
+                self.allocator.free(item.value);
             }
             expanded_items.deinit(self.allocator);
         }
@@ -333,49 +339,87 @@ pub const ControlFlowExecutor = struct {
         // builtins were all invisible to it.
         var storage: cmd_exp.ExpanderStorage = .{};
         var expander = cmd_exp.makeExpander(self.shell, &storage);
+        const ifs_val = expander.environment.get("IFS") orelse " \t\n";
 
         for (loop.items) |item| {
+            // Single-quoted literal item: no variable/brace expansion, no word
+            // splitting, and no globbing.
+            if (item.len >= 2 and item[0] == '\'' and item[item.len - 1] == '\'' and
+                std.mem.indexOfScalar(u8, item[1 .. item.len - 1], '\'') == null)
+            {
+                try expanded_items.append(self.allocator, .{
+                    .value = try self.allocator.dupe(u8, item[1 .. item.len - 1]),
+                    .quoted = true,
+                });
+                continue;
+            }
+
+            const is_double_quoted = item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"';
+
             // A *quoted* `$@` reference yields one item per positional parameter,
-            // whatever text surrounds it. This used to match the literal string
-            // `"$@"`, so `"${@}"`, `"${@:2}"` and `"pre$@"` each collapsed into a
-            // single item; it shares the command-argument implementation now, so
-            // the two cannot disagree about what a field is.
-            //
-            // Only quoted. An unquoted `$@` is subject to IFS splitting, which the
-            // regular path below does -- routing it here instead kept `"a b"` as
-            // one item where the shell must break it into two.
-            if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"') {
+            // whatever text surrounds it.
+            if (is_double_quoted) {
                 const at_body = item[1 .. item.len - 1];
                 if (cmd_exp.findAtReference(at_body)) |ref| {
                     if (expansion_mod.positionalFields(&expander, ref.content) != null) {
-                        try cmd_exp.appendAtFields(self.shell, &expander, at_body, &expanded_items);
+                        var at_fields = std.ArrayList([]const u8).empty;
+                        defer {
+                            for (at_fields.items) |f| self.allocator.free(f);
+                            at_fields.deinit(self.allocator);
+                        }
+                        try cmd_exp.appendAtFields(self.shell, &expander, at_body, &at_fields);
+                        for (at_fields.items) |f| {
+                            try expanded_items.append(self.allocator, .{
+                                .value = try self.allocator.dupe(u8, f),
+                                .quoted = true,
+                            });
+                        }
                         continue;
                     }
                 }
             }
-            // Special case: "$*" or $* - all params as one string
+            // Special case: "$*" or $* - all params joined by first char of IFS (or split if unquoted)
             if (std.mem.eql(u8, item, "\"$*\"") or std.mem.eql(u8, item, "$*")) {
+                const quoted_star = item[0] == '"';
                 if (pp_count > 0) {
-                    var total: usize = 0;
-                    for (pp_slice[0..pp_count]) |p| total += p.len;
-                    total += if (pp_count > 1) pp_count - 1 else 0;
-                    const joined = try self.allocator.alloc(u8, total);
-                    var off: usize = 0;
-                    for (pp_slice[0..pp_count], 0..) |p, pi| {
-                        @memcpy(joined[off .. off + p.len], p);
-                        off += p.len;
-                        if (pi < pp_count - 1) {
-                            joined[off] = ' ';
-                            off += 1;
+                    if (quoted_star) {
+                        var buf = std.ArrayList(u8).empty;
+                        errdefer buf.deinit(self.allocator);
+                        for (pp_slice[0..pp_count], 0..) |p, pi| {
+                            if (pi > 0 and ifs_val.len > 0) {
+                                try buf.append(self.allocator, ifs_val[0]);
+                            }
+                            try buf.appendSlice(self.allocator, p);
+                        }
+                        try expanded_items.append(self.allocator, .{
+                            .value = try buf.toOwnedSlice(self.allocator),
+                            .quoted = true,
+                        });
+                    } else {
+                        for (pp_slice[0..pp_count]) |p| {
+                            if (ifs_val.len > 0 and std.mem.indexOfAny(u8, p, ifs_val) != null) {
+                                var word_iter = std.mem.tokenizeAny(u8, p, ifs_val);
+                                while (word_iter.next()) |w| {
+                                    try expanded_items.append(self.allocator, .{
+                                        .value = try self.allocator.dupe(u8, w),
+                                        .quoted = false,
+                                    });
+                                }
+                            } else {
+                                try expanded_items.append(self.allocator, .{
+                                    .value = try self.allocator.dupe(u8, p),
+                                    .quoted = false,
+                                });
+                            }
                         }
                     }
-                    try expanded_items.append(self.allocator, joined);
                 }
                 continue;
             }
-            // Check for range expression: N..M or N..<M
-            if (std.mem.indexOf(u8, item, "..")) |dot_pos| {
-                // First expand any variables in the range
+            // Check for range expression: N..M or N..<M (unquoted only)
+            if (!is_double_quoted and std.mem.indexOf(u8, item, "..") != null and
+                std.mem.indexOfScalar(u8, item, '{') == null)
+            {
                 const expanded_item = expander.expand(item) catch item;
                 defer if (expanded_item.ptr != item.ptr) self.allocator.free(expanded_item);
 
@@ -404,78 +448,205 @@ pub const ControlFlowExecutor = struct {
                             while ((step > 0 and val < stop128) or (step < 0 and val > stop128)) : (val += step) {
                                 var buf: [32]u8 = undefined;
                                 const num_str = std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @intCast(val))}) catch continue;
-                                try expanded_items.append(self.allocator, try self.allocator.dupe(u8, num_str));
+                                try expanded_items.append(self.allocator, .{
+                                    .value = try self.allocator.dupe(u8, num_str),
+                                    .quoted = true,
+                                });
                             }
                             continue;
                         } else |_| {}
                     } else |_| {}
                 }
-                // Not a valid range, fall through to regular expansion
-                _ = dot_pos;
             }
 
-            // Check if item is an array expansion (possibly quoted)
-            const arr_check = if (item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"')
-                item[1 .. item.len - 1]
-            else
-                item;
+            // Check if item is a direct array expansion: ${arr[@]}, "${arr[@]}",
+            // ${!arr[@]}, ${arr[*]}, "${arr[*]}". Expand directly from the array
+            // storage so quoted "${arr[@]}" preserves elements containing spaces
+            // without word splitting or globbing.
+            const arr_check = if (is_double_quoted) item[1 .. item.len - 1] else item;
+            if (arr_check.len >= 6 and std.mem.startsWith(u8, arr_check, "${") and arr_check[arr_check.len - 1] == '}' and
+                (std.mem.endsWith(u8, arr_check, "[@]}") or std.mem.endsWith(u8, arr_check, "[*]}")))
+            {
+                const is_at = std.mem.endsWith(u8, arr_check, "[@]}");
+                const inner = arr_check[2 .. arr_check.len - 4];
+                const is_keys = inner.len > 1 and inner[0] == '!';
+                const arr_name = if (is_keys) inner[1..] else inner;
+
+                var elem_list = std.ArrayList([]const u8).empty;
+                defer {
+                    for (elem_list.items) |e| self.allocator.free(e);
+                    elem_list.deinit(self.allocator);
+                }
+                var found_array = false;
+                if (self.shell.arrays.get(arr_name)) |arr| {
+                    found_array = true;
+                    if (is_keys) {
+                        for (arr.indices) |idx| {
+                            try elem_list.append(self.allocator, try std.fmt.allocPrint(self.allocator, "{d}", .{idx}));
+                        }
+                    } else {
+                        for (arr.values) |v| {
+                            try elem_list.append(self.allocator, try self.allocator.dupe(u8, v));
+                        }
+                    }
+                } else if (self.shell.assoc_arrays.get(arr_name)) |assoc| {
+                    found_array = true;
+                    var ait = assoc.iterator();
+                    while (ait.next()) |entry| {
+                        const s = if (is_keys) entry.key_ptr.* else entry.value_ptr.*;
+                        try elem_list.append(self.allocator, try self.allocator.dupe(u8, s));
+                    }
+                }
+
+                if (found_array) {
+                    if (is_double_quoted and !is_at) {
+                        // "${arr[*]}": single joined field with first char of IFS
+                        if (elem_list.items.len > 0) {
+                            var joined = std.ArrayList(u8).empty;
+                            errdefer joined.deinit(self.allocator);
+                            for (elem_list.items, 0..) |e, ei_idx| {
+                                if (ei_idx > 0 and ifs_val.len > 0) try joined.append(self.allocator, ifs_val[0]);
+                                try joined.appendSlice(self.allocator, e);
+                            }
+                            try expanded_items.append(self.allocator, .{
+                                .value = try joined.toOwnedSlice(self.allocator),
+                                .quoted = true,
+                            });
+                        }
+                    } else if (is_double_quoted) {
+                        // "${arr[@]}": one quoted item per element, no splitting or globbing
+                        for (elem_list.items) |e| {
+                            try expanded_items.append(self.allocator, .{
+                                .value = try self.allocator.dupe(u8, e),
+                                .quoted = true,
+                            });
+                        }
+                    } else {
+                        // Unquoted ${arr[@]} / ${arr[*]}: IFS word-split each element
+                        for (elem_list.items) |e| {
+                            if (ifs_val.len > 0) {
+                                var word_iter = std.mem.tokenizeAny(u8, e, ifs_val);
+                                while (word_iter.next()) |w| {
+                                    try expanded_items.append(self.allocator, .{
+                                        .value = try self.allocator.dupe(u8, w),
+                                        .quoted = false,
+                                    });
+                                }
+                            } else if (e.len > 0) {
+                                try expanded_items.append(self.allocator, .{
+                                    .value = try self.allocator.dupe(u8, e),
+                                    .quoted = false,
+                                });
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
             if (std.mem.indexOf(u8, arr_check, "${") != null and
                 (std.mem.indexOf(u8, arr_check, "[@]") != null or std.mem.indexOf(u8, arr_check, "[*]") != null))
             {
-                // Expand the array - result may be multiple items
+                // Complex/embedded array expansion fallback
                 const expanded = expander.expand(arr_check) catch arr_check;
                 defer if (expanded.ptr != arr_check.ptr) self.allocator.free(expanded);
 
-                // Split expanded result by spaces (word splitting)
-                var word_iter = std.mem.tokenizeAny(u8, expanded, " \t\n");
-                while (word_iter.next()) |word| {
-                    try expanded_items.append(self.allocator, try self.allocator.dupe(u8, word));
-                }
-            } else {
-                // Regular item - expand variables/command substitutions
-                const is_quoted = item.len >= 2 and item[0] == '"' and item[item.len - 1] == '"';
-
-                // For quoted items, strip the surrounding quotes before expansion
-                const expand_input = if (is_quoted) item[1 .. item.len - 1] else item;
-                const expanded = expander.expand(expand_input) catch expand_input;
-
-                // Word-split unquoted items that contain variable references
-                const has_var_ref = std.mem.indexOfScalar(u8, expand_input, '$') != null or
-                    std.mem.indexOfScalar(u8, expand_input, '`') != null;
-                const ifs_val = expander.environment.get("IFS") orelse " \t\n";
-                if (!is_quoted and has_var_ref and std.mem.indexOfAny(u8, expanded, ifs_val) != null) {
+                if (is_double_quoted) {
+                    try expanded_items.append(self.allocator, .{
+                        .value = try self.allocator.dupe(u8, expanded),
+                        .quoted = true,
+                    });
+                } else {
                     var word_iter = std.mem.tokenizeAny(u8, expanded, ifs_val);
                     while (word_iter.next()) |word| {
-                        try expanded_items.append(self.allocator, try self.allocator.dupe(u8, word));
+                        try expanded_items.append(self.allocator, .{
+                            .value = try self.allocator.dupe(u8, word),
+                            .quoted = false,
+                        });
                     }
-                    if (expanded.ptr != expand_input.ptr) self.allocator.free(expanded);
-                } else {
-                    // Try brace expansion on the result
-                    const to_expand = if (expanded.ptr != expand_input.ptr) expanded else expand_input;
-                    if (std.mem.indexOfScalar(u8, to_expand, '{') != null and std.mem.indexOf(u8, to_expand, "..") != null) {
-                        var brace_exp = BraceExpander.init(self.allocator);
-                        const brace_results = brace_exp.expand(to_expand) catch {
-                            try expanded_items.append(self.allocator, try self.allocator.dupe(u8, to_expand));
-                            if (expanded.ptr != expand_input.ptr) self.allocator.free(expanded);
-                            continue;
-                        };
+                }
+            } else {
+                // Regular item: for unquoted items with braces ({a,b,c} or {1..5}),
+                // run BraceExpander before variable/glob expansion.
+                var pre_items = std.ArrayList([]const u8).empty;
+                defer {
+                    for (pre_items.items) |pi_str| self.allocator.free(pi_str);
+                    pre_items.deinit(self.allocator);
+                }
+
+                if (!is_double_quoted and std.mem.indexOfScalar(u8, item, '{') != null and
+                    !std.mem.startsWith(u8, item, "${") and
+                    (std.mem.indexOfScalar(u8, item, ',') != null or std.mem.indexOf(u8, item, "..") != null))
+                {
+                    var brace_exp = BraceExpander.init(self.allocator);
+                    if (brace_exp.expand(item)) |brace_results| {
                         defer self.allocator.free(brace_results);
                         for (brace_results) |br| {
-                            try expanded_items.append(self.allocator, br); // already duped by BraceExpander
+                            try pre_items.append(self.allocator, br);
                         }
-                        if (expanded.ptr != expand_input.ptr) self.allocator.free(expanded);
-                    } else if (expanded.ptr != expand_input.ptr) {
-                        try expanded_items.append(self.allocator, expanded);
+                    } else |_| {
+                        try pre_items.append(self.allocator, try self.allocator.dupe(u8, item));
+                    }
+                } else {
+                    const expand_input = if (is_double_quoted) item[1 .. item.len - 1] else item;
+                    try pre_items.append(self.allocator, try self.allocator.dupe(u8, expand_input));
+                }
+
+                for (pre_items.items) |expand_input| {
+                    const expanded = expander.expand(expand_input) catch expand_input;
+                    const expanded_owned = expanded.ptr != expand_input.ptr;
+
+                    const has_var_ref = std.mem.indexOfScalar(u8, expand_input, '$') != null or
+                        std.mem.indexOfScalar(u8, expand_input, '`') != null;
+                    if (!is_double_quoted and has_var_ref and ifs_val.len > 0 and std.mem.indexOfAny(u8, expanded, ifs_val) != null) {
+                        var word_iter = std.mem.tokenizeAny(u8, expanded, ifs_val);
+                        while (word_iter.next()) |word| {
+                            try expanded_items.append(self.allocator, .{
+                                .value = try self.allocator.dupe(u8, word),
+                                .quoted = false,
+                            });
+                        }
+                        if (expanded_owned) self.allocator.free(expanded);
+                    } else if (!is_double_quoted and std.mem.indexOfScalar(u8, expanded, '{') != null and
+                        (std.mem.indexOfScalar(u8, expanded, ',') != null or std.mem.indexOf(u8, expanded, "..") != null))
+                    {
+                        // Handle brace expansion after variable expansion (e.g. {1..$n})
+                        var brace_exp = BraceExpander.init(self.allocator);
+                        if (brace_exp.expand(expanded)) |brace_results| {
+                            defer self.allocator.free(brace_results);
+                            for (brace_results) |br| {
+                                try expanded_items.append(self.allocator, .{
+                                    .value = br,
+                                    .quoted = false,
+                                });
+                            }
+                            if (expanded_owned) self.allocator.free(expanded);
+                        } else |_| {
+                            if (expanded_owned) {
+                                try expanded_items.append(self.allocator, .{ .value = expanded, .quoted = false });
+                            } else {
+                                try expanded_items.append(self.allocator, .{
+                                    .value = try self.allocator.dupe(u8, expand_input),
+                                    .quoted = false,
+                                });
+                            }
+                        }
+                    } else if (expanded_owned) {
+                        try expanded_items.append(self.allocator, .{
+                            .value = expanded,
+                            .quoted = is_double_quoted,
+                        });
                     } else {
-                        try expanded_items.append(self.allocator, try self.allocator.dupe(u8, expand_input));
+                        try expanded_items.append(self.allocator, .{
+                            .value = try self.allocator.dupe(u8, expand_input),
+                            .quoted = is_double_quoted,
+                        });
                     }
                 }
             }
         }
 
-        // Glob-expand items that contain glob characters (unquoted). The
-        // matches are owned here; items kept as they are stay owned by
-        // expanded_items, which frees them.
+        // Glob-expand ONLY unquoted items that contain glob characters.
         var glob_expanded: std.ArrayListUnmanaged([]const u8) = .empty;
         defer glob_expanded.deinit(self.allocator);
         var glob_matches: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -489,21 +660,23 @@ pub const ControlFlowExecutor = struct {
         const cwd = if (cwd_ptr) |p| std.mem.sliceTo(@as([*:0]u8, @ptrCast(p)), 0) else ".";
 
         for (expanded_items.items) |ei| {
+            if (ei.quoted) {
+                try glob_expanded.append(self.allocator, ei.value);
+                continue;
+            }
             var glob_inst = Glob.init(self.allocator);
             glob_inst.qualifiers_enabled = self.shell.config.zsh.enabled and self.shell.config.zsh.glob_qualifiers;
-            if (glob_inst.hasGlobChars(ei)) {
-                const matches = glob_inst.expand(ei, cwd) catch {
-                    try glob_expanded.append(self.allocator, ei);
+            if (glob_inst.hasGlobChars(ei.value)) {
+                const matches = glob_inst.expand(ei.value, cwd) catch {
+                    try glob_expanded.append(self.allocator, ei.value);
                     continue;
                 };
                 defer self.allocator.free(matches);
-                if (matches.len == 1 and std.mem.eql(u8, matches[0], ei)) {
+                if (matches.len == 1 and std.mem.eql(u8, matches[0], ei.value)) {
                     // No matches — keep original pattern
-                    try glob_expanded.append(self.allocator, ei);
+                    try glob_expanded.append(self.allocator, ei.value);
                     self.allocator.free(matches[0]);
                 } else {
-                    // `ei` stays in expanded_items and is freed with it; freeing
-                    // it here as well was a double free.
                     try glob_matches.ensureUnusedCapacity(self.allocator, matches.len);
                     for (matches) |m| {
                         glob_matches.appendAssumeCapacity(m);
@@ -511,26 +684,12 @@ pub const ControlFlowExecutor = struct {
                     }
                 }
             } else {
-                try glob_expanded.append(self.allocator, ei);
+                try glob_expanded.append(self.allocator, ei.value);
             }
         }
 
         for (glob_expanded.items) |item| {
-            // Set loop variable
-            const value = try self.allocator.dupe(u8, item);
-
-            // Get or put entry to avoid memory leak
-            const gop = try self.shell.environment.getOrPut(loop.variable);
-            if (gop.found_existing) {
-                // Free old value and update
-                self.allocator.free(gop.value_ptr.*);
-                gop.value_ptr.* = value;
-            } else {
-                // New key - duplicate it
-                const key = try self.allocator.dupe(u8, loop.variable);
-                gop.key_ptr.* = key;
-                gop.value_ptr.* = value;
-            }
+            try self.setLoopVariable(loop.variable, item);
 
             last_exit = self.executeBody(loop.body);
             if (self.unwinding()) return last_exit;
@@ -564,9 +723,9 @@ pub const ControlFlowExecutor = struct {
         self.shell.loop_depth += 1;
         defer self.shell.loop_depth -= 1;
 
-        // Execute initialization (if present)
+        // Execute initialization as an arithmetic expression (if present)
         if (loop.init) |init_stmt| {
-            _ = try self.executeStatement(init_stmt);
+            _ = try self.evaluateArithmeticExpression(init_stmt);
         }
 
         // Loop while condition is true
@@ -588,9 +747,9 @@ pub const ControlFlowExecutor = struct {
                 break;
             }
 
-            // Execute update (before checking continue, to match C semantics)
+            // Execute update as an arithmetic expression (before checking continue, to match C semantics)
             if (loop.update) |update| {
-                _ = try self.executeStatement(update);
+                _ = try self.evaluateArithmeticExpression(update);
             }
 
             // Handle continue (after update)
@@ -659,31 +818,13 @@ pub const ControlFlowExecutor = struct {
                 continue;
             }
 
-            // Set the variable to the selected item
+            // Set the variable to the selected item and REPLY to selection number
             const selected_item = menu.items[selection - 1];
-            const value = try self.allocator.dupe(u8, selected_item);
+            try self.setLoopVariable(menu.variable, selected_item);
 
-            const gop = try self.shell.environment.getOrPut(menu.variable);
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-                gop.value_ptr.* = value;
-            } else {
-                const key = try self.allocator.dupe(u8, menu.variable);
-                gop.key_ptr.* = key;
-                gop.value_ptr.* = value;
-            }
-
-            // Also set REPLY variable with the selection number
-            const reply_value = try std.fmt.allocPrint(self.allocator, "{d}", .{selection});
-            const reply_gop = try self.shell.environment.getOrPut("REPLY");
-            if (reply_gop.found_existing) {
-                self.allocator.free(reply_gop.value_ptr.*);
-                reply_gop.value_ptr.* = reply_value;
-            } else {
-                const reply_key = try self.allocator.dupe(u8, "REPLY");
-                reply_gop.key_ptr.* = reply_key;
-                reply_gop.value_ptr.* = reply_value;
-            }
+            var reply_buf: [32]u8 = undefined;
+            const reply_str = std.fmt.bufPrint(&reply_buf, "{d}", .{selection}) catch "0";
+            try self.setLoopVariable("REPLY", reply_str);
 
             // Execute body
             last_exit = self.executeBody(menu.body);
@@ -1020,18 +1161,78 @@ pub const ControlFlowExecutor = struct {
         return Glob.matchGlob(pattern, str);
     }
 
-    /// Execute a statement (for init/update in C-style for loops)
-    fn executeStatement(self: *ControlFlowExecutor, statement: []const u8) !i32 {
-        const trimmed = std.mem.trim(u8, statement, &std.ascii.whitespace);
+    /// Safely assign a loop/select variable (respects function-local vars and
+    /// avoids leaving uninitialized hashmap slots on OOM).
+    fn setLoopVariable(self: *ControlFlowExecutor, name: []const u8, val: []const u8) !void {
+        const value_copy = try self.allocator.dupe(u8, val);
+        errdefer self.allocator.free(value_copy);
+
+        if (self.shell.function_manager.currentFrame()) |frame| {
+            if (frame.local_vars.getPtr(name)) |existing| {
+                self.allocator.free(existing.*);
+                existing.* = value_copy;
+                return;
+            }
+        }
+
+        if (self.shell.environment.getPtr(name)) |existing| {
+            self.allocator.free(existing.*);
+            existing.* = value_copy;
+            return;
+        }
+
+        const key_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key_copy);
+        try self.shell.environment.put(key_copy, value_copy);
+    }
+
+    /// Evaluate an arithmetic expression (supporting comma-separated sub-expressions
+    /// such as `i=0, j=10` or `i++, j--`) with full shell context (local vars,
+    /// arrays, and positional parameters).
+    fn evaluateArithmeticExpression(self: *ControlFlowExecutor, expr: []const u8) !i64 {
+        const trimmed = std.mem.trim(u8, expr, &std.ascii.whitespace);
         if (trimmed.len == 0) return 0;
 
-        // Execute as a command
-        self.shell.executeCommand(trimmed) catch |err| {
-            IO.eprint("den: error executing statement: {}\n", .{err}) catch {};
-            return 1;
-        };
+        const Arithmetic = @import("../utils/arithmetic.zig").Arithmetic;
+        var arith = Arithmetic.initWithVariables(self.allocator, &self.shell.environment);
+        arith.arrays = &self.shell.arrays;
+        if (self.shell.function_manager.currentFrame()) |frame| {
+            arith.local_vars = &frame.local_vars;
+        }
+        var pp_slice: [64][]const u8 = undefined;
+        const pp = self.collectPositionalParams(&pp_slice);
+        arith.positional_params = pp;
 
-        return self.shell.last_exit_code;
+        // Split on top-level commas (outside parentheses/brackets)
+        var result: i64 = 0;
+        var start: usize = 0;
+        var paren_depth: u32 = 0;
+        var bracket_depth: u32 = 0;
+        var i: usize = 0;
+        while (i <= trimmed.len) : (i += 1) {
+            const at_end = (i == trimmed.len);
+            if (!at_end) {
+                switch (trimmed[i]) {
+                    '(' => paren_depth += 1,
+                    ')' => if (paren_depth > 0) {
+                        paren_depth -= 1;
+                    },
+                    '[' => bracket_depth += 1,
+                    ']' => if (bracket_depth > 0) {
+                        bracket_depth -= 1;
+                    },
+                    else => {},
+                }
+            }
+            if (at_end or (trimmed[i] == ',' and paren_depth == 0 and bracket_depth == 0)) {
+                const sub = std.mem.trim(u8, trimmed[start..i], &std.ascii.whitespace);
+                if (sub.len > 0) {
+                    result = arith.eval(sub) catch 0;
+                }
+                start = i + 1;
+            }
+        }
+        return result;
     }
 
     /// Evaluate arithmetic condition for C-style for loops.
@@ -1042,13 +1243,7 @@ pub const ControlFlowExecutor = struct {
         const trimmed = std.mem.trim(u8, condition, &std.ascii.whitespace);
         if (trimmed.len == 0) return true; // Empty condition is always true (bash behavior)
 
-        // Use the arithmetic evaluator to evaluate the condition as an arithmetic expression
-        const Arithmetic = @import("../utils/arithmetic.zig").Arithmetic;
-        var arith = Arithmetic.initWithVariables(self.allocator, &self.shell.environment);
-        arith.arrays = &self.shell.arrays;
-        const result = arith.eval(trimmed) catch 0;
-
-        // Non-zero result means true (continue looping), zero means false (stop)
+        const result = try self.evaluateArithmeticExpression(trimmed);
         return result != 0;
     }
 };

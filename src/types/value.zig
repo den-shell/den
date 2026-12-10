@@ -199,16 +199,20 @@ pub const Value = union(enum) {
 
         pub fn len(self: Range) usize {
             if (self.step == 0) return 0;
-            if (self.step > 0 and self.start > self.end) return 0;
-            if (self.step < 0 and self.start < self.end) return 0;
-            const diff = if (self.step > 0)
-                @as(u64, @intCast(self.end - self.start))
+            const s: i128 = self.start;
+            const e: i128 = self.end;
+            if (self.step > 0 and s > e) return 0;
+            if (self.step < 0 and s < e) return 0;
+            const diff: u128 = if (self.step > 0) @intCast(e - s) else @intCast(s - e);
+            const abs_step: u128 = @abs(self.step);
+            const count: u128 = diff / abs_step;
+            const total: u128 = if (self.inclusive)
+                count + 1
+            else if (diff % abs_step == 0)
+                count
             else
-                @as(u64, @intCast(self.start - self.end));
-            // @abs() returns u64 for i64 input, avoiding overflow on i64::MIN.
-            const abs_step: u64 = @abs(self.step);
-            const count = diff / abs_step;
-            return @intCast(if (self.inclusive) count + 1 else count);
+                count + 1;
+            return std.math.cast(usize, total) orelse std.math.maxInt(usize);
         }
     };
 
@@ -217,8 +221,10 @@ pub const Value = union(enum) {
         end: i64,
         step: i64,
         inclusive: bool,
+        exhausted: bool = false,
 
         pub fn next(self: *RangeIterator) ?i64 {
+            if (self.exhausted) return null;
             if (self.step > 0) {
                 if (self.inclusive and self.current > self.end) return null;
                 if (!self.inclusive and self.current >= self.end) return null;
@@ -229,7 +235,12 @@ pub const Value = union(enum) {
                 return null;
             }
             const val = self.current;
-            self.current += self.step;
+            const res = @addWithOverflow(self.current, self.step);
+            if (res[1] != 0) {
+                self.exhausted = true;
+            } else {
+                self.current = res[0];
+            }
             return val;
         }
     };
@@ -249,6 +260,88 @@ pub const Value = union(enum) {
             name: []const u8,
             value: Value,
         };
+
+        pub fn deinit(self: *Closure, allocator: std.mem.Allocator) void {
+            for (self.params) |param| {
+                allocator.free(param.name);
+                if (param.type_hint) |th| allocator.free(th);
+                if (param.default_value) |dv| {
+                    var mutable_dv = dv.*;
+                    mutable_dv.deinit(allocator);
+                    allocator.destroy(dv);
+                }
+            }
+            if (self.params.len > 0) allocator.free(self.params);
+            if (self.body_source.len > 0) allocator.free(self.body_source);
+            for (self.captures) |cap| {
+                allocator.free(cap.name);
+                var mutable_val = cap.value;
+                mutable_val.deinit(allocator);
+            }
+            if (self.captures.len > 0) allocator.free(self.captures);
+        }
+
+        pub fn clone(self: Closure, allocator: std.mem.Allocator) std.mem.Allocator.Error!Closure {
+            const new_params = try allocator.alloc(Param, self.params.len);
+            errdefer allocator.free(new_params);
+            var params_filled: usize = 0;
+            errdefer for (new_params[0..params_filled]) |p| {
+                allocator.free(p.name);
+                if (p.type_hint) |th| allocator.free(th);
+                if (p.default_value) |dv| {
+                    var mv = dv.*;
+                    mv.deinit(allocator);
+                    allocator.destroy(dv);
+                }
+            };
+            for (self.params, 0..) |p, i| {
+                const name = try allocator.dupe(u8, p.name);
+                errdefer allocator.free(name);
+                const th = if (p.type_hint) |t| try allocator.dupe(u8, t) else null;
+                errdefer if (th) |t| allocator.free(t);
+                var dv_ptr: ?*const Value = null;
+                if (p.default_value) |dv| {
+                    const allocated = try allocator.create(Value);
+                    errdefer allocator.destroy(allocated);
+                    allocated.* = try dv.clone(allocator);
+                    dv_ptr = allocated;
+                }
+                new_params[i] = .{
+                    .name = name,
+                    .type_hint = th,
+                    .default_value = dv_ptr,
+                };
+                params_filled = i + 1;
+            }
+
+            const new_body = if (self.body_source.len > 0)
+                try allocator.dupe(u8, self.body_source)
+            else
+                "";
+            errdefer if (new_body.len > 0) allocator.free(new_body);
+
+            const new_captures = try allocator.alloc(Capture, self.captures.len);
+            errdefer allocator.free(new_captures);
+            var caps_filled: usize = 0;
+            errdefer for (new_captures[0..caps_filled]) |c| {
+                allocator.free(c.name);
+                var mv = c.value;
+                mv.deinit(allocator);
+            };
+            for (self.captures, 0..) |c, i| {
+                const cname = try allocator.dupe(u8, c.name);
+                errdefer allocator.free(cname);
+                const cval = try c.value.clone(allocator);
+                new_captures[i] = .{ .name = cname, .value = cval };
+                caps_filled = i + 1;
+            }
+
+            return .{
+                .params = new_params,
+                .body_source = new_body,
+                .captures = new_captures,
+            };
+        }
     };
 
     pub const ErrorValue = struct {
@@ -273,8 +366,12 @@ pub const Value = union(enum) {
                 tbl.deinit(allocator);
             },
             .binary => |b| allocator.free(b),
+            .closure => |*c| {
+                var cls = c.*;
+                cls.deinit(allocator);
+            },
             .error_val => |e| allocator.free(e.message),
-            .int, .float, .bool_val, .nothing, .duration, .filesize, .date, .range, .closure => {},
+            .int, .float, .bool_val, .nothing, .duration, .filesize, .date, .range => {},
         }
     }
 
@@ -294,7 +391,7 @@ pub const Value = union(enum) {
             .date => |d| .{ .date = d },
             .range => |r| .{ .range = r },
             .binary => |b| .{ .binary = try allocator.dupe(u8, b) },
-            .closure => |c| .{ .closure = c },
+            .closure => |c| .{ .closure = try c.clone(allocator) },
             .error_val => |e| .{ .error_val = .{ .message = try allocator.dupe(u8, e.message), .code = e.code } },
         };
     }
@@ -400,10 +497,15 @@ pub const Value = union(enum) {
     pub fn asInt(self: Value) ?i64 {
         return switch (self) {
             .int => |i| i,
-            .float => |f| @intFromFloat(f),
+            .float => |f| blk: {
+                if (!std.math.isFinite(f)) break :blk null;
+                // -2^63 is exact in f64; 2^63 is exact in f64 and strictly above maxInt(i64).
+                if (f < -9223372036854775808.0 or f >= 9223372036854775808.0) break :blk null;
+                break :blk @intFromFloat(f);
+            },
             .bool_val => |b| @as(i64, if (b) 1 else 0),
             .string => |s| std.fmt.parseInt(i64, s, 10) catch null,
-            .filesize => |f| @intCast(f),
+            .filesize => |f| std.math.cast(i64, f),
             .duration => |d| d,
             else => null,
         };
@@ -447,27 +549,54 @@ pub const Value = union(enum) {
         };
     }
 
-    /// Compare two values (for sorting)
+    /// Total-order float comparison (NaN sorts after all finite/infinite values)
+    fn orderFloat(a: f64, b: f64) std.math.Order {
+        const a_nan = std.math.isNan(a);
+        const b_nan = std.math.isNan(b);
+        if (a_nan and b_nan) return .eq;
+        if (a_nan) return .gt;
+        if (b_nan) return .lt;
+        return std.math.order(a, b);
+    }
+
+    /// Compare two values (for sorting).
+    /// Provides a strict weak / total order suitable for `std.mem.sort`:
+    /// exact 64-bit integer comparison before float conversion, NaN-safe float
+    /// ordering, and deterministic tag ordering across incomparable types.
     pub fn compare(self: Value, other: Value) std.math.Order {
-        // Try numeric comparison first
-        if (self.asFloat()) |sf| {
-            if (other.asFloat()) |of| {
-                return std.math.order(sf, of);
-            }
-        }
-        // Fall back to string comparison
         const self_tag = std.meta.activeTag(self);
         const other_tag = std.meta.activeTag(other);
-        if (self_tag != other_tag) return .eq;
-        return switch (self) {
-            .string => |s| std.mem.order(u8, s, other.string),
-            .int => |i| std.math.order(i, other.int),
-            .float => |f| std.math.order(f, other.float),
-            .duration => |d| std.math.order(d, other.duration),
-            .filesize => |f| std.math.order(f, other.filesize),
-            .date => |d| std.math.order(d, other.date),
-            else => .eq,
+
+        // Exact same-type comparisons first so 64-bit ints > 2^53 do not lose precision
+        if (self_tag == other_tag) {
+            return switch (self) {
+                .int => |i| std.math.order(i, other.int),
+                .float => |f| orderFloat(f, other.float),
+                .string => |s| std.mem.order(u8, s, other.string),
+                .bool_val => |b| std.math.order(@intFromBool(b), @intFromBool(other.bool_val)),
+                .duration => |d| std.math.order(d, other.duration),
+                .filesize => |f| std.math.order(f, other.filesize),
+                .date => |d| std.math.order(d, other.date),
+                else => .eq,
+            };
+        }
+
+        // Cross-type numeric comparison (only for genuinely numeric variants)
+        const self_num: ?f64 = switch (self) {
+            .int => |i| @floatFromInt(i),
+            .float => |f| f,
+            else => null,
         };
+        const other_num: ?f64 = switch (other) {
+            .int => |i| @floatFromInt(i),
+            .float => |f| f,
+            else => null,
+        };
+        if (self_num != null and other_num != null) {
+            return orderFloat(self_num.?, other_num.?);
+        }
+
+        return std.math.order(@intFromEnum(self_tag), @intFromEnum(other_tag));
     }
 
     /// Create a Value from a Variable (bridge)
@@ -476,8 +605,12 @@ pub const Value = union(enum) {
             .string => |s| .{ .string = try allocator.dupe(u8, s) },
             .array => |arr| blk: {
                 const items = try allocator.alloc(Value, arr.len);
+                errdefer allocator.free(items);
+                var filled: usize = 0;
+                errdefer for (items[0..filled]) |*it| it.deinit(allocator);
                 for (arr, 0..) |item, i| {
                     items[i] = .{ .string = try allocator.dupe(u8, item) };
+                    filled = i + 1;
                 }
                 break :blk .{ .list = .{ .items = items } };
             },
@@ -486,12 +619,20 @@ pub const Value = union(enum) {
                 var it = map.iterator();
                 while (it.next()) |_| count += 1;
                 const keys = try allocator.alloc([]const u8, count);
+                errdefer allocator.free(keys);
                 const values = try allocator.alloc(Value, count);
+                errdefer allocator.free(values);
+                var keys_filled: usize = 0;
+                errdefer for (keys[0..keys_filled]) |k| allocator.free(k);
+                var vals_filled: usize = 0;
+                errdefer for (values[0..vals_filled]) |*val| val.deinit(allocator);
                 it = map.iterator();
                 var i: usize = 0;
                 while (it.next()) |entry| {
                     keys[i] = try allocator.dupe(u8, entry.key_ptr.*);
+                    keys_filled = i + 1;
                     values[i] = .{ .string = try allocator.dupe(u8, entry.value_ptr.*) };
+                    vals_filled = i + 1;
                     i += 1;
                 }
                 break :blk .{ .record = .{ .keys = keys, .values = values } };
@@ -510,8 +651,12 @@ pub const Value = union(enum) {
             .nothing => Variable{ .string = try allocator.dupe(u8, "") },
             .list => |l| blk: {
                 const arr = try allocator.alloc([]const u8, l.items.len);
+                errdefer allocator.free(arr);
+                var filled: usize = 0;
+                errdefer for (arr[0..filled]) |s| allocator.free(s);
                 for (l.items, 0..) |item, idx| {
                     arr[idx] = try item.asString(allocator);
+                    filled = idx + 1;
                 }
                 break :blk Variable{ .array = arr };
             },
@@ -546,39 +691,42 @@ fn formatFilesize(bytes: u64, allocator: std.mem.Allocator) ![]const u8 {
 /// Parse a duration string like "5sec", "10min", "2hr"
 pub fn parseDuration(s: []const u8) ?i64 {
     const suffixes = [_]struct { suffix: []const u8, multiplier: i64 }{
+        .{ .suffix = "sec", .multiplier = 1_000_000_000 },
+        .{ .suffix = "min", .multiplier = 60_000_000_000 },
+        .{ .suffix = "day", .multiplier = 86_400_000_000_000 },
         .{ .suffix = "ns", .multiplier = 1 },
         .{ .suffix = "us", .multiplier = 1_000 },
         .{ .suffix = "ms", .multiplier = 1_000_000 },
-        .{ .suffix = "sec", .multiplier = 1_000_000_000 },
-        .{ .suffix = "min", .multiplier = 60_000_000_000 },
         .{ .suffix = "hr", .multiplier = 3_600_000_000_000 },
-        .{ .suffix = "day", .multiplier = 86_400_000_000_000 },
         .{ .suffix = "wk", .multiplier = 604_800_000_000_000 },
     };
     for (suffixes) |entry| {
-        if (std.mem.endsWith(u8, s, entry.suffix)) {
+        if (s.len > entry.suffix.len and std.mem.endsWith(u8, s, entry.suffix)) {
             const num_str = s[0 .. s.len - entry.suffix.len];
-            const num = std.fmt.parseInt(i64, num_str, 10) catch return null;
-            return num * entry.multiplier;
+            const num = std.fmt.parseInt(i64, num_str, 10) catch continue;
+            return std.math.mul(i64, num, entry.multiplier) catch return null;
         }
     }
     return null;
 }
 
-/// Parse a filesize string like "10kb", "5mb", "1gb"
+/// Parse a filesize string like "10kb", "5mb", "1gb", "2kib"
 pub fn parseFilesize(s: []const u8) ?u64 {
+    // Longest suffixes MUST be checked before shorter suffixes ("b" last),
+    // otherwise "10kb" matches "b" first and fails to parse "10k".
     const suffixes = [_]struct { suffix: []const u8, multiplier: u64 }{
-        .{ .suffix = "b", .multiplier = 1 },
+        .{ .suffix = "kib", .multiplier = 1024 },
+        .{ .suffix = "mib", .multiplier = 1024 * 1024 },
+        .{ .suffix = "gib", .multiplier = 1024 * 1024 * 1024 },
+        .{ .suffix = "tib", .multiplier = 1024 * 1024 * 1024 * 1024 },
+        .{ .suffix = "pib", .multiplier = 1024 * 1024 * 1024 * 1024 * 1024 },
         .{ .suffix = "kb", .multiplier = 1024 },
         .{ .suffix = "mb", .multiplier = 1024 * 1024 },
         .{ .suffix = "gb", .multiplier = 1024 * 1024 * 1024 },
         .{ .suffix = "tb", .multiplier = 1024 * 1024 * 1024 * 1024 },
         .{ .suffix = "pb", .multiplier = 1024 * 1024 * 1024 * 1024 * 1024 },
-        .{ .suffix = "kib", .multiplier = 1024 },
-        .{ .suffix = "mib", .multiplier = 1024 * 1024 },
-        .{ .suffix = "gib", .multiplier = 1024 * 1024 * 1024 },
+        .{ .suffix = "b", .multiplier = 1 },
     };
-    // Case-insensitive comparison done per-character below
     for (suffixes) |entry| {
         if (s.len > entry.suffix.len) {
             const suffix_start = s.len - entry.suffix.len;
@@ -591,8 +739,8 @@ pub fn parseFilesize(s: []const u8) ?u64 {
             }
             if (match) {
                 const num_str = s[0..suffix_start];
-                const num = std.fmt.parseInt(u64, num_str, 10) catch return null;
-                return num * entry.multiplier;
+                const num = std.fmt.parseInt(u64, num_str, 10) catch continue;
+                return std.math.mul(u64, num, entry.multiplier) catch return null;
             }
         }
     }
@@ -705,4 +853,41 @@ test "formatDuration units" {
     const ms = try formatDuration(500_000_000, allocator);
     defer allocator.free(ms);
     try std.testing.expectEqualStrings("500ms", ms);
+}
+
+test "parseFilesize handles multi-char suffixes and overflow" {
+    try std.testing.expectEqual(@as(?u64, 512), parseFilesize("512b"));
+    try std.testing.expectEqual(@as(?u64, 10 * 1024), parseFilesize("10kb"));
+    try std.testing.expectEqual(@as(?u64, 10 * 1024), parseFilesize("10KB"));
+    try std.testing.expectEqual(@as(?u64, 2 * 1024), parseFilesize("2kib"));
+    try std.testing.expectEqual(@as(?u64, 5 * 1024 * 1024), parseFilesize("5mb"));
+    try std.testing.expectEqual(@as(?u64, 1024 * 1024 * 1024), parseFilesize("1gb"));
+    try std.testing.expectEqual(@as(?u64, null), parseFilesize("999999999999999999pb"));
+    try std.testing.expectEqual(@as(?i64, null), parseDuration("999999999999999wk"));
+}
+
+test "Value asInt and compare safety" {
+    try std.testing.expectEqual(@as(?i64, null), (Value{ .float = std.math.nan(f64) }).asInt());
+    try std.testing.expectEqual(@as(?i64, null), (Value{ .float = std.math.inf(f64) }).asInt());
+    try std.testing.expectEqual(@as(?i64, null), (Value{ .float = 1e30 }).asInt());
+    try std.testing.expectEqual(@as(?i64, null), (Value{ .filesize = std.math.maxInt(u64) }).asInt());
+
+    // Large 64-bit ints (> 2^53) must compare accurately, not collapse via f64
+    const big1 = Value{ .int = 9007199254740992 };
+    const big2 = Value{ .int = 9007199254740993 };
+    try std.testing.expectEqual(std.math.Order.lt, big1.compare(big2));
+
+    // NaN ordering must be total and consistent
+    const nan_v = Value{ .float = std.math.nan(f64) };
+    const one_v = Value{ .float = 1.0 };
+    try std.testing.expectEqual(std.math.Order.eq, nan_v.compare(nan_v));
+    try std.testing.expectEqual(std.math.Order.gt, nan_v.compare(one_v));
+    try std.testing.expectEqual(std.math.Order.lt, one_v.compare(nan_v));
+
+    // RangeIterator at maxInt(i64) does not overflow
+    const r = Value.Range{ .start = std.math.maxInt(i64), .end = std.math.maxInt(i64), .inclusive = true };
+    try std.testing.expectEqual(@as(usize, 1), r.len());
+    var it = r.iterator();
+    try std.testing.expectEqual(@as(?i64, std.math.maxInt(i64)), it.next());
+    try std.testing.expectEqual(@as(?i64, null), it.next());
 }
