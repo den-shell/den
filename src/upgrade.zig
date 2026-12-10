@@ -114,11 +114,35 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
     const checksums_asset = findAsset(release.assets, "checksums.txt") orelse
         return error.ReleaseChecksumsNotFound;
 
+    if (!isAllowedReleaseUrl(archive_asset.browser_download_url) or
+        !isAllowedReleaseUrl(checksums_asset.browser_download_url))
+    {
+        return error.UntrustedReleaseUrl;
+    }
+
     std.debug.print("Downloading {s}...\n", .{archive_name});
     const archive = try fetchAlloc(allocator, &client, archive_asset.browser_download_url, max_archive_bytes);
     defer allocator.free(archive);
     const checksums = try fetchAlloc(allocator, &client, checksums_asset.browser_download_url, max_checksums_bytes);
     defer allocator.free(checksums);
+
+    // If the user configured a pinned Ed25519 signing public key (64 hex chars
+    // in DEN_UPGRADE_PUBKEY), require and verify `checksums.txt.sig` before
+    // trusting the checksum manifest or executing any downloaded binary.
+    if (std.c.getenv("DEN_UPGRADE_PUBKEY")) |pubkey_c| {
+        const pubkey_hex = std.mem.span(pubkey_c);
+        if (pubkey_hex.len > 0) {
+            const sig_asset = findAsset(release.assets, "checksums.txt.sig") orelse
+                return error.ReleaseSignatureMissing;
+            if (!isAllowedReleaseUrl(sig_asset.browser_download_url))
+                return error.UntrustedReleaseUrl;
+            const sig_bytes = try fetchAlloc(allocator, &client, sig_asset.browser_download_url, 4096);
+            defer allocator.free(sig_bytes);
+            try verifyEd25519Signature(checksums, sig_bytes, pubkey_hex);
+            std.debug.print("Verified Ed25519 release signature.\n", .{});
+        }
+    }
+
     client.deinit();
     client_active = false;
 
@@ -208,30 +232,123 @@ fn findAsset(assets: []const Asset, name: []const u8) ?Asset {
     return null;
 }
 
+/// Restrict release metadata and asset downloads strictly to HTTPS on
+/// official GitHub release hosts.
+pub fn isAllowedReleaseUrl(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "https")) return false;
+    const host = uri.host orelse return false;
+    const raw_host = switch (host) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    return std.ascii.eqlIgnoreCase(raw_host, "api.github.com") or
+        std.ascii.eqlIgnoreCase(raw_host, "github.com") or
+        std.ascii.eqlIgnoreCase(raw_host, "objects.githubusercontent.com") or
+        std.ascii.eqlIgnoreCase(raw_host, "release-assets.githubusercontent.com") or
+        std.ascii.eqlIgnoreCase(raw_host, "codeload.github.com") or
+        std.ascii.endsWithIgnoreCase(raw_host, ".githubusercontent.com");
+}
+
 fn fetchAlloc(
     allocator: std.mem.Allocator,
     client: *std.http.Client,
     url: []const u8,
     max_bytes: usize,
 ) ![]u8 {
-    var body: std.Io.Writer.Allocating = .init(allocator);
-    defer body.deinit();
+    if (!isAllowedReleaseUrl(url)) return error.UntrustedReleaseUrl;
 
-    const result = try client.fetch(.{
-        .location = .{ .url = url },
-        .response_writer = &body.writer,
-        .headers = .{
-            .user_agent = .{ .override = "den-updater" },
-            .accept_encoding = .{ .override = "gzip, deflate" },
-        },
-        .extra_headers = &.{
-            .{ .name = "Accept", .value = "application/vnd.github+json" },
-            .{ .name = "X-GitHub-Api-Version", .value = "2022-11-28" },
-        },
-    });
-    if (result.status != .ok) return error.GitHubRequestFailed;
-    if (body.written().len > max_bytes) return error.ReleaseDownloadTooLarge;
-    return try body.toOwnedSlice();
+    var current_url = try allocator.dupe(u8, url);
+    defer allocator.free(current_url);
+
+    const max_redirects: usize = 5;
+    var redirects: usize = 0;
+
+    while (true) {
+        const uri = try std.Uri.parse(current_url);
+        var req = try client.request(.GET, uri, .{
+            .redirect_behavior = .unhandled,
+            .headers = .{
+                .user_agent = .{ .override = "den-updater" },
+                .accept_encoding = .{ .override = "gzip, deflate" },
+            },
+            .extra_headers = &.{
+                .{ .name = "Accept", .value = "application/vnd.github+json" },
+                .{ .name = "X-GitHub-Api-Version", .value = "2022-11-28" },
+            },
+            .keep_alive = false,
+        });
+        defer req.deinit();
+
+        try req.sendBodiless();
+        var response = try req.receiveHead(&.{});
+
+        if (response.head.location) |loc| {
+            const status_code = @intFromEnum(response.head.status);
+            if (status_code >= 300 and status_code < 400) {
+                if (redirects >= max_redirects) return error.TooManyRedirects;
+                if (!isAllowedReleaseUrl(loc)) return error.UntrustedReleaseUrl;
+                const next_url = try allocator.dupe(u8, loc);
+                allocator.free(current_url);
+                current_url = next_url;
+                redirects += 1;
+                continue;
+            }
+        }
+
+        if (response.head.status != .ok) return error.GitHubRequestFailed;
+        if (response.head.content_length) |cl| {
+            if (cl > max_bytes) return error.ReleaseDownloadTooLarge;
+        }
+
+        const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+            .identity => &.{},
+            .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
+            .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
+            .compress => return error.UnsupportedCompressionMethod,
+        };
+        defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
+
+        var transfer_buffer: [4096]u8 = undefined;
+        var decompress: std.http.Decompress = undefined;
+        const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+        // Enforce `max_bytes` DURING streaming so a malicious or corrupt
+        // server cannot exhaust RAM before the limit is checked.
+        var body: std.ArrayList(u8) = .empty;
+        errdefer body.deinit(allocator);
+        var chunk: [8192]u8 = undefined;
+        while (true) {
+            const n = reader.readSliceShort(&chunk) catch return error.GitHubRequestFailed;
+            if (n == 0) break;
+            if (body.items.len + n > max_bytes) return error.ReleaseDownloadTooLarge;
+            try body.appendSlice(allocator, chunk[0..n]);
+        }
+
+        return try body.toOwnedSlice(allocator);
+    }
+}
+
+pub fn verifyEd25519Signature(message: []const u8, raw_sig: []const u8, pubkey_hex: []const u8) !void {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const trimmed_pk = std.mem.trim(u8, pubkey_hex, &std.ascii.whitespace);
+    if (trimmed_pk.len != Ed25519.PublicKey.encoded_length * 2) return error.InvalidReleaseSignature;
+    var pk_bytes: [Ed25519.PublicKey.encoded_length]u8 = undefined;
+    _ = std.fmt.hexToBytes(&pk_bytes, trimmed_pk) catch return error.InvalidReleaseSignature;
+
+    var sig_bytes: [Ed25519.Signature.encoded_length]u8 = undefined;
+    const trimmed_sig = std.mem.trim(u8, raw_sig, &std.ascii.whitespace);
+    if (raw_sig.len == Ed25519.Signature.encoded_length) {
+        @memcpy(&sig_bytes, raw_sig);
+    } else if (trimmed_sig.len == Ed25519.Signature.encoded_length * 2) {
+        _ = std.fmt.hexToBytes(&sig_bytes, trimmed_sig) catch return error.InvalidReleaseSignature;
+    } else {
+        return error.InvalidReleaseSignature;
+    }
+
+    const pk = Ed25519.PublicKey.fromBytes(pk_bytes) catch return error.InvalidReleaseSignature;
+    const sig = Ed25519.Signature.fromBytes(sig_bytes);
+    sig.verify(message, pk) catch return error.InvalidReleaseSignature;
 }
 
 fn checksumForAsset(checksums: []const u8, asset_name: []const u8) ?[]const u8 {
@@ -267,20 +384,64 @@ fn writeFile(runtime_io: std.Io, path: []const u8, contents: []const u8) !void {
     try file.writeStreamingAll(runtime_io, contents);
 }
 
+fn termExitedZero(term: std.process.Child.Term) bool {
+    return switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
+
+/// Validate that every archive member path is strictly relative and contains
+/// no `..` traversal components or Windows drive letters.
+pub fn isSafeArchiveMemberPath(member: []const u8) bool {
+    if (member.len == 0) return false;
+    if (member[0] == '/' or member[0] == '\\') return false;
+    if (member.len >= 2 and member[1] == ':') return false;
+    var iter = std.mem.tokenizeAny(u8, member, "/\\");
+    while (iter.next()) |comp| {
+        if (std.mem.eql(u8, comp, "..")) return false;
+    }
+    return true;
+}
+
 fn extractArchive(
     allocator: std.mem.Allocator,
     runtime_io: std.Io,
     archive_path: []const u8,
     staging_path: []const u8,
 ) !void {
+    // First list archive members and reject any path traversal or absolute entries.
+    const list_result = try std.process.run(allocator, runtime_io, .{
+        .argv = &.{ "tar", "-tf", archive_path },
+        .stdout_limit = .limited(256 * 1024),
+        .stderr_limit = .limited(64 * 1024),
+    });
+    defer allocator.free(list_result.stdout);
+    defer allocator.free(list_result.stderr);
+    if (!termExitedZero(list_result.term)) {
+        if (list_result.stderr.len > 0) std.debug.print("{s}", .{list_result.stderr});
+        return error.ReleaseExtractionFailed;
+    }
+    var members = std.mem.splitScalar(u8, list_result.stdout, '\n');
+    while (members.next()) |raw_member| {
+        const member = std.mem.trim(u8, raw_member, "\r");
+        if (member.len == 0) continue;
+        if (!isSafeArchiveMemberPath(member)) return error.UnsafeReleaseArchive;
+    }
+
+    const extract_argv: []const []const u8 = if (builtin.os.tag == .windows)
+        &.{ "tar", "-xf", archive_path, "-C", staging_path }
+    else
+        &.{ "tar", "--no-same-owner", "--no-same-permissions", "-xf", archive_path, "-C", staging_path };
+
     const result = try std.process.run(allocator, runtime_io, .{
-        .argv = &.{ "tar", "-xf", archive_path, "-C", staging_path },
+        .argv = extract_argv,
         .stdout_limit = .limited(64 * 1024),
         .stderr_limit = .limited(64 * 1024),
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    if (result.term.exited != 0) {
+    if (!termExitedZero(result.term)) {
         if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
         return error.ReleaseExtractionFailed;
     }
@@ -309,7 +470,7 @@ fn validateBinary(
     });
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
-    if (result.term.exited != 0) return error.InvalidReleaseBinary;
+    if (!termExitedZero(result.term)) return error.InvalidReleaseBinary;
 
     const expected = try std.fmt.allocPrint(allocator, "Den Shell v{s}", .{expected_version});
     defer allocator.free(expected);
@@ -356,4 +517,33 @@ test "checksum verification rejects corrupt contents" {
     try verifyChecksum("abc", checksum);
     try std.testing.expectError(error.ReleaseChecksumMismatch, verifyChecksum("abd", checksum));
     try std.testing.expectError(error.InvalidReleaseChecksum, verifyChecksum("abc", "invalid"));
+}
+
+test "isAllowedReleaseUrl enforces HTTPS GitHub hosts" {
+    try std.testing.expect(isAllowedReleaseUrl("https://github.com/den-shell/den/releases/download/v0.2.4/den-darwin-arm64-0.2.4.tar.gz"));
+    try std.testing.expect(isAllowedReleaseUrl("https://objects.githubusercontent.com/github-production-release-asset-123"));
+    try std.testing.expect(!isAllowedReleaseUrl("http://github.com/den-shell/den/releases/download/v0.2.4/den.tar.gz"));
+    try std.testing.expect(!isAllowedReleaseUrl("https://evil.example.com/den.tar.gz"));
+    try std.testing.expect(!isAllowedReleaseUrl("file:///etc/passwd"));
+}
+
+test "isSafeArchiveMemberPath rejects path traversal and absolute paths" {
+    try std.testing.expect(isSafeArchiveMemberPath("den"));
+    try std.testing.expect(isSafeArchiveMemberPath("LICENSE.md"));
+    try std.testing.expect(isSafeArchiveMemberPath("bin/den"));
+    try std.testing.expect(!isSafeArchiveMemberPath("/etc/passwd"));
+    try std.testing.expect(!isSafeArchiveMemberPath("../den"));
+    try std.testing.expect(!isSafeArchiveMemberPath("foo/../../bar"));
+    try std.testing.expect(!isSafeArchiveMemberPath("C:\\Windows\\system32"));
+}
+
+test "verifyEd25519Signature validates signed checksum manifest" {
+    const Ed25519 = std.crypto.sign.Ed25519;
+    const kp = Ed25519.KeyPair.generate(std.Options.debug_io);
+    const msg = "deadbeef  den-darwin-arm64-0.2.5.tar.gz\n";
+    const sig = try kp.sign(msg, null);
+    const pk_hex = std.fmt.bytesToHex(kp.public_key.toBytes(), .lower);
+    const sig_hex = std.fmt.bytesToHex(sig.toBytes(), .lower);
+    try verifyEd25519Signature(msg, &sig_hex, &pk_hex);
+    try std.testing.expectError(error.InvalidReleaseSignature, verifyEd25519Signature("tampered", &sig_hex, &pk_hex));
 }

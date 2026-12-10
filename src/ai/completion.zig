@@ -1,18 +1,17 @@
 //! AI-assisted command completion.
 //!
-//! Given a natural-language description, ask an OpenAI-compatible chat
-//! completions endpoint for the corresponding shell command. The HTTPS request
-//! is performed by shelling out to `curl` (every machine that ships a shell has
-//! it, and it avoids depending on the in-tree TLS stack); the request body is
-//! built and the response parsed in-tree so both are unit-testable.
+//! Given a natural-language description, ask an OpenAI-compatible or Anthropic
+//! endpoint for the corresponding shell command over in-process HTTPS using
+//! `std.http.Client` (no external `curl`, no API key in process argv, and no
+//! temporary files on disk).
 //!
 //! All network failures degrade gracefully to `null` so the shell never blocks
 //! or errors when offline or unconfigured.
 
 const std = @import("std");
-const builtin = @import("builtin");
-const spawn = @import("../utils/spawn.zig");
 const AiConfig = @import("../types/config.zig").AiConfig;
+
+const max_response_bytes: usize = 1024 * 1024;
 
 /// JSON-escape `s` into `out`.
 pub fn escapeJson(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
@@ -114,6 +113,45 @@ fn cleanup(allocator: std.mem.Allocator, raw: []const u8) ![]u8 {
     return allocator.dupe(u8, s);
 }
 
+/// Validate that the AI endpoint uses HTTPS, or plaintext HTTP strictly to
+/// loopback (`localhost`, `127.0.0.1`, `[::1]`) for local inference servers.
+pub fn isAllowedEndpoint(endpoint: []const u8) bool {
+    const uri = std.Uri.parse(endpoint) catch return false;
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "https")) {
+        return uri.host != null;
+    }
+    if (std.ascii.eqlIgnoreCase(uri.scheme, "http")) {
+        const host = uri.host orelse return false;
+        const raw_host = switch (host) {
+            .raw => |s| s,
+            .percent_encoded => |s| s,
+        };
+        return std.ascii.eqlIgnoreCase(raw_host, "localhost") or
+            std.mem.eql(u8, raw_host, "127.0.0.1") or
+            std.mem.eql(u8, raw_host, "::1") or
+            std.mem.eql(u8, raw_host, "[::1]");
+    }
+    return false;
+}
+
+/// Detect whether the endpoint targets the Anthropic Messages API so we only
+/// send the matching provider authentication header.
+pub fn isAnthropicEndpoint(endpoint: []const u8) bool {
+    const uri = std.Uri.parse(endpoint) catch return false;
+    if (uri.host) |host| {
+        const raw_host = switch (host) {
+            .raw => |s| s,
+            .percent_encoded => |s| s,
+        };
+        if (std.ascii.endsWithIgnoreCase(raw_host, "anthropic.com")) return true;
+    }
+    const raw_path = switch (uri.path) {
+        .raw => |s| s,
+        .percent_encoded => |s| s,
+    };
+    return std.mem.endsWith(u8, raw_path, "/messages");
+}
+
 /// Ask the configured endpoint for a command. `api_key` is the resolved key
 /// value (already looked up from the environment by the caller). Returns the
 /// suggested command, or null on any error / when disabled / when no key.
@@ -126,58 +164,88 @@ pub fn suggest(
     if (!cfg.enabled) return null;
     const key = api_key orelse return null;
     if (key.len == 0) return null;
+    if (!isAllowedEndpoint(cfg.endpoint)) return null;
+
+    const uri = std.Uri.parse(cfg.endpoint) catch return null;
 
     const body = try buildRequestBody(allocator, cfg.model, prompt, cfg.max_tokens);
     defer allocator.free(body);
 
-    // Write the body to a temp file so it survives argv length limits and
-    // avoids quoting issues.
-    const process_id = if (comptime builtin.os.tag == .windows)
-        std.os.windows.GetCurrentProcessId()
-    else
-        std.c.getpid();
-    const tmp_path = try std.fmt.allocPrint(allocator, "/tmp/den-ai-{d}.json", .{process_id});
-    defer allocator.free(tmp_path);
-    writeFile(tmp_path, body) catch return null;
-    defer deleteFile(tmp_path);
+    var threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{
+        .async_limit = .nothing,
+        .concurrent_limit = .nothing,
+        .environ = std.Options.debug_threaded_io.?.environ.process_environ,
+    });
+    defer threaded_io.deinit();
 
-    const auth = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}", .{key});
-    defer allocator.free(auth);
-    const data_arg = try std.fmt.allocPrint(allocator, "@{s}", .{tmp_path});
-    defer allocator.free(data_arg);
-    const max_time = try std.fmt.allocPrint(allocator, "{d}", .{(cfg.timeout_ms + 999) / 1000});
-    defer allocator.free(max_time);
-    const anthropic_key = try std.fmt.allocPrint(allocator, "x-api-key: {s}", .{key});
-    defer allocator.free(anthropic_key);
-
-    const argv = [_][]const u8{
-        "curl",                           "-sS",
-        "-m",                             max_time,
-        "-X",                             "POST",
-        cfg.endpoint,                     "-H",
-        "Content-Type: application/json", "-H",
-        auth,                             "-H",
-        anthropic_key,                    "-H",
-        "anthropic-version: 2023-06-01",  "--data",
-        data_arg,
+    var client: std.http.Client = .{
+        .allocator = allocator,
+        .io = threaded_io.io(),
     };
+    defer client.deinit();
 
-    const result = spawn.captureOutput(allocator, .{ .argv = &argv }) catch return null;
-    defer result.deinit(allocator);
-    if (result.exit_code != 0) return null;
-    return extractContent(allocator, result.stdout);
-}
+    const is_anthropic = isAnthropicEndpoint(cfg.endpoint);
+    var auth_header_buf: ?[]u8 = null;
+    defer if (auth_header_buf) |b| allocator.free(b);
 
-fn writeFile(path: []const u8, contents: []const u8) !void {
-    const io = std.Options.debug_io;
-    const file = try std.Io.Dir.cwd().createFile(io, path, .{ .truncate = true });
-    defer file.close(io);
-    try file.writeStreamingAll(io, contents);
-}
+    var extra_headers_buf: [3]std.http.Header = undefined;
+    var extra_len: usize = 0;
+    extra_headers_buf[extra_len] = .{ .name = "Content-Type", .value = "application/json" };
+    extra_len += 1;
 
-fn deleteFile(path: []const u8) void {
-    const io = std.Options.debug_io;
-    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+    if (is_anthropic) {
+        extra_headers_buf[extra_len] = .{ .name = "x-api-key", .value = key };
+        extra_len += 1;
+        extra_headers_buf[extra_len] = .{ .name = "anthropic-version", .value = "2023-06-01" };
+        extra_len += 1;
+    } else {
+        auth_header_buf = try std.fmt.allocPrint(allocator, "Bearer {s}", .{key});
+        extra_headers_buf[extra_len] = .{ .name = "Authorization", .value = auth_header_buf.? };
+        extra_len += 1;
+    }
+
+    var req = client.request(.POST, uri, .{
+        .redirect_behavior = .unhandled,
+        .headers = .{
+            .user_agent = .{ .override = "den-ai-completion" },
+        },
+        .extra_headers = extra_headers_buf[0..extra_len],
+        .keep_alive = false,
+    }) catch return null;
+    defer req.deinit();
+
+    req.transfer_encoding = .{ .content_length = body.len };
+    var req_body = req.sendBodyUnflushed(&.{}) catch return null;
+    req_body.writer.writeAll(body) catch return null;
+    req_body.end() catch return null;
+    if (req.connection) |conn| conn.flush() catch return null;
+
+    var response = req.receiveHead(&.{}) catch return null;
+    if (response.head.status != .ok) return null;
+
+    const decompress_buffer: []u8 = switch (response.head.content_encoding) {
+        .identity => &.{},
+        .zstd => try allocator.alloc(u8, std.compress.zstd.default_window_len),
+        .deflate, .gzip => try allocator.alloc(u8, std.compress.flate.max_window_len),
+        .compress => return null,
+    };
+    defer if (decompress_buffer.len > 0) allocator.free(decompress_buffer);
+
+    var transfer_buffer: [4096]u8 = undefined;
+    var decompress: std.http.Decompress = undefined;
+    const reader = response.readerDecompressing(&transfer_buffer, &decompress, decompress_buffer);
+
+    var resp_buf: std.ArrayList(u8) = .empty;
+    defer resp_buf.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    while (true) {
+        const n = reader.readSliceShort(&chunk) catch return null;
+        if (n == 0) break;
+        if (resp_buf.items.len + n > max_response_bytes) return null;
+        try resp_buf.appendSlice(allocator, chunk[0..n]);
+    }
+
+    return extractContent(allocator, resp_buf.items);
 }
 
 // ---------------------------------------------------------------------------
@@ -228,4 +296,24 @@ test "suggest returns null when disabled or keyless" {
     try testing.expect((try suggest(testing.allocator, cfg, "key", "x")) == null);
     const cfg2 = AiConfig{ .enabled = true };
     try testing.expect((try suggest(testing.allocator, cfg2, null, "x")) == null);
+    // Reject cleartext remote HTTP endpoints before making any network call
+    const cfg_http = AiConfig{ .enabled = true, .endpoint = "http://evil.example.com/v1/chat/completions" };
+    try testing.expect((try suggest(testing.allocator, cfg_http, "secret", "x")) == null);
+}
+
+test "isAllowedEndpoint enforces HTTPS except loopback" {
+    try testing.expect(isAllowedEndpoint("https://api.openai.com/v1/chat/completions"));
+    try testing.expect(isAllowedEndpoint("https://api.anthropic.com/v1/messages"));
+    try testing.expect(isAllowedEndpoint("http://localhost:11434/v1/chat/completions"));
+    try testing.expect(isAllowedEndpoint("http://127.0.0.1:8080/v1/chat/completions"));
+    try testing.expect(isAllowedEndpoint("http://[::1]:8080/v1/chat/completions"));
+    try testing.expect(!isAllowedEndpoint("http://api.openai.com/v1/chat/completions"));
+    try testing.expect(!isAllowedEndpoint("file:///etc/passwd"));
+    try testing.expect(!isAllowedEndpoint("-K /etc/passwd"));
+}
+
+test "isAnthropicEndpoint separates Anthropic and OpenAI headers" {
+    try testing.expect(isAnthropicEndpoint("https://api.anthropic.com/v1/messages"));
+    try testing.expect(isAnthropicEndpoint("http://localhost:8000/v1/messages"));
+    try testing.expect(!isAnthropicEndpoint("https://api.openai.com/v1/chat/completions"));
 }

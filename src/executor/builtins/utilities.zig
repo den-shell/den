@@ -58,15 +58,8 @@ pub fn base64(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 
 pub fn uuid(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
     _ = command;
 
-    const seed: u64 = blk: {
-        const instant = compat.Instant.now() catch break :blk 0;
-        break :blk if (builtin.os.tag == .windows) @intCast(instant.timestamp / 10_000_000) else @intCast(instant.timestamp.sec);
-    };
-    var rng = std.Random.DefaultPrng.init(seed);
-    var random = rng.random();
-
     var uuid_bytes: [16]u8 = undefined;
-    random.bytes(&uuid_bytes);
+    std.Options.debug_io.random(&uuid_bytes);
 
     // Set version (4) and variant bits
     uuid_bytes[6] = (uuid_bytes[6] & 0x0f) | 0x40;
