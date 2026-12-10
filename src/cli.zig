@@ -49,11 +49,18 @@ pub const CliArgs = struct {
     login: bool = false, // -l/--login, or argv[0] beginning with `-`
     want_interactive: bool = false, // -i/--interactive, forcing the rc even with -c
     // Ownership tracking: the heap-allocated argv slice (args may be a sub-slice of this)
+    // and the process args iterator whose backing memory those slices borrow.
     _owned_argv: ?[]const []const u8 = null,
+    _args_iter: ?std.process.Args.Iterator = null,
 
     pub fn deinit(self: *CliArgs) void {
         if (self._owned_argv) |owned| {
             self.allocator.free(owned);
+            self._owned_argv = null;
+        }
+        if (self._args_iter) |*iter| {
+            iter.deinit();
+            self._args_iter = null;
         }
     }
 };
@@ -81,9 +88,7 @@ fn shortShellFlags(arg: []const u8) ?ShortShellFlags {
 
 pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !CliArgs {
     var args = try process_args.iterateAllocator(allocator);
-    // NOTE: Do NOT defer args.deinit() here — the allocated strings are
-    // owned by the returned CliArgs and must survive this function call.
-    // The caller is responsible for the lifetime (CliArgs.deinit handles it).
+    errdefer args.deinit();
 
     // Capture program name and check for restricted mode (invoked as "rden")
     const prog_name = args.next() orelse "";
@@ -129,7 +134,11 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
 
     while (i < argv.len) {
         const arg = argv[i];
-        if (std.mem.eql(u8, arg, "--config")) {
+        if (std.mem.eql(u8, arg, "--")) {
+            // End of Den global options; forward all remaining args verbatim.
+            try remaining_list.appendSlice(allocator, argv[i + 1 ..]);
+            break;
+        } else if (std.mem.eql(u8, arg, "--config")) {
             // Next argument is the config path
             if (i + 1 < argv.len) {
                 config_path = argv[i + 1];
@@ -155,38 +164,28 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
             i += 1;
             continue;
         } else if (std.mem.eql(u8, arg, "-l") or std.mem.eql(u8, arg, "--login")) {
-            // Recognizing these is what lets Den serve as a login shell: tools
-            // and GUI apps invoke `$SHELL -l -c ...`, and without this they'd be
-            // treated as a script path ("error loading script '-l'") and fail.
-            // They used to be accepted and then ignored, so `$SHELL -l -c ...`
-            // ran with none of the user's environment.
             login = true;
             i += 1;
             continue;
         } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--interactive")) {
-            // -i forces the interactive startup file even when -c supplies the
-            // command, which is what zsh does and what `$SHELL -i -c ...` asks
-            // for. Without a -c it changes nothing: that shell is interactive
-            // already.
             want_interactive = true;
             i += 1;
             continue;
+        } else if (shortShellFlags(arg)) |flags| {
+            // Grouped short shell flags like `-ilc` or `-lc`.
+            login = login or flags.login;
+            want_interactive = want_interactive or flags.interactive;
+            i += 1;
+            if (!flags.command) continue;
+            try remaining_list.append(allocator, "-c");
+            try remaining_list.appendSlice(allocator, argv[i..]);
+            break;
         }
-        // Desktop launchers group these options when reading the login
-        // environment. Preserve the command and its arguments verbatim after -c.
-        if (remaining_list.items.len == 0) {
-            if (shortShellFlags(arg)) |flags| {
-                login = login or flags.login;
-                want_interactive = want_interactive or flags.interactive;
-                i += 1;
-                if (!flags.command) continue;
-                try remaining_list.append(allocator, "-c");
-                try remaining_list.appendSlice(allocator, argv[i..]);
-                break;
-            }
-        }
-        try remaining_list.append(allocator, arg);
-        i += 1;
+        // First subcommand, script path, or non-global flag: stop parsing Den
+        // global flags so flags meant for subcommands/scripts (e.g.
+        // `den exec rm -i file` or `den script.sh --config foo`) are never stripped.
+        try remaining_list.appendSlice(allocator, argv[i..]);
+        break;
     }
 
     const remaining_argv = try remaining_list.toOwnedSlice(allocator);
@@ -199,230 +198,83 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
             .args = &[_][]const u8{},
             .allocator = allocator,
             .config_path = config_path,
+            .json_output = json_output,
             .norc = norc,
             .restricted = restricted_from_argv0,
             .login = login or login_from_argv0,
             .want_interactive = want_interactive,
+            ._args_iter = args,
         };
     }
 
     const first_arg = remaining_argv[0];
-
-    // Helper: sub-args (everything after the subcommand name)
     const sub_args = if (remaining_argv.len > 1) remaining_argv[1..] else &[_][]const u8{};
 
-    // Check for subcommands
+    var result = CliArgs{
+        .command = .script,
+        .args = remaining_argv,
+        .allocator = allocator,
+        .config_path = config_path,
+        .json_output = json_output,
+        .norc = norc,
+        .restricted = restricted_from_argv0,
+        .login = login or login_from_argv0,
+        .want_interactive = want_interactive,
+        ._owned_argv = remaining_argv,
+        ._args_iter = args,
+    };
+
     if (std.mem.eql(u8, first_arg, "shell")) {
-        return CliArgs{
-            .command = .shell,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .shell;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "exec")) {
-        return CliArgs{
-            .command = .exec,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .exec;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "complete")) {
-        return CliArgs{
-            .command = .complete,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .complete;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "completion")) {
-        return CliArgs{
-            .command = .completion,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .completion;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "dev-setup")) {
-        return CliArgs{
-            .command = .dev_setup,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .dev_setup;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "setup")) {
-        return CliArgs{
-            .command = .setup,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .setup;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "set-shell")) {
-        return CliArgs{
-            .command = .set_shell,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .set_shell;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "uninstall")) {
-        return CliArgs{
-            .command = .uninstall,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .uninstall;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "import-zsh")) {
-        return CliArgs{
-            .command = .import_zsh,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .import_zsh;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "upgrade")) {
-        return CliArgs{
-            .command = .upgrade,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .upgrade;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "version") or std.mem.eql(u8, first_arg, "--version") or std.mem.eql(u8, first_arg, "-v")) {
-        return CliArgs{
-            .command = .version,
-            .args = &[_][]const u8{},
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .version;
+        result.args = &[_][]const u8{};
     } else if (std.mem.eql(u8, first_arg, "help") or std.mem.eql(u8, first_arg, "--help") or std.mem.eql(u8, first_arg, "-h")) {
-        return CliArgs{
-            .command = .help,
-            .args = &[_][]const u8{},
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .help;
+        result.args = &[_][]const u8{};
     } else if (std.mem.eql(u8, first_arg, "--lsp")) {
-        return CliArgs{
-            .command = .lsp,
-            .args = &[_][]const u8{},
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .lsp;
+        result.args = &[_][]const u8{};
     } else if (std.mem.eql(u8, first_arg, "--serve")) {
-        return CliArgs{
-            .command = .serve,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .serve;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "--connect")) {
-        return CliArgs{
-            .command = .connect,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .connect;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "-c")) {
-        // -c "command" - run command string
-        return CliArgs{
-            .command = .command_string,
-            .args = sub_args,
-            .allocator = allocator,
-            .config_path = config_path,
-            .json_output = json_output,
-            // This was the one site that left `norc` out, so `--norc -c ...`
-            // silently kept loading den.jsonc -- the most-used flag combination
-            // of the seventeen.
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
-    } else {
-        // Assume it's a script file
-        return CliArgs{
-            .command = .script,
-            .args = remaining_argv,
-            .allocator = allocator,
-            .config_path = config_path,
-            .norc = norc,
-            .restricted = restricted_from_argv0,
-            .login = login or login_from_argv0,
-            .want_interactive = want_interactive,
-            ._owned_argv = remaining_argv,
-        };
+        result.command = .command_string;
+        result.args = sub_args;
     }
+
+    return result;
 }
 
 /// Execute the CLI command
@@ -432,7 +284,7 @@ pub fn execute(cli_args: CliArgs) !u8 {
     const effective_config_path = if (cli_args.norc) null else cli_args.config_path;
     switch (cli_args.command) {
         .interactive, .shell => return runInteractiveShell(cli_args.allocator, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = true }),
-        .exec => try execCommand(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
+        .exec => return execCommand(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
         .complete => try getCompletions(cli_args.allocator, cli_args.args),
         .completion => try generateCompletion(cli_args.allocator, cli_args.args),
         .dev_setup => try devSetup(cli_args.allocator),
@@ -443,8 +295,8 @@ pub fn execute(cli_args: CliArgs) !u8 {
         .import_zsh => try import_zsh.run(cli_args.allocator, cli_args.args),
         .version => try showVersion(),
         .help => try showHelp(),
-        .script => try runScript(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
-        .command_string => try runCommandString(cli_args.allocator, cli_args.args, effective_config_path, cli_args.json_output, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
+        .script => return runScript(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
+        .command_string => return runCommandString(cli_args.allocator, cli_args.args, effective_config_path, cli_args.json_output, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
         .lsp => try runLspServer(cli_args.allocator),
         .serve => try runSessionServer(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc),
         .connect => try runSessionClient(cli_args.args),
@@ -452,7 +304,7 @@ pub fn execute(cli_args: CliArgs) !u8 {
     return 0;
 }
 
-/// Start a distributed shell-session server. Forks a Den shell per connection.
+/// Start a distributed shell-session server. Forks an authenticated Den shell per connection.
 fn runSessionServer(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool) !void {
     if (comptime builtin.os.tag == .windows) {
         try IO.eprint("den: --serve is not supported on Windows\n", .{});
@@ -475,28 +327,73 @@ fn runSessionServer(allocator: std.mem.Allocator, args: []const []const u8, conf
         }
     }
 
+    // Require token authentication on every connection (use DEN_SERVE_TOKEN or generate a random 256-bit token).
+    var generated_token: [64]u8 = undefined;
+    const auth_token: []const u8 = if (std.c.getenv("DEN_SERVE_TOKEN")) |tok_ptr| blk: {
+        const s = std.mem.span(tok_ptr);
+        if (s.len > 0) break :blk s;
+        net_session.generateToken(&generated_token);
+        break :blk &generated_token;
+    } else blk: {
+        net_session.generateToken(&generated_token);
+        break :blk &generated_token;
+    };
+
     const listener = net_session.bindListen(addr.ip, addr.port) catch |err| {
         try IO.eprint("den: --serve: {s}:{d}: {s}\n", .{ addr.host, addr.port, @errorName(err) });
         return;
     };
     defer _ = std.c.close(listener);
 
-    try IO.print("den session server listening on {s}:{d} (UNAUTHENTICATED — loopback only)\n", .{ addr.host, addr.port });
+    try IO.print("den session server listening on {s}:{d}\n", .{ addr.host, addr.port });
+    if (std.c.getenv("DEN_SERVE_TOKEN") == null) {
+        try IO.eprint("den: --serve: generated session token (export DEN_SERVE_TOKEN before running den --connect): {s}\n", .{auth_token});
+    }
+
+    var active_sessions: usize = 0;
 
     while (true) {
+        // Reap any finished session children to avoid zombie accumulation.
+        while (true) {
+            var st: c_int = 0;
+            const reaped = std.c.waitpid(-1, &st, std.c.W.NOHANG);
+            if (reaped > 0) {
+                active_sessions -|= 1;
+            } else {
+                break;
+            }
+        }
+
         const conn = net_session.acceptConn(listener) catch continue;
+
+        if (active_sessions >= net_session.max_concurrent_sessions) {
+            net_session.writeAll(conn, "den: too many active sessions\n") catch {};
+            _ = std.c.close(conn);
+            continue;
+        }
+
         const pid = std.c.fork();
+        if (pid < 0) {
+            _ = std.c.close(conn);
+            continue;
+        }
         if (pid == 0) {
-            // Child: wire the socket to stdio and run the shell, then exit.
+            // Child: authenticate before wiring stdio and spawning shell.
             _ = std.c.close(listener);
+            if (!net_session.verifyClientToken(conn, auth_token)) {
+                net_session.writeAll(conn, "den: authentication failed\n") catch {};
+                _ = std.c.close(conn);
+                std.c._exit(1);
+            }
             _ = std.c.dup2(conn, 0);
             _ = std.c.dup2(conn, 1);
             _ = std.c.dup2(conn, 2);
-            _ = std.c.close(conn);
+            if (conn > 2) _ = std.c.close(conn);
             const exit_code = runInteractiveShell(allocator, config_path, norc, false, .{ .interactive = true }) catch 1;
             std.c._exit(exit_code);
         } else {
-            // Parent: hand the connection to the child and keep accepting.
+            // Parent: hand the connection to the child and track active count.
+            active_sessions += 1;
             _ = std.c.close(conn);
         }
     }
@@ -538,30 +435,21 @@ fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, n
 }
 
 /// Execute a single command
-fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !void {
+fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
     if (args.len == 0) {
         std.debug.print("Error: 'exec' requires a command argument\n", .{});
         std.debug.print("Usage: den exec <command>\n", .{});
         return error.MissingCommand;
     }
 
-    // Join arguments into a single command string
-    var buf: [4096]u8 = undefined;
-    var pos: usize = 0;
-
+    // Join arguments dynamically (no 4 KB silent truncation)
+    var cmd_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer cmd_list.deinit(allocator);
     for (args, 0..) |arg, i| {
-        if (i > 0) {
-            if (pos < buf.len) {
-                buf[pos] = ' ';
-                pos += 1;
-            }
-        }
-        const to_copy = @min(arg.len, buf.len - pos);
-        @memcpy(buf[pos..][0..to_copy], arg[0..to_copy]);
-        pos += to_copy;
+        if (i > 0) try cmd_list.append(allocator, ' ');
+        try cmd_list.appendSlice(allocator, arg);
     }
-
-    const command = buf[0..pos];
+    const command = cmd_list.items;
 
     var den_shell = if (norc)
         try shell.Shell.initNoConfig(allocator)
@@ -581,6 +469,7 @@ fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_pa
         return err;
     };
     den_shell.executeExitTrap();
+    return @truncate(@as(u32, @bitCast(den_shell.last_exit_code)));
 }
 
 /// Get completions for input (JSON output)
@@ -615,13 +504,56 @@ fn getCompletions(allocator: std.mem.Allocator, args: []const []const u8) !void 
         completions = comp.completeCommand(word_to_complete) catch &[_][]const u8{};
     }
 
-    // Output as JSON array
-    IO.print("[", .{}) catch {};
+    // Output as valid JSON array with proper string escaping
+    var json_out: std.ArrayListUnmanaged(u8) = .empty;
+    defer json_out.deinit(allocator);
+    try json_out.append(allocator, '[');
     for (completions, 0..) |completion, ci| {
-        if (ci > 0) IO.print(",", .{}) catch {};
-        IO.print("\"{s}\"", .{completion}) catch {};
+        if (ci > 0) try json_out.append(allocator, ',');
+        try appendJsonEscapedString(allocator, &json_out, completion);
     }
-    IO.print("]\n", .{}) catch {};
+    try json_out.appendSlice(allocator, "]\n");
+    IO.print("{s}", .{json_out.items}) catch {};
+}
+
+fn appendJsonEscapedString(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), s: []const u8) !void {
+    try out.append(allocator, '"');
+    for (s) |c| {
+        switch (c) {
+            '"' => try out.appendSlice(allocator, "\\\""),
+            '\\' => try out.appendSlice(allocator, "\\\\"),
+            '\n' => try out.appendSlice(allocator, "\\n"),
+            '\r' => try out.appendSlice(allocator, "\\r"),
+            '\t' => try out.appendSlice(allocator, "\\t"),
+            0x08 => try out.appendSlice(allocator, "\\b"),
+            0x0c => try out.appendSlice(allocator, "\\f"),
+            else => {
+                if (c < 0x20) {
+                    var esc: [6]u8 = undefined;
+                    const formatted = std.fmt.bufPrint(&esc, "\\u{x:0>4}", .{c}) catch unreachable;
+                    try out.appendSlice(allocator, formatted);
+                } else {
+                    try out.append(allocator, c);
+                }
+            },
+        }
+    }
+    try out.append(allocator, '"');
+}
+
+fn formatShellWrapperScript(allocator: std.mem.Allocator, exe_path: []const u8) ![]u8 {
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, "#!/bin/sh\nexec '");
+    for (exe_path) |c| {
+        if (c == '\'') {
+            try out.appendSlice(allocator, "'\\''");
+        } else {
+            try out.append(allocator, c);
+        }
+    }
+    try out.appendSlice(allocator, "' \"$@\"\n");
+    return out.toOwnedSlice(allocator);
 }
 
 /// Generate shell completion script
@@ -655,7 +587,7 @@ fn generateCompletion(allocator: std.mem.Allocator, args: []const []const u8) !v
 }
 
 /// Create development shim
-fn devSetup(_: std.mem.Allocator) !void {
+fn devSetup(allocator: std.mem.Allocator) !void {
     std.debug.print("Creating development shim...\n", .{});
 
     // Get current executable path
@@ -683,12 +615,8 @@ fn devSetup(_: std.mem.Allocator) !void {
     const shim_file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, shim_path, .{ .truncate = true });
     defer shim_file.close(std.Options.debug_io);
 
-    const shim_content = try std.fmt.allocPrint(
-        std.heap.page_allocator,
-        "#!/bin/sh\nexec {s} \"$@\"\n",
-        .{exe_path},
-    );
-    defer std.heap.page_allocator.free(shim_content);
+    const shim_content = try formatShellWrapperScript(allocator, exe_path);
+    defer allocator.free(shim_content);
 
     try shim_file.writeStreamingAll(std.Options.debug_io, shim_content);
 
@@ -702,7 +630,7 @@ fn devSetup(_: std.mem.Allocator) !void {
 }
 
 /// Install wrapper script
-fn setup(_: std.mem.Allocator) !void {
+fn setup(allocator: std.mem.Allocator) !void {
     // Using std.debug.print instead
 
     std.debug.print("Installing Den shell wrapper...\n", .{});
@@ -731,12 +659,8 @@ fn setup(_: std.mem.Allocator) !void {
     const wrapper_file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, wrapper_path, .{ .truncate = true });
     defer wrapper_file.close(std.Options.debug_io);
 
-    const wrapper_content = try std.fmt.allocPrint(
-        std.heap.page_allocator,
-        "#!/bin/sh\nexec {s} \"$@\"\n",
-        .{exe_path},
-    );
-    defer std.heap.page_allocator.free(wrapper_content);
+    const wrapper_content = try formatShellWrapperScript(allocator, exe_path);
+    defer allocator.free(wrapper_content);
 
     try wrapper_file.writeStreamingAll(std.Options.debug_io, wrapper_content);
     if (builtin.os.tag != .windows) {
@@ -851,13 +775,13 @@ fn showHelp() !void {
         \\  den --config ~/custom.jsonc              # Use custom config
         \\  den completion bash > /etc/bash_completion.d/den   # Install Bash completion
         \\
-        \\For more information, visit: https://github.com/stackblitz/den
+        \\For more information, visit: https://github.com/den-shell/den
         \\
     , .{}) catch {};
 }
 
 /// Run script file
-fn runScript(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !void {
+fn runScript(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
     if (args.len == 0) {
         std.debug.print("Error: script file required\n", .{});
         return error.MissingScriptFile;
@@ -880,14 +804,11 @@ fn runScript(allocator: std.mem.Allocator, args: []const []const u8, config_path
     try den_shell.runScript(script_path, "den", script_args);
     den_shell.executeExitTrap();
 
-    // Propagate exit code to OS
-    if (den_shell.last_exit_code != 0) {
-        std.process.exit(@intCast(@as(u32, @bitCast(den_shell.last_exit_code))));
-    }
+    return @truncate(@as(u32, @bitCast(den_shell.last_exit_code)));
 }
 
 /// Run command string (-c "command")
-fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, json_output: bool, norc: bool, restricted: bool, mode: shell.StartupMode) !void {
+fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, json_output: bool, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
     if (args.len == 0) {
         if (json_output) {
             try IO.print("{{\"error\":\"missing command string\",\"exit_code\":1}}\n", .{});
@@ -899,24 +820,38 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
 
     const raw_command = args[0];
 
-    // Handle backslash-newline continuation: remove \<newline> sequences
-    var cmd_buf: [16384]u8 = undefined;
-    var cmd_len: usize = 0;
+    // Quote-aware backslash-newline continuation removal (dynamically allocated;
+    // preserves \<newline> literally inside single quotes, matching POSIX).
+    var cmd_list = try std.ArrayListUnmanaged(u8).initCapacity(allocator, raw_command.len);
+    defer cmd_list.deinit(allocator);
     {
         var ci: usize = 0;
+        var in_sq = false;
+        var in_dq = false;
         while (ci < raw_command.len) {
-            if (raw_command[ci] == '\\' and ci + 1 < raw_command.len and raw_command[ci + 1] == '\n') {
-                ci += 2; // Skip backslash-newline (line continuation)
+            const c = raw_command[ci];
+            if (in_sq) {
+                if (c == '\'') in_sq = false;
+                try cmd_list.append(allocator, c);
+                ci += 1;
+            } else if (c == '\\' and ci + 1 < raw_command.len and raw_command[ci + 1] == '\n') {
+                ci += 2; // Line continuation outside single quotes
+            } else if (c == '\\' and ci + 1 < raw_command.len) {
+                try cmd_list.append(allocator, c);
+                try cmd_list.append(allocator, raw_command[ci + 1]);
+                ci += 2;
             } else {
-                if (cmd_len < cmd_buf.len) {
-                    cmd_buf[cmd_len] = raw_command[ci];
-                    cmd_len += 1;
+                if (c == '\'' and !in_dq) {
+                    in_sq = true;
+                } else if (c == '"') {
+                    in_dq = !in_dq;
                 }
+                try cmd_list.append(allocator, c);
                 ci += 1;
             }
         }
     }
-    const command = cmd_buf[0..cmd_len];
+    const command = cmd_list.items;
 
     var den_shell = if (norc)
         try shell.Shell.initNoConfig(allocator)
@@ -935,9 +870,9 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
     if (std.mem.indexOfScalar(u8, command, '\n') != null) {
         const functions = @import("scripting/functions.zig");
 
-        // Quote-aware line splitting: newlines inside quotes are not line breaks
-        var lines_buffer: [10000][]const u8 = undefined;
-        var lines_count: usize = 0;
+        // Quote-aware line splitting into a dynamic list (no 10k-line silent drop)
+        var lines_list: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer lines_list.deinit(allocator);
         {
             var line_start: usize = 0;
             var in_sq = false;
@@ -959,19 +894,15 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
                 } else if (ch == '"' and !in_sq) {
                     in_dq = !in_dq;
                 } else if (ch == '\n' and !in_sq and !in_dq) {
-                    if (lines_count >= lines_buffer.len) break;
-                    lines_buffer[lines_count] = command[line_start..ci2];
-                    lines_count += 1;
+                    try lines_list.append(allocator, command[line_start..ci2]);
                     line_start = ci2 + 1;
                 }
             }
-            // Add final segment
-            if (line_start <= command.len and lines_count < lines_buffer.len) {
-                lines_buffer[lines_count] = command[line_start..command.len];
-                lines_count += 1;
+            if (line_start <= command.len) {
+                try lines_list.append(allocator, command[line_start..command.len]);
             }
         }
-        const lines = lines_buffer[0..lines_count];
+        const lines = lines_list.items;
 
         var line_num: usize = 0;
         var func_parser = functions.FunctionParser.init(allocator);
@@ -983,9 +914,6 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
 
             // Check function definitions
             const is_func_kw = std.mem.startsWith(u8, trimmed, "function ");
-            // The parens have to be this line's own, not ones inside an
-            // argument: `eval "hi() { echo hi; }"` was taken for a definition
-            // of a function named `eval "hi`.
             var is_paren_syntax = false;
             if (function_definition.isFunctionDefinitionStart(trimmed)) {
                 if (std.mem.indexOf(u8, trimmed, "{") != null) {
@@ -1007,11 +935,6 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
                 continue;
             }
 
-            // Everything else, one complete command at a time: a line that
-            // opens a loop, `if`, `case`, group, here-document or ends in
-            // `&&`/`|` is joined with the lines that complete it, and the whole
-            // command goes to the shell, which knows how to run compound
-            // commands anywhere in a list or pipeline.
             const collected = try compound.collectCommand(allocator, lines, line_num);
             defer if (collected.owned) allocator.free(collected.text);
             line_num = collected.end;
@@ -1039,10 +962,7 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
         try IO.print("{{\"exit_code\":{d}}}\n", .{den_shell.last_exit_code});
     }
 
-    // Propagate exit code to OS (critical for scripts and tools like Claude Code)
-    if (den_shell.last_exit_code != 0) {
-        std.process.exit(@intCast(@as(u32, @bitCast(den_shell.last_exit_code))));
-    }
+    return @truncate(@as(u32, @bitCast(den_shell.last_exit_code)));
 }
 
 // Tests
