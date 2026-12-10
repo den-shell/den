@@ -53,30 +53,10 @@ pub fn sysStats(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
     // Header
     try IO.print("\x1b[1;36m=== System Statistics ===\x1b[0m\n\n", .{});
 
-    // CPU Info
+    // CPU Info — use std.Thread.getCpuCount() across all platforms (BLT-3)
     if (show_cpu) {
         try IO.print("\x1b[1;33mCPU:\x1b[0m\n", .{});
-        if (builtin.os.tag == .macos) {
-            try IO.print("  Cores: {d}\n", .{try std.Thread.getCpuCount()});
-        } else if (builtin.os.tag == .linux) {
-            if (std.Io.Dir.cwd().openFile(std.Options.debug_io, "/proc/cpuinfo", .{})) |file| {
-                defer file.close(std.Options.debug_io);
-                var cores: u32 = 0;
-                var buf: [4096]u8 = undefined;
-                const n = file.readStreaming(std.Options.debug_io, &.{&buf}) catch 0;
-                var iter = std.mem.splitScalar(u8, buf[0..n], '\n');
-                while (iter.next()) |line| {
-                    if (std.mem.startsWith(u8, line, "processor")) {
-                        cores += 1;
-                    }
-                }
-                try IO.print("  Cores: {d}\n", .{cores});
-            } else |_| {
-                try IO.print("  Cores: {d}\n", .{try std.Thread.getCpuCount()});
-            }
-        } else {
-            try IO.print("  Cores: {d}\n", .{try std.Thread.getCpuCount()});
-        }
+        try IO.print("  Cores: {d}\n", .{std.Thread.getCpuCount() catch 1});
         try IO.print("\n", .{});
     }
 
@@ -134,8 +114,12 @@ pub fn sysStats(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
                 if (n > 0) {
                     var iter = std.mem.splitScalar(u8, buf[0..n], ' ');
                     if (iter.next()) |uptime_str| {
-                        const uptime_float = std.fmt.parseFloat(f64, uptime_str) catch 0;
-                        const uptime_secs: u64 = @intFromFloat(uptime_float);
+                        const uptime_float = std.fmt.parseFloat(f64, uptime_str) catch 0.0;
+                        const clamped = if (std.math.isFinite(uptime_float) and uptime_float >= 0.0)
+                            @min(uptime_float, 1e15)
+                        else
+                            0.0;
+                        const uptime_secs: u64 = @intFromFloat(clamped);
                         const days = uptime_secs / 86400;
                         const hours = (uptime_secs % 86400) / 3600;
                         const mins = (uptime_secs % 3600) / 60;
@@ -280,18 +264,29 @@ pub fn netCheck(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
         try IO.print("\x1b[1;36m=== Network Connectivity Check ===\x1b[0m\n\n", .{});
     }
 
+    if (host.len == 0 or host[0] == '-') {
+        try IO.eprint("den: net-check: invalid host '{s}'\n", .{host});
+        return 1;
+    }
+
     if (port) |p| {
+        const port_num = std.fmt.parseInt(u16, p, 10) catch {
+            try IO.eprint("den: net-check: invalid port '{s}' (must be 1-65535)\n", .{p});
+            return 1;
+        };
+        if (port_num == 0) {
+            try IO.eprint("den: net-check: invalid port '{s}' (must be 1-65535)\n", .{p});
+            return 1;
+        }
+        var port_str_buf: [8]u8 = undefined;
+        const port_clean = std.fmt.bufPrint(&port_str_buf, "{d}", .{port_num}) catch return 1;
+
         if (!quiet) {
-            try IO.print("\x1b[1;33mPort Check:\x1b[0m {s}:{s}\n", .{ host, p });
+            try IO.print("\x1b[1;33mPort Check:\x1b[0m {s}:{s}\n", .{ host, port_clean });
         }
 
-        const host_z = try allocator.dupeSentinel(u8, host, 0);
-        defer allocator.free(host_z);
-        const port_z = try allocator.dupeSentinel(u8, p, 0);
-        defer allocator.free(port_z);
-
         const spawn = common.spawn;
-        const nc_argv = [_][]const u8{ "nc", "-z", "-w", "3", host, p };
+        const nc_argv = [_][]const u8{ "nc", "-z", "-w", "3", "--", host, port_clean };
         const code = spawn.spawnAndWait(allocator, .{
             .argv = &nc_argv,
         }) catch {
@@ -318,11 +313,11 @@ pub fn netCheck(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
 
         const spawn = common.spawn;
         const ping_argv = if (builtin.os.tag == .macos)
-            [_][]const u8{ "ping", "-c", "1", "-t", "3", host }
+            [_][]const u8{ "ping", "-c", "1", "-t", "3", "--", host }
         else if (builtin.os.tag == .windows)
             [_][]const u8{ "ping", "-n", "1", "-w", "3000", host }
         else
-            [_][]const u8{ "ping", "-c", "1", "-W", "3", host };
+            [_][]const u8{ "ping", "-c", "1", "-W", "3", "--", host };
 
         const code = spawn.spawnAndWait(allocator, .{
             .argv = &ping_argv,
@@ -376,6 +371,10 @@ fn getLevelColor(level: []const u8) []const u8 {
 }
 
 fn logTailHighlightLine(line: []const u8, pattern: []const u8) !void {
+    if (pattern.len == 0) {
+        try IO.print("{s}\n", .{line});
+        return;
+    }
     var pos: usize = 0;
     while (std.mem.indexOfPos(u8, line, pos, pattern)) |idx| {
         try IO.print("{s}\x1b[1;33m{s}\x1b[0m", .{ line[pos..idx], pattern });
@@ -459,7 +458,8 @@ pub fn logTail(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32
     };
 
     const max_size: usize = 10 * 1024 * 1024;
-    const read_size = @min(stat.size, max_size);
+    const read_size: usize = @intCast(@min(stat.size, max_size));
+    const start_offset: u64 = stat.size -| read_size;
 
     const content = allocator.alloc(u8, read_size) catch {
         try IO.eprint("den: log-tail: out of memory\n", .{});
@@ -469,7 +469,7 @@ pub fn logTail(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32
 
     var total_read: usize = 0;
     while (total_read < read_size) {
-        const n = file.readStreaming(std.Options.debug_io, &.{content[total_read..]}) catch |err| {
+        const n = file.readPositional(std.Options.debug_io, &.{content[total_read..]}, start_offset + total_read) catch |err| {
             try IO.eprint("den: log-tail: read error: {}\n", .{err});
             return 1;
         };
@@ -510,6 +510,10 @@ pub fn logTail(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32
             std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(500_000_000), .awake) catch {};
 
             const new_stat = file.stat(std.Options.debug_io) catch continue;
+            if (new_stat.size < last_pos) {
+                // File was truncated/rotated — reset offset to start
+                last_pos = 0;
+            }
             if (new_stat.size > last_pos) {
                 var read_pos = last_pos;
 
@@ -550,6 +554,7 @@ pub fn procMonitor(allocator: std.mem.Allocator, command: *types.ParsedCommand) 
     var pid_filter: ?i32 = null;
     var interval: u32 = 2;
     var count: ?u32 = null;
+    var sort_by: enum { cpu, mem, pid, name } = .cpu;
     var show_help = false;
 
     var i: usize = 0;
@@ -575,6 +580,16 @@ pub fn procMonitor(allocator: std.mem.Allocator, command: *types.ParsedCommand) 
         } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--sort")) {
             if (i + 1 < command.args.len) {
                 i += 1;
+                const sf = command.args[i];
+                if (std.mem.eql(u8, sf, "mem")) {
+                    sort_by = .mem;
+                } else if (std.mem.eql(u8, sf, "pid")) {
+                    sort_by = .pid;
+                } else if (std.mem.eql(u8, sf, "name")) {
+                    sort_by = .name;
+                } else {
+                    sort_by = .cpu;
+                }
             }
         } else if (arg.len > 0 and arg[0] != '-') {
             pattern = arg;
@@ -637,6 +652,19 @@ pub fn procMonitor(allocator: std.mem.Allocator, command: *types.ParsedCommand) 
             });
             try IO.print("{s:-<60}\n", .{""});
 
+            const ProcEntry = struct {
+                pid_str: []const u8,
+                pid_val: i32,
+                cpu_str: []const u8,
+                cpu_val: f64,
+                mem_str: []const u8,
+                mem_val: f64,
+                rss_kb: u64,
+                cmd_name: []const u8,
+            };
+            var procs = std.ArrayList(ProcEntry).empty;
+            defer procs.deinit(allocator);
+
             while (lines.next()) |line| {
                 line_num += 1;
                 if (line_num == 1) continue;
@@ -647,44 +675,64 @@ pub fn procMonitor(allocator: std.mem.Allocator, command: *types.ParsedCommand) 
                 const cpu_str = fields.next() orelse continue;
                 const mem_str = fields.next() orelse continue;
                 const rss_str = fields.next() orelse continue;
+                const cmd_name = std.mem.trim(u8, fields.rest(), " \t");
 
-                var cmd_start: usize = 0;
-                var field_count: usize = 0;
-                for (line, 0..) |c, idx| {
-                    if (c != ' ' and field_count < 4) {
-                        while (idx + cmd_start < line.len and line[idx + cmd_start] != ' ') : (cmd_start += 1) {}
-                        field_count += 1;
-                        if (field_count == 4) {
-                            cmd_start = idx;
-                            break;
-                        }
-                    }
-                }
-                const cmd_name = std.mem.trim(u8, line[cmd_start..], " ");
-
+                const proc_pid = std.fmt.parseInt(i32, pid_str, 10) catch continue;
                 if (pid_filter) |filter_pid| {
-                    const proc_pid = std.fmt.parseInt(i32, pid_str, 10) catch continue;
                     if (proc_pid != filter_pid) continue;
                 }
-
                 if (pattern) |p| {
                     if (std.mem.indexOf(u8, cmd_name, p) == null) continue;
                 }
 
-                const rss_kb = std.fmt.parseInt(u64, rss_str, 10) catch 0;
-                var rss_display: [16]u8 = undefined;
-                const rss_formatted = if (rss_kb >= 1024 * 1024)
-                    std.fmt.bufPrint(&rss_display, "{d:.1}G", .{@as(f64, @floatFromInt(rss_kb)) / (1024.0 * 1024.0)}) catch "?"
-                else if (rss_kb >= 1024)
-                    std.fmt.bufPrint(&rss_display, "{d:.1}M", .{@as(f64, @floatFromInt(rss_kb)) / 1024.0}) catch "?"
-                else
-                    std.fmt.bufPrint(&rss_display, "{}K", .{rss_kb}) catch "?";
+                procs.append(allocator, .{
+                    .pid_str = pid_str,
+                    .pid_val = proc_pid,
+                    .cpu_str = cpu_str,
+                    .cpu_val = std.fmt.parseFloat(f64, cpu_str) catch 0.0,
+                    .mem_str = mem_str,
+                    .mem_val = std.fmt.parseFloat(f64, mem_str) catch 0.0,
+                    .rss_kb = std.fmt.parseInt(u64, rss_str, 10) catch 0,
+                    .cmd_name = cmd_name,
+                }) catch continue;
+            }
 
-                const cpu_val = std.fmt.parseFloat(f64, cpu_str) catch 0.0;
-                const color = if (cpu_val >= 50.0) "\x1b[1;31m" else if (cpu_val >= 20.0) "\x1b[1;33m" else "\x1b[0m";
+            switch (sort_by) {
+                .cpu => std.mem.sort(ProcEntry, procs.items, {}, struct {
+                    fn lt(_: void, a: ProcEntry, b: ProcEntry) bool {
+                        return a.cpu_val > b.cpu_val;
+                    }
+                }.lt),
+                .mem => std.mem.sort(ProcEntry, procs.items, {}, struct {
+                    fn lt(_: void, a: ProcEntry, b: ProcEntry) bool {
+                        return a.mem_val > b.mem_val;
+                    }
+                }.lt),
+                .pid => std.mem.sort(ProcEntry, procs.items, {}, struct {
+                    fn lt(_: void, a: ProcEntry, b: ProcEntry) bool {
+                        return a.pid_val < b.pid_val;
+                    }
+                }.lt),
+                .name => std.mem.sort(ProcEntry, procs.items, {}, struct {
+                    fn lt(_: void, a: ProcEntry, b: ProcEntry) bool {
+                        return std.mem.order(u8, a.cmd_name, b.cmd_name) == .lt;
+                    }
+                }.lt),
+            }
+
+            for (procs.items) |entry| {
+                var rss_display: [16]u8 = undefined;
+                const rss_formatted = if (entry.rss_kb >= 1024 * 1024)
+                    std.fmt.bufPrint(&rss_display, "{d:.1}G", .{@as(f64, @floatFromInt(entry.rss_kb)) / (1024.0 * 1024.0)}) catch "?"
+                else if (entry.rss_kb >= 1024)
+                    std.fmt.bufPrint(&rss_display, "{d:.1}M", .{@as(f64, @floatFromInt(entry.rss_kb)) / 1024.0}) catch "?"
+                else
+                    std.fmt.bufPrint(&rss_display, "{}K", .{entry.rss_kb}) catch "?";
+
+                const color = if (entry.cpu_val >= 50.0) "\x1b[1;31m" else if (entry.cpu_val >= 20.0) "\x1b[1;33m" else "\x1b[0m";
 
                 try IO.print("{s}{s:>7}  {s:>6}  {s:>6}  {s:>10}  {s}\x1b[0m\n", .{
-                    color, pid_str, cpu_str, mem_str, rss_formatted, cmd_name,
+                    color, entry.pid_str, entry.cpu_str, entry.mem_str, rss_formatted, entry.cmd_name,
                 });
 
                 proc_count += 1;
@@ -842,6 +890,7 @@ pub fn logParse(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
                                 };
                                 field_count += 1;
                                 in_value = false;
+                                value_start = 0;
                             }
                         }
                     } else if (c == ':' and !in_string and in_key) {

@@ -52,7 +52,11 @@ pub fn wip(_: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
         return 1;
     };
 
-    return @intCast(commit_result.exited);
+    return switch (commit_result) {
+        .exited => |exit_code| @intCast(exit_code),
+        .signal => |sig| 128 + @as(i32, @intCast(@backingInt(sig))),
+        else => 1,
+    };
 }
 
 /// code - Open file or directory in VS Code (macOS)
@@ -73,6 +77,7 @@ pub fn code(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
         "open",
         "-a",
         "Visual Studio Code",
+        "--",
         path_z,
         null,
     };
@@ -111,6 +116,7 @@ pub fn pstorm(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 
         "open",
         "-a",
         "PhpStorm",
+        "--",
         path_z,
         null,
     };

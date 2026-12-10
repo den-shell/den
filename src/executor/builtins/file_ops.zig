@@ -21,13 +21,31 @@ fn printTree(allocator: std.mem.Allocator, dir_path: []const u8, prefix: []const
     };
     defer dir.close(std.Options.debug_io);
 
-    var iter = dir.iterate();
-    var entries: std.ArrayList(std.Io.Dir.Entry) = .empty;
-    defer entries.deinit(allocator);
+    const TreeEntry = struct {
+        name: []u8,
+        kind: std.Io.File.Kind,
+    };
 
-    while (try iter.next(std.Options.debug_io)) |entry| {
-        try entries.append(allocator, entry);
+    var iter = dir.iterate();
+    var entries: std.ArrayList(TreeEntry) = .empty;
+    defer {
+        for (entries.items) |e| allocator.free(e.name);
+        entries.deinit(allocator);
     }
+
+    // Duplicate each entry name immediately because Dir.Iterator reuses its
+    // internal buffer across syscall refills (MEM-8).
+    while (try iter.next(std.Options.debug_io)) |entry| {
+        const dup_name = try allocator.dupe(u8, entry.name);
+        errdefer allocator.free(dup_name);
+        try entries.append(allocator, .{ .name = dup_name, .kind = entry.kind });
+    }
+
+    std.mem.sort(TreeEntry, entries.items, {}, struct {
+        fn lessThan(_: void, a: TreeEntry, b: TreeEntry) bool {
+            return std.mem.order(u8, a.name, b.name) == .lt;
+        }
+    }.lessThan);
 
     for (entries.items, 0..) |entry, i| {
         const is_last_entry = i == entries.items.len - 1;
@@ -985,8 +1003,40 @@ pub fn ls(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
 
             const nlink: u64 = if (maybe_st) |st| @intCast(st.nlink) else 1;
 
-            const username = common.getenv("USER") orelse "user";
-            const groupname = "staff";
+            var uid_buf: [24]u8 = undefined;
+            var gid_buf: [24]u8 = undefined;
+            var c_st: std.c.Stat = undefined;
+            const has_c_st = if (comptime builtin.os.tag != .windows) blk_stat: {
+                const entry_z = std.posix.toPosixPath(entry.name) catch break :blk_stat false;
+                break :blk_stat std.c.fstatat(dir.handle, &entry_z, &c_st, std.c.AT.SYMLINK_NOFOLLOW) == 0;
+            } else false;
+            const username: []const u8 = if (comptime builtin.os.tag != .windows) blk: {
+                if (has_c_st) {
+                    if (std.c.getpwuid(c_st.uid)) |pw| {
+                        if (pw.name) |n| break :blk std.mem.span(n);
+                    }
+                    break :blk std.fmt.bufPrint(&uid_buf, "{d}", .{c_st.uid}) catch "unknown";
+                }
+                break :blk common.getenv("USER") orelse "user";
+            } else (common.getenv("USER") orelse "user");
+            const groupname: []const u8 = if (comptime builtin.os.tag != .windows) blk: {
+                if (has_c_st) {
+                    const Grp = extern struct {
+                        gr_name: ?[*:0]const u8,
+                        gr_passwd: ?[*:0]const u8,
+                        gr_gid: std.c.gid_t,
+                        gr_mem: ?[*]?[*:0]const u8,
+                    };
+                    const c_getgrgid = struct {
+                        extern "c" fn getgrgid(gid: std.c.gid_t) ?*Grp;
+                    }.getgrgid;
+                    if (c_getgrgid(c_st.gid)) |gr| {
+                        if (gr.gr_name) |n| break :blk std.mem.span(n);
+                    }
+                    break :blk std.fmt.bufPrint(&gid_buf, "{d}", .{c_st.gid}) catch "unknown";
+                }
+                break :blk "staff";
+            } else "staff";
 
             const size_str = if (human_readable) blk: {
                 if (entry.size < 1024) {
@@ -1026,26 +1076,26 @@ pub fn ls(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
 
             const xattr_char = if (has_xattr) "@" else " ";
             if (entry.kind == .directory and use_color) {
-                try IO.print("{c}{s}{s} {d:>3} {s:<20} {s:<10} {d:>8} {s} \x1b[1;36m{s}\x1b[0m\n", .{
+                try IO.print("{c}{s}{s} {d:>3} {s:<20} {s:<10} {s:>8} {s} \x1b[1;36m{s}\x1b[0m\n", .{
                     kind_char,
                     perms,
                     xattr_char,
                     nlink,
                     username,
                     groupname,
-                    entry.size,
+                    size_str,
                     time_str,
                     entry.name,
                 });
             } else {
-                try IO.print("{c}{s}{s} {d:>3} {s:<20} {s:<10} {d:>8} {s} {s}\n", .{
+                try IO.print("{c}{s}{s} {d:>3} {s:<20} {s:<10} {s:>8} {s} {s}\n", .{
                     kind_char,
                     perms,
                     xattr_char,
                     nlink,
                     username,
                     groupname,
-                    entry.size,
+                    size_str,
                     time_str,
                     entry.name,
                 });
@@ -1135,6 +1185,14 @@ pub fn ls(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
                 }
                 if (long_format) {
                     flag_buf[flag_len] = 'l';
+                    flag_len += 1;
+                }
+                if (human_readable) {
+                    flag_buf[flag_len] = 'h';
+                    flag_len += 1;
+                }
+                if (recursive) {
+                    flag_buf[flag_len] = 'R';
                     flag_len += 1;
                 }
                 if (flag_len > 1) {

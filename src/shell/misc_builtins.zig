@@ -495,6 +495,20 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
         .operators = &[_]types.Operator{},
     };
 
+    // Capture CPU usage before execution (BLT-7)
+    const start_user_us: i64 = if (comptime @import("builtin").os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk @as(i64, @intCast(me.utime.sec)) * 1_000_000 + @as(i64, @intCast(me.utime.usec)) +
+            @as(i64, @intCast(kids.utime.sec)) * 1_000_000 + @as(i64, @intCast(kids.utime.usec));
+    };
+    const start_sys_us: i64 = if (comptime @import("builtin").os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk @as(i64, @intCast(me.stime.sec)) * 1_000_000 + @as(i64, @intCast(me.stime.usec)) +
+            @as(i64, @intCast(kids.stime.sec)) * 1_000_000 + @as(i64, @intCast(kids.stime.usec));
+    };
+
     var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
     defer executor.deinit();
     const exit_code = executor.executeChain(&chain) catch |err| {
@@ -508,16 +522,30 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
         self.last_exit_code = exit_code;
         return;
     };
+    const end_user_us: i64 = if (comptime @import("builtin").os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk @as(i64, @intCast(me.utime.sec)) * 1_000_000 + @as(i64, @intCast(me.utime.usec)) +
+            @as(i64, @intCast(kids.utime.sec)) * 1_000_000 + @as(i64, @intCast(kids.utime.usec));
+    };
+    const end_sys_us: i64 = if (comptime @import("builtin").os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk @as(i64, @intCast(me.stime.sec)) * 1_000_000 + @as(i64, @intCast(me.stime.usec)) +
+            @as(i64, @intCast(kids.stime.sec)) * 1_000_000 + @as(i64, @intCast(kids.stime.usec));
+    };
     const elapsed_ns = end_time.since(start_time);
     const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+    const user_s = @as(f64, @floatFromInt(@max(0, end_user_us - start_user_us))) / 1_000_000.0;
+    const sys_s = @as(f64, @floatFromInt(@max(0, end_sys_us - start_sys_us))) / 1_000_000.0;
 
     // Verbose format with more details
     if (posix_format) {
         // POSIX format: "real %f\nuser %f\nsys %f\n"
         try IO.eprint("real {d:.2}\n", .{elapsed_s});
-        try IO.eprint("user 0.00\n", .{});
-        try IO.eprint("sys 0.00\n", .{});
+        try IO.eprint("user {d:.2}\n", .{user_s});
+        try IO.eprint("sys {d:.2}\n", .{sys_s});
     } else if (verbose) {
         try IO.eprint("\n        Command:", .{});
         for (cmd.args[arg_start..]) |a| {
@@ -530,13 +558,13 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
         } else {
             try IO.eprint("      Real time: {d:.1}ms\n", .{elapsed_ms});
         }
+        try IO.eprint("      User time: {d:.3}s\n", .{user_s});
+        try IO.eprint("       Sys time: {d:.3}s\n", .{sys_s});
     } else {
         // Default format with tabs
-        const duration_ns: i128 = @intCast(elapsed_ns);
-        const duration_ms = @divFloor(duration_ns, 1_000_000);
-        const duration_s = @divFloor(duration_ms, 1000);
-        const remaining_ms = @mod(duration_ms, 1000);
-        try IO.eprint("\nreal\t{d}.{d:0>3}s\n", .{ duration_s, remaining_ms });
+        try IO.eprint("\nreal\t{d:.3}s\n", .{elapsed_s});
+        try IO.eprint("user\t{d:.3}s\n", .{user_s});
+        try IO.eprint("sys\t{d:.3}s\n", .{sys_s});
     }
 
     self.last_exit_code = exit_code;
@@ -545,15 +573,20 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
 /// Builtin: hash - manage named directories
 pub fn builtinHash(self: *Shell, cmd: *types.ParsedCommand) !void {
     if (cmd.args.len == 0) {
-        // Display all named directories
-        var iter = self.named_dirs.iterator();
+        // Display cached command paths and any named directories
         var has_entries = false;
+        var cache_iter = self.command_cache.iterator();
+        while (cache_iter.next()) |entry| {
+            try IO.print("{s}={s}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
+            has_entries = true;
+        }
+        var iter = self.named_dirs.iterator();
         while (iter.next()) |entry| {
             try IO.print("hash -d {s}={s}\n", .{ entry.key_ptr.*, entry.value_ptr.* });
             has_entries = true;
         }
         if (!has_entries) {
-            try IO.print("den: hash: no named directories defined\n", .{});
+            try IO.print("den: hash: hash table empty\n", .{});
         }
         self.last_exit_code = 0;
     } else if (std.mem.eql(u8, cmd.args[0], "-d")) {
@@ -635,12 +668,50 @@ pub fn builtinHash(self: *Shell, cmd: *types.ParsedCommand) !void {
             self.allocator.free(entry.value_ptr.*);
         }
         self.command_cache.clearRetainingCapacity();
-        try IO.print("den: hash: cache cleared\n", .{});
         self.last_exit_code = 0;
     } else {
-        // Add command to hash table
-        try IO.print("den: hash: {s} added to cache\n", .{cmd.args[0]});
-        self.last_exit_code = 0;
+        // Resolve each command in PATH and store its resolved path in command_cache (BLT-7)
+        const path_str = self.environment.get("PATH") orelse getenv("PATH") orelse "";
+        const sep: u8 = if (comptime @import("builtin").os.tag == .windows) ';' else ':';
+        var all_found = true;
+
+        for (cmd.args) |cmd_name| {
+            var found_path: ?[]u8 = null;
+            var path_iter = std.mem.tokenizeScalar(u8, path_str, sep);
+            while (path_iter.next()) |dir| {
+                const full = std.fmt.allocPrint(self.allocator, "{s}/{s}", .{ dir, cmd_name }) catch continue;
+                const full_z = self.allocator.dupeSentinel(u8, full, 0) catch {
+                    self.allocator.free(full);
+                    continue;
+                };
+                defer self.allocator.free(full_z);
+                const is_exec = if (comptime @import("builtin").os.tag == .windows) blk: {
+                    std.Io.Dir.cwd().access(std.Options.debug_io, full, .{}) catch break :blk false;
+                    break :blk true;
+                } else (std.c.access(full_z, std.posix.X_OK) == 0);
+                if (is_exec) {
+                    found_path = full;
+                    break;
+                }
+                self.allocator.free(full);
+            }
+
+            if (found_path) |resolved| {
+                errdefer self.allocator.free(resolved);
+                if (self.command_cache.getPtr(cmd_name)) |existing| {
+                    self.allocator.free(existing.*);
+                    existing.* = resolved;
+                } else {
+                    const key_copy = try self.allocator.dupe(u8, cmd_name);
+                    errdefer self.allocator.free(key_copy);
+                    try self.command_cache.put(key_copy, resolved);
+                }
+            } else {
+                try IO.eprint("den: hash: {s}: not found\n", .{cmd_name});
+                all_found = false;
+            }
+        }
+        self.last_exit_code = if (all_found) 0 else 1;
     }
 }
 

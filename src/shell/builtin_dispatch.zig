@@ -21,53 +21,53 @@ pub const DispatchResult = enum {
 /// bottom can check it against the canonical name list.
 const shell_builtins = [_][]const u8{
     // Job control
-    "jobs",         "fg",       "bg",       "wait",         "disown",
+    "jobs",      "fg",       "bg",           "wait",        "disown",
     // History and completion
-    "history",      "complete", "compgen",
+    "history",   "complete", "compgen",
     // Alias management
-     "alias",        "unalias",
+         "alias",       "unalias",
     // Command type inspection
-    "type",         "which",
+    "type",      "which",
     // Source/eval/command
-       "source",   ".",            "eval",
-    "command",      "builtin",
+       "source",       ".",           "eval",
+    "command",   "builtin",
     // I/O builtins
-     "read",     "printf",       "mapfile",
+     "read",         "printf",      "mapfile",
     "readarray",
     // Test/conditionals
-       "test",     "[",        "[[",
+    "test",     "[",            "[[",
     // Directory stack
-              "pushd",
-    "popd",         "dirs",
+             "pushd",
+    "popd",      "dirs",
     // Trivial builtins
-        "true",     "false",        ":",
+        "true",         "false",       ":",
     // Utility builtins
-    "sleep",        "help",     "clear",
+    "sleep",     "help",     "clear",
     // Path utilities
-       "basename",     "dirname",
+           "basename",    "dirname",
     "realpath",
     // System info
-        "uname",    "whoami",
+     "uname",    "whoami",
     // Control flow
-      "return",       "break",
-    "continue",     "shift",
+          "return",      "break",
+    "continue",  "shift",
     // Variable declaration
-       "local",    "declare",      "readonly",
-    "typeset",      "let",
+       "local",        "declare",     "readonly",
+    "typeset",   "let",
     // Process control (exec routes through Executor so `exec > file` keeps permanent FDs and calls real execvp)
-    "kill",
+         "kill",
     // Misc
-            "times",
-    "time",         "umask",    "hash",     "shopt",        "caller",
-    "enable",       "setopt",   "unsetopt", "ai",           "wasm",
+            "times",       "time",
+    "umask",     "hash",     "shopt",        "caller",      "enable",
+    "setopt",    "unsetopt", "ai",           "wasm",
     // Line editing
-    "bindkey",      "zle",      "zstyle",
+           "bindkey",
+    "zle",       "zstyle",
     // Hooks
       "add-zsh-hook",
     // zsh startup preamble
-    "compinit",
-    "bashcompinit", "compdef",  "zmodload", "emulate",      "is-at-least",
-    "autoload",
+    "compinit",    "bashcompinit",
+    "compdef",   "zmodload", "emulate",      "is-at-least", "autoload",
 };
 
 /// Check if a command name is a shell-level builtin (handled by dispatchBuiltin)
@@ -307,9 +307,8 @@ pub fn dispatchBuiltin(self: *Shell, cmd: *types.ParsedCommand) !DispatchResult 
     // Misc
     // getopts: handled by executor's state_builtins.getopts (real implementation)
     if (std.mem.eql(u8, name, "times")) {
-        try IO.print("0m0.000s 0m0.000s\n", .{}); // Shell user/sys time
-        try IO.print("0m0.000s 0m0.000s\n", .{}); // Children user/sys time
-        self.last_exit_code = 0;
+        const proc_blt = @import("../executor/builtins/process_builtins.zig");
+        self.last_exit_code = try proc_blt.times(self.allocator, cmd);
         return .handled;
     }
     if (std.mem.eql(u8, name, "time")) {

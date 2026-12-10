@@ -222,7 +222,7 @@ pub fn show(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
         defer allocator.free(file_z);
 
         const spawn = common.spawn;
-        const spawn_argv = [_][]const u8{ "chflags", "nohidden", file };
+        const spawn_argv = [_][]const u8{ "chflags", "nohidden", "--", file };
         const code = spawn.spawnAndWait(allocator, .{ .argv = &spawn_argv }) catch return error.Unexpected;
         if (code != 0) {
             try IO.eprint("den: show: failed to show {s}\n", .{file});
@@ -251,7 +251,7 @@ pub fn hide(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
         defer allocator.free(file_z);
 
         const spawn = common.spawn;
-        const spawn_argv = [_][]const u8{ "chflags", "hidden", file };
+        const spawn_argv = [_][]const u8{ "chflags", "hidden", "--", file };
         const code = spawn.spawnAndWait(allocator, .{ .argv = &spawn_argv }) catch return error.Unexpected;
         if (code != 0) {
             try IO.eprint("den: hide: failed to hide {s}\n", .{file});
@@ -410,8 +410,8 @@ fn libraryList() !i32 {
         var iter = dir.iterate();
         var count: usize = 0;
         while (iter.next(std.Options.debug_io) catch null) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".den") or
-                std.mem.endsWith(u8, entry.name, ".sh"))
+            if (entry.kind == .file and (std.mem.endsWith(u8, entry.name, ".den") or
+                std.mem.endsWith(u8, entry.name, ".sh")))
             {
                 try IO.print("  \x1b[1;32m*\x1b[0m {s}\n", .{entry.name});
                 count += 1;
@@ -433,8 +433,8 @@ fn libraryList() !i32 {
         var iter = dir.iterate();
         var count: usize = 0;
         while (iter.next(std.Options.debug_io) catch null) |entry| {
-            if (entry.kind == .file and std.mem.endsWith(u8, entry.name, ".den") or
-                std.mem.endsWith(u8, entry.name, ".sh"))
+            if (entry.kind == .file and (std.mem.endsWith(u8, entry.name, ".den") or
+                std.mem.endsWith(u8, entry.name, ".sh")))
             {
                 try IO.print("  \x1b[1;32m*\x1b[0m {s}\n", .{entry.name});
                 count += 1;
@@ -473,7 +473,19 @@ fn libraryPath() !i32 {
     return 0;
 }
 
+fn isValidLibraryName(name: []const u8) bool {
+    if (name.len == 0 or name.len > 128) return false;
+    for (name) |c| {
+        if (!std.ascii.isAlphanumeric(c) and c != '_' and c != '-') return false;
+    }
+    return true;
+}
+
 fn libraryInfo(name: []const u8) !i32 {
+    if (!isValidLibraryName(name)) {
+        try IO.eprint("den: library: invalid library name '{s}' (allowed: [A-Za-z0-9_-]+)\n", .{name});
+        return 1;
+    }
     const home = common.getenv("HOME") orelse {
         try IO.eprint("den: library: HOME not set\n", .{});
         return 1;
@@ -564,46 +576,50 @@ fn libraryInfo(name: []const u8) !i32 {
 }
 
 fn libraryLoad(name: []const u8) !i32 {
+    if (name.len == 0) {
+        try IO.eprint("den: library: library name required\n", .{});
+        return 1;
+    }
     const home = common.getenv("HOME") orelse {
         try IO.eprint("den: library: HOME not set\n", .{});
         return 1;
     };
 
-    // Try to find the library
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
-    // If it's an absolute path, use directly
+    // Resolve the library path safely (reject traversal on relative names)
+    var found_path: ?[]const u8 = null;
     if (name[0] == '/') {
-        _ = std.Io.Dir.cwd().statFile(std.Options.debug_io, name, .{}) catch {
-            try IO.eprint("den: library: '{s}' not found\n", .{name});
+        if (std.Io.Dir.cwd().statFile(std.Options.debug_io, name, .{})) |_| {
+            found_path = name;
+        } else |_| {}
+    } else {
+        if (!isValidLibraryName(name)) {
+            try IO.eprint("den: library: invalid library name '{s}' (allowed: [A-Za-z0-9_-]+)\n", .{name});
             return 1;
-        };
-        try IO.print("\x1b[1;32m+\x1b[0m Loading {s}\n", .{name});
-        try IO.print("  \x1b[2mRun: source {s}\x1b[0m\n", .{name});
-        return 0;
+        }
+        const extensions = [_][]const u8{ ".den", ".sh", "" };
+        for (extensions) |ext| {
+            const path = std.fmt.bufPrint(&path_buf, "{s}/.config/den/lib/{s}{s}", .{ home, name, ext }) catch continue;
+            if (std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{})) |_| {
+                found_path = path;
+                break;
+            } else |_| {}
+        }
+        if (found_path == null) {
+            for (extensions) |ext| {
+                const path = std.fmt.bufPrint(&path_buf, "/usr/local/share/den/lib/{s}{s}", .{ name, ext }) catch continue;
+                if (std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{})) |_| {
+                    found_path = path;
+                    break;
+                } else |_| {}
+            }
+        }
     }
 
-    // Try user lib directory
-    const extensions = [_][]const u8{ ".den", ".sh", "" };
-    for (extensions) |ext| {
-        const path = std.fmt.bufPrint(&path_buf, "{s}/.config/den/lib/{s}{s}", .{ home, name, ext }) catch continue;
-
-        if (std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{})) |_| {
-            try IO.print("\x1b[1;32m+\x1b[0m Found library: {s}\n", .{path});
-            try IO.print("  \x1b[2mRun: source {s}\x1b[0m\n", .{path});
-            return 0;
-        } else |_| {}
-    }
-
-    // Try system lib directory
-    for (extensions) |ext| {
-        const path = std.fmt.bufPrint(&path_buf, "/usr/local/share/den/lib/{s}{s}", .{ name, ext }) catch continue;
-
-        if (std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{})) |_| {
-            try IO.print("\x1b[1;32m+\x1b[0m Found library: {s}\n", .{path});
-            try IO.print("  \x1b[2mRun: source {s}\x1b[0m\n", .{path});
-            return 0;
-        } else |_| {}
+    if (found_path) |p| {
+        try IO.eprint("den: library load: cannot source into current shell from library builtin; run: source {s}\n", .{p});
+        return 1;
     }
 
     try IO.eprint("den: library: '{s}' not found\n", .{name});
@@ -612,6 +628,10 @@ fn libraryLoad(name: []const u8) !i32 {
 }
 
 fn libraryCreate(name: []const u8) !i32 {
+    if (!isValidLibraryName(name)) {
+        try IO.eprint("den: library: invalid library name '{s}' (allowed: [A-Za-z0-9_-]+)\n", .{name});
+        return 1;
+    }
     const home = common.getenv("HOME") orelse {
         try IO.eprint("den: library: HOME not set\n", .{});
         return 1;
@@ -703,7 +723,7 @@ fn dotfilesList() !i32 {
         var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const path = std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ home, dotfile }) catch continue;
 
-        const stat = std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{}) catch {
+        const stat = std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{ .follow_symlinks = false }) catch {
             continue;
         };
 
@@ -774,8 +794,8 @@ fn dotfilesStatus() !i32 {
         var backup_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
         const backup_path = std.fmt.bufPrint(&backup_buf, "{s}/{s}.bak", .{ home, dotfile }) catch continue;
 
-        const exists = std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{}) catch null;
-        const backup_exists = std.Io.Dir.cwd().statFile(std.Options.debug_io, backup_path, .{}) catch null;
+        const exists = std.Io.Dir.cwd().statFile(std.Options.debug_io, path, .{ .follow_symlinks = false }) catch null;
+        const backup_exists = std.Io.Dir.cwd().statFile(std.Options.debug_io, backup_path, .{ .follow_symlinks = false }) catch null;
 
         if (exists != null) {
             const stat = exists.?;
@@ -859,7 +879,7 @@ fn dotfilesUnlink(file: []const u8) !i32 {
         return 1;
     };
 
-    const stat = std.Io.Dir.cwd().statFile(std.Options.debug_io, target, .{}) catch {
+    const stat = std.Io.Dir.cwd().statFile(std.Options.debug_io, target, .{ .follow_symlinks = false }) catch {
         try IO.eprint("dotfiles unlink: '{s}' not found\n", .{target});
         return 1;
     };
@@ -884,6 +904,10 @@ fn dotfilesBackup(file: []const u8) !i32 {
         return 1;
     };
 
+    if (file.len == 0) {
+        try IO.eprint("den: dotfiles: file path required\n", .{});
+        return 1;
+    }
     var source_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var backup_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
@@ -924,6 +948,10 @@ fn dotfilesRestore(file: []const u8) !i32 {
         return 1;
     };
 
+    if (file.len == 0) {
+        try IO.eprint("den: dotfiles: file path required\n", .{});
+        return 1;
+    }
     var target_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     var backup_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
@@ -964,6 +992,10 @@ fn dotfilesEdit(file: []const u8) !i32 {
         return 1;
     };
 
+    if (file.len == 0) {
+        try IO.eprint("den: dotfiles: file path required\n", .{});
+        return 1;
+    }
     var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
     const path = if (file[0] == '/' or file[0] == '.')
         file
@@ -981,7 +1013,7 @@ fn dotfilesEdit(file: []const u8) !i32 {
     try IO.print("Opening {s} with {s}...\n", .{ path, editor });
 
     const spawn = common.spawn;
-    const spawn_argv = [_][]const u8{ editor, path };
+    const spawn_argv = [_][]const u8{ editor, "--", path };
     return spawn.spawnAndWait(std.heap.page_allocator, .{ .argv = &spawn_argv }) catch {
         try IO.eprint("dotfiles edit: failed to exec editor\n", .{});
         return 1;
@@ -989,6 +1021,10 @@ fn dotfilesEdit(file: []const u8) !i32 {
 }
 
 fn dotfilesDiff(file: []const u8) !i32 {
+    if (file.len == 0) {
+        try IO.eprint("den: dotfiles: file path required\n", .{});
+        return 1;
+    }
     const home = common.getenv("HOME") orelse {
         try IO.eprint("den: dotfiles: HOME not set\n", .{});
         return 1;
@@ -1024,7 +1060,7 @@ fn dotfilesDiff(file: []const u8) !i32 {
     };
 
     const spawn = common.spawn;
-    const diff_argv = [_][]const u8{ "diff", "-u", "--color=auto", backup, current };
+    const diff_argv = [_][]const u8{ "diff", "-u", "--color=auto", "--", backup, current };
     const code = spawn.spawnAndWait(std.heap.page_allocator, .{ .argv = &diff_argv }) catch {
         try IO.eprint("dotfiles diff: failed to exec diff\n", .{});
         return 1;

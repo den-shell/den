@@ -8,15 +8,43 @@ const utils = @import("../../utils.zig");
 const common = @import("common.zig");
 const process_util = @import("../../utils/process.zig");
 
+fn timevalToMicros(tv: anytype) i64 {
+    return @as(i64, @intCast(tv.sec)) * 1_000_000 + @as(i64, @intCast(tv.usec));
+}
+
+fn formatTimesPart(us: i64, buf: []u8) []const u8 {
+    const nonneg: u64 = if (us > 0) @intCast(us) else 0;
+    const total_ms = nonneg / 1000;
+    const mins = total_ms / 60_000;
+    const secs = (total_ms % 60_000) / 1000;
+    const ms = total_ms % 1000;
+    return std.fmt.bufPrint(buf, "{d}m{d}.{d:0>3}s", .{ mins, secs, ms }) catch "0m0.000s";
+}
+
 /// Process-related builtins: times, umask, timeout, time, watch
-/// times builtin - display accumulated process times
+/// times builtin - display accumulated process times via getrusage (BLT-7)
 pub fn times(_: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
     _ = command;
 
-    // Print shell and children process times
-    // For now, just print placeholder
-    try IO.print("0m0.000s 0m0.000s\n", .{});
-    try IO.print("0m0.000s 0m0.000s\n", .{});
+    if (comptime builtin.os.tag == .windows) {
+        try IO.print("0m0.000s 0m0.000s\n0m0.000s 0m0.000s\n", .{});
+        return 0;
+    }
+
+    const me = std.posix.getrusage(std.posix.rusage.SELF);
+    const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+    var b1: [32]u8 = undefined;
+    var b2: [32]u8 = undefined;
+    var b3: [32]u8 = undefined;
+    var b4: [32]u8 = undefined;
+    try IO.print("{s} {s}\n", .{
+        formatTimesPart(timevalToMicros(me.utime), &b1),
+        formatTimesPart(timevalToMicros(me.stime), &b2),
+    });
+    try IO.print("{s} {s}\n", .{
+        formatTimesPart(timevalToMicros(kids.utime), &b3),
+        formatTimesPart(timevalToMicros(kids.stime), &b4),
+    });
     return 0;
 }
 
@@ -493,8 +521,18 @@ pub fn time(ctx: *BuiltinContext, cmd: *types.ParsedCommand) !i32 {
         return 1;
     }
 
-    // Time the execution of an external command
+    // Time the execution of an external command using wall clock + getrusage (BLT-7)
     const start_time = compat.Instant.now() catch return 1;
+    const start_user_us: i64 = if (comptime builtin.os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk timevalToMicros(me.utime) + timevalToMicros(kids.utime);
+    };
+    const start_sys_us: i64 = if (comptime builtin.os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk timevalToMicros(me.stime) + timevalToMicros(kids.stime);
+    };
 
     var new_cmd = types.ParsedCommand{
         .name = cmd.args[arg_start],
@@ -506,15 +544,27 @@ pub fn time(ctx: *BuiltinContext, cmd: *types.ParsedCommand) !i32 {
     const exit_code = try ctx.executeExternalCmd(&new_cmd);
 
     const end_time = compat.Instant.now() catch return exit_code;
+    const end_user_us: i64 = if (comptime builtin.os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk timevalToMicros(me.utime) + timevalToMicros(kids.utime);
+    };
+    const end_sys_us: i64 = if (comptime builtin.os.tag == .windows) 0 else blk: {
+        const me = std.posix.getrusage(std.posix.rusage.SELF);
+        const kids = std.posix.getrusage(std.posix.rusage.CHILDREN);
+        break :blk timevalToMicros(me.stime) + timevalToMicros(kids.stime);
+    };
     const elapsed_ns = end_time.since(start_time);
     const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
+    const user_s = @as(f64, @floatFromInt(@max(0, end_user_us - start_user_us))) / 1_000_000.0;
+    const sys_s = @as(f64, @floatFromInt(@max(0, end_sys_us - start_sys_us))) / 1_000_000.0;
 
     if (posix_format) {
         // POSIX format: "real %f\nuser %f\nsys %f\n"
         try IO.eprint("real {d:.2}\n", .{elapsed_s});
-        try IO.eprint("user 0.00\n", .{});
-        try IO.eprint("sys 0.00\n", .{});
+        try IO.eprint("user {d:.2}\n", .{user_s});
+        try IO.eprint("sys {d:.2}\n", .{sys_s});
     } else if (verbose) {
         // Verbose format with more details
         try IO.eprint("\n", .{});
@@ -529,11 +579,13 @@ pub fn time(ctx: *BuiltinContext, cmd: *types.ParsedCommand) !i32 {
         } else {
             try IO.eprint("      Real time: {d:.1}ms\n", .{elapsed_ms});
         }
+        try IO.eprint("      User time: {d:.3}s\n", .{user_s});
+        try IO.eprint("       Sys time: {d:.3}s\n", .{sys_s});
     } else {
         // Default format with tabs
         try IO.eprint("\nreal\t{d:.3}s\n", .{elapsed_s});
-        try IO.eprint("user\t0.000s\n", .{});
-        try IO.eprint("sys\t0.000s\n", .{});
+        try IO.eprint("user\t{d:.3}s\n", .{user_s});
+        try IO.eprint("sys\t{d:.3}s\n", .{sys_s});
     }
 
     return exit_code;
@@ -597,17 +649,9 @@ pub fn watch(ctx: *BuiltinContext, cmd: *types.ParsedCommand) !i32 {
     return 0;
 }
 
-/// parallel - stub for running commands in parallel
+/// parallel - not implemented (return explicit non-zero error instead of faking success, BLT-7)
 pub fn parallel(cmd: *types.ParsedCommand) !i32 {
-    if (cmd.args.len == 0) {
-        try IO.eprint("den: parallel: missing command\nden: parallel: usage: parallel command [args...]\n", .{});
-        try IO.eprint("den: parallel: note: parallel is a stub implementation\n", .{});
-        return 1;
-    }
-
-    // Stub implementation - just notify the user
-    try IO.print("parallel: stub implementation - command would run in parallel\n", .{});
-    try IO.print("Command: {s}\n", .{cmd.args[0]});
-
-    return 0;
+    _ = cmd;
+    try IO.eprint("den: parallel: not implemented (use `par-each` for parallel pipeline execution)\n", .{});
+    return 1;
 }

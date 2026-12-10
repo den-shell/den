@@ -394,7 +394,12 @@ fn appendBlock(
     from: []const u8,
     body: []const u8,
 ) !void {
-    const existing = readFile(allocator, path) catch null;
+    // Only treat FileNotFound as absent; propagate all other errors (e.g.
+    // AccessDenied or oversized file) so we never wipe an existing startup file (BLT-6).
+    const existing: ?[]u8 = readFile(allocator, path) catch |err| switch (err) {
+        error.FileNotFound => null,
+        else => return err,
+    };
     defer if (existing) |e| allocator.free(e);
 
     var out: std.ArrayList(u8) = .empty;
@@ -414,9 +419,30 @@ fn appendBlock(
     try out.appendSlice(allocator, end_marker);
     try out.appendSlice(allocator, "\n");
 
-    const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, path, .{ .truncate = true });
-    defer file.close(std.Options.debug_io);
-    try file.writeStreamingAll(std.Options.debug_io, out.items);
+    // Atomic write via sibling temp file + rename so crashes never leave a truncated file
+    var rand_bytes: [8]u8 = undefined;
+    std.Options.debug_io.random(&rand_bytes);
+    const tmp_path = try std.fmt.allocPrint(
+        allocator,
+        "{s}.tmp.{x:0>16}",
+        .{ path, std.mem.readInt(u64, &rand_bytes, .little) },
+    );
+    defer allocator.free(tmp_path);
+
+    {
+        const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, tmp_path, .{ .truncate = true, .exclusive = true });
+        errdefer {
+            file.close(std.Options.debug_io);
+            std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_path) catch {};
+        }
+        try file.writeStreamingAll(std.Options.debug_io, out.items);
+        file.close(std.Options.debug_io);
+    }
+
+    std.Io.Dir.rename(std.Io.Dir.cwd(), tmp_path, std.Io.Dir.cwd(), path, std.Options.debug_io) catch |err| {
+        std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_path) catch {};
+        return err;
+    };
 
     try IO.print("  written to ~/{s}\n", .{std.fs.path.basename(path)});
 }
