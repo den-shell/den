@@ -8,7 +8,7 @@ All numbers on this page are **measured and reproducible** — there are no aspi
 
 - **Tool:** `hyperfine` (warmup runs + many timed runs, mean ± σ reported).
 - **Startup:** `<shell> -c true` — the bare interpreter cost, no rc files.
-- **Command exec:** 500 invocations of an external `/usr/bin/true` in a POSIX `while` loop; per-command figure is the total divided by 500. This is dominated by OS `fork`/`exec`, so all shells land close together.
+- **Command exec:** 100 invocations of an external `/usr/bin/true` in a POSIX `while` loop; per-command figure is the total divided by 100 (verified against 10x sequential external invocations minus startup). This is dominated by OS `fork`/`exec`, so all shells land close together.
 - **Idle memory:** RSS of the shell started with a clean config (`den --norc`, `bash --norc --noprofile -i`, `zsh -f -i`), sampled via `ps`.
 - **Binary size / dependencies:** `stat` and `otool -L`.
 
@@ -17,8 +17,8 @@ All numbers on this page are **measured and reproducible** — there are no aspi
 | | |
 |---|---|
 | **Machine** | Apple M3 Pro, arm64 |
-| **OS** | macOS 27 (Darwin 27.0.0) |
-| **Den** | v0.1.0, `zig build -Doptimize=ReleaseSmall` |
+| **OS** | macOS 27.2.1 (arm64) |
+| **Den** | v0.3.0, `zig build -Doptimize=ReleaseSmall` (stripped) |
 | **Bash** | 3.2.57 (`/bin/bash`) |
 | **Zsh** | 5.9 (`/bin/zsh`) |
 
@@ -26,27 +26,27 @@ All numbers on this page are **measured and reproducible** — there are no aspi
 
 ## Shell comparison
 
-Den is the default `ReleaseSmall` build (stripped).
+Den is the v0.3.0 stripped `ReleaseSmall` build.
 
-| Metric | Den | Bash 3.2 | Zsh 5.9 |
+| Metric | Den 0.3.0 | Bash 3.2 | Zsh 5.9 |
 |---|---|---|---|
-| **Startup** (`-c true`) | 3.9 ms | 1.3 ms | 2.1 ms |
-| **Command exec** (per external cmd) | ~1.99 ms | ~1.76 ms | ~1.96 ms |
-| **Idle memory** (clean config) | 4.6 MB | 2.4 MB | 2.3 MB |
-| **Binary size** | 1.33 MB | 1.29 MB | 1.36 MB |
+| **Startup** (`-c true`) | **2.7 ms** | 1.5 ms | 2.7 ms |
+| **Command exec** (per external cmd) | **~1.6 ms** | ~1.5 ms | ~1.6 ms |
+| **Idle memory** (clean config) | 4.0 MB | 2.6 MB | 2.7 MB |
+| **Binary size** | 2.34 MB | 1.96 MB | 2.05 MB |
 | **Dynamic libraries** | **1** (libSystem) | 2 | 4 |
 
-(Absolute timings shift with machine load; the relative ordering is stable. The reference run above was taken under light load.)
+(Absolute timings shift with machine load; the relative ordering is stable. The reference run above was taken with clean `HOME` and `DEN_NO_UPDATE_CHECK=1`.)
 
 ### Honest interpretation
 
-- **Binary size** is now on par with bash/zsh (1.33 MB) — down from 2.85 MB before the switch to a stripped `ReleaseSmall` build.
-- **Startup** is a few milliseconds for all three — instant to a human. Den is still a touch slower than bash/zsh at bare startup; the gap is largely fixed process/link overhead, not work Den is wasting (config, history, and plugin init are not bottlenecks).
-- **Command execution** is dominated by the OS `fork`/`exec` syscalls, so the shells are within noise of each other; Den is marginally slower than bash.
-- **Idle memory** is currently higher for Den than for bash/zsh — the cost of a richer built-in feature set (completion, autosuggestions, syntax highlighting, git prompt) that in bash/zsh would require external plugins.
-- **Dependencies** are where Den wins cleanly: it links only `libSystem` (libc), while bash also links `libncurses` and zsh links `libpcre`, `libiconv`, and `libncurses`.
+- **Startup** dropped from 3.9 ms (v0.1.0) to **2.7 ms** (v0.3.0) — matching zsh 5.9 and instant to a human. Bash remains ~1 ms faster at bare startup due to smaller fixed init/link overhead.
+- **Command execution** is dominated by the OS `fork`/`exec` syscalls; Den matches zsh (~1.6 ms) and sits right beside bash (~1.5 ms).
+- **Idle memory** dropped from 4.6 MB to **4.0 MB** (after shrinking `LineEditor` and heap-slicing history/undo state) — still higher than bare bash/zsh because Den ships completion, autosuggestions, syntax highlighting, and a git prompt built in with no external plugins.
+- **Binary size** is **2.34 MB** stripped (~1.12 MB `.tar.gz`), reflecting 163 built-in commands, `zunic` Unicode tables, WASM interpreter, LSP server, AI completion, and the SHA-256 self-updater. (System `/bin/bash` and `/bin/zsh` on macOS are multi-architecture universal binaries at ~2.0 MB on disk.)
+- **Dependencies** are where Den wins cleanly: it links only `libSystem` (libc) on macOS and **0** dynamic libraries on static Linux `musl` builds, while bash also links `libncurses` and zsh links `libpcre`, `libiconv`, and `libncurses`.
 
-Reducing startup time and idle footprint is tracked on the [roadmap](../../ROADMAP.md). If you reproduce materially different numbers, please open an issue with your environment.
+Reducing startup time and idle footprint further is tracked on the [roadmap](../.github/ROADMAP.md). If you reproduce materially different numbers, please open an issue with your environment.
 
 ## Reproducing
 
@@ -64,7 +64,7 @@ hyperfine -N --warmup 30 './zig-out/bin/den -c true' 'bash -c true' 'zsh -c true
 
 ## Internal micro-benchmarks
 
-Den also ships Zig micro-benchmarks for its own subsystems (startup, command execution, history, completion, prompt, CPU, memory, concurrency) under [`bench/`](../../bench). These measure Den's internals in isolation — they are not cross-shell comparisons:
+Den also ships Zig micro-benchmarks for its own subsystems (startup, command execution, history, completion, prompt, CPU, memory, concurrency) under [`bench/`](../bench). These measure Den's internals in isolation — they are not cross-shell comparisons:
 
 ```sh
 zig build bench            # build the benchmark executables
