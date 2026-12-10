@@ -91,44 +91,51 @@ pub fn tryFastPath(self: *Shell, input: []const u8) ?i32 {
 
 /// Execute ERR trap if one is set
 pub fn executeErrTrap(self: *Shell) void {
-    // Check if ERR trap is set
-    if (self.signal_handlers.get("ERR")) |handler| {
-        if (handler.len > 0) {
-            // Execute the trap handler
-            // Note: Save and restore last_exit_code to preserve $? for the trap
-            const saved_exit_code = self.last_exit_code;
+    // Prevent infinite recursion when a command inside the ERR trap fails.
+    if (self.in_err_trap) return;
 
-            // Parse and execute the trap handler command
-            var tokenizer = parser_mod.Tokenizer.init(self.allocator, handler);
-            const tokens = tokenizer.tokenize() catch return;
-            defer tokenizer.deinitTokens(tokens);
+    // Check if ERR trap is set and clone before running (the trap may call `trap - ERR`).
+    const handler = self.signal_handlers.get("ERR") orelse return;
+    if (handler.len == 0) return;
+    const handler_copy = self.allocator.dupe(u8, handler) catch return;
+    defer self.allocator.free(handler_copy);
 
-            if (tokens.len == 0) return;
+    self.in_err_trap = true;
+    defer self.in_err_trap = false;
 
-            var parser = parser_mod.Parser.init(self.allocator, tokens);
-            var chain = parser.parse() catch return;
-            defer chain.deinit(self.allocator);
+    // Save and restore last_exit_code to preserve $? for the trap
+    const saved_exit_code = self.last_exit_code;
+    defer self.last_exit_code = saved_exit_code;
 
-            // Expand the command chain (for $?, etc)
-            self.expandCommandChain(&chain) catch return;
+    // Parse and execute the trap handler command
+    var tokenizer = parser_mod.Tokenizer.init(self.allocator, handler_copy);
+    const tokens = tokenizer.tokenize() catch return;
+    defer tokenizer.deinitTokens(tokens);
 
-            // Execute the trap handler (without triggering ERR trap again)
-            var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
-            _ = executor.executeChain(&chain) catch {};
+    if (tokens.len == 0) return;
 
-            // Restore the original exit code
-            self.last_exit_code = saved_exit_code;
-        }
-    }
+    var parser = parser_mod.Parser.init(self.allocator, tokens);
+    var chain = parser.parse() catch return;
+    defer chain.deinit(self.allocator);
+
+    // Expand the command chain (for $?, etc)
+    self.expandCommandChain(&chain) catch return;
+
+    // Execute the trap handler (guarded by in_err_trap against recursion)
+    var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
+    defer executor.deinit();
+    _ = executor.executeChain(&chain) catch {};
 }
 
 /// Execute EXIT trap if one is set (called when shell is about to exit)
 pub fn executeExitTrap(self: *Shell) void {
-    // Check if EXIT trap is set
+    // Clone handler before running in case the trap modifies or unsets itself (`trap - EXIT`).
     if (self.signal_handlers.get("EXIT")) |handler| {
         if (handler.len > 0) {
-            // Execute the trap handler
-            self.executeCommand(handler) catch {};
+            if (self.allocator.dupe(u8, handler)) |handler_copy| {
+                defer self.allocator.free(handler_copy);
+                self.executeCommand(handler_copy) catch {};
+            } else |_| {}
         }
     }
 

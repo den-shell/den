@@ -388,6 +388,8 @@ pub const Shell = struct {
     loop_depth: u32,
     // Flag: last executed chain was an AND-OR list (&&/||), so errexit should not apply
     last_chain_had_and_or: bool,
+    // Re-entrancy guard for ERR trap so failing commands inside an ERR trap don't recurse infinitely
+    in_err_trap: bool = false,
     // Coprocess tracking
     coproc_pid: ?std.posix.pid_t,
     coproc_read_fd: ?std.posix.fd_t,

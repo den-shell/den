@@ -93,9 +93,13 @@ pub fn runPrecmdHooks(self: *Shell) void {
 
     // bash compatibility: PROMPT_COMMAND holds a command line, not a function
     // name, so it goes through the parser rather than the function table.
+    // Clone before executing so hooks that mutate or unset PROMPT_COMMAND cannot UAF.
     if (self.environment.get("PROMPT_COMMAND")) |command| {
         if (command.len > 0) {
-            self.executeCommand(command) catch {};
+            if (self.allocator.dupe(u8, command)) |cmd_copy| {
+                defer self.allocator.free(cmd_copy);
+                self.executeCommand(cmd_copy) catch {};
+            } else |_| {}
         }
     }
 }
@@ -157,10 +161,36 @@ fn callFunctionWithArgs(self: *Shell, name: []const u8, args: []const []const u8
     _ = self.function_manager.executeFunction(self, name, args) catch {};
 }
 
+/// Snapshot a hook array's function names so hooks can safely mutate or
+/// unregister themselves (e.g. `add-zsh-hook -d`) during iteration.
+fn cloneFunctionNames(self: *Shell, array_name: []const u8) ?[][]u8 {
+    const array = self.arrays.get(array_name) orelse return null;
+    if (array.values.len == 0) return null;
+    const names = self.allocator.alloc([]u8, array.values.len) catch return null;
+    var filled: usize = 0;
+    errdefer {
+        for (names[0..filled]) |n| self.allocator.free(n);
+        self.allocator.free(names);
+    }
+    for (array.values) |name| {
+        names[filled] = self.allocator.dupe(u8, name) catch {
+            for (names[0..filled]) |n| self.allocator.free(n);
+            self.allocator.free(names);
+            return null;
+        };
+        filled += 1;
+    }
+    return names;
+}
+
 /// As `callFunctionList`, with arguments passed to each function.
 fn callFunctionListWithArgs(self: *Shell, array_name: []const u8, args: []const []const u8) void {
-    const array = self.arrays.get(array_name) orelse return;
-    for (array.values) |name| {
+    const names = cloneFunctionNames(self, array_name) orelse return;
+    defer {
+        for (names) |n| self.allocator.free(n);
+        self.allocator.free(names);
+    }
+    for (names) |name| {
         if (name.len == 0) continue;
         callFunctionWithArgs(self, name, args);
     }
@@ -171,8 +201,12 @@ fn callFunctionListWithArgs(self: *Shell, array_name: []const u8, args: []const 
 /// than reported, matching zsh, so removing a tool's rc line cannot start
 /// printing errors on every prompt.
 fn callFunctionList(self: *Shell, array_name: []const u8) void {
-    const array = self.arrays.get(array_name) orelse return;
-    for (array.values) |name| {
+    const names = cloneFunctionNames(self, array_name) orelse return;
+    defer {
+        for (names) |n| self.allocator.free(n);
+        self.allocator.free(names);
+    }
+    for (names) |name| {
         if (name.len == 0) continue;
         callFunction(self, name);
     }
