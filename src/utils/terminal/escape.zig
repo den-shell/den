@@ -62,7 +62,7 @@ pub const EscapeSequence = enum {
                 // ESC[<num>~
                 if (bytes[idx] == '~') {
                     var num: u32 = 0;
-                    for (bytes[2..idx]) |d| num = num * 10 + (d - '0');
+                    for (bytes[2..idx]) |d| num = num *| 10 +| (d - '0');
                     return switch (num) {
                         1 => .home,
                         3 => .delete,
@@ -86,16 +86,19 @@ pub const EscapeSequence = enum {
                     if (modifier_end == idx + 1) return if (csiFinished(bytes[idx + 1 ..])) .unknown else null;
 
                     var modifier: u32 = 0;
-                    for (bytes[idx + 1 .. modifier_end]) |d| modifier = modifier * 10 + (d - '0');
+                    for (bytes[idx + 1 .. modifier_end]) |d| modifier = modifier *| 10 +| (d - '0');
 
                     var num: u32 = 0;
-                    for (bytes[2..idx]) |d| num = num * 10 + (d - '0');
+                    for (bytes[2..idx]) |d| num = num *| 10 +| (d - '0');
 
                     return switch (bytes[modifier_end]) {
                         'C' => if (num == 1 and modifier == 3) .alt_f else if (num == 1 and modifier == 5) .ctrl_right else .unknown,
                         'D' => if (num == 1 and modifier == 3) .alt_b else if (num == 1 and modifier == 5) .ctrl_left else .unknown,
                         '~' => if (num == 3 and (modifier == 3 or modifier == 5)) .modified_delete else .unknown,
-                        else => .unknown,
+                        // Multi-parameter CSI sequences like ESC[1;5;123u have another `;`
+                        // or intermediate byte before the final byte (0x40..0x7E); keep
+                        // waiting until csiFinished so trailing bytes never leak as text.
+                        else => if (csiFinished(bytes[modifier_end..])) .unknown else null,
                     };
                 }
 
@@ -165,4 +168,16 @@ test "EscapeSequence.parse recognizes arrows and back-tab" {
         try std.testing.expectEqual(@as(?EscapeSequence, null), EscapeSequence.parse(ctrl_right[0..n]));
     }
     try std.testing.expectEqual(EscapeSequence.ctrl_right, EscapeSequence.parse(ctrl_right).?);
+
+    // Multi-parameter CSI sequences (e.g. kitty keyboard protocol) must wait for
+    // the final byte instead of returning .unknown on the second semicolon.
+    const multi_param = "\x1b[1;5;123u";
+    for (2..multi_param.len) |n| {
+        try std.testing.expectEqual(@as(?EscapeSequence, null), EscapeSequence.parse(multi_param[0..n]));
+    }
+    try std.testing.expectEqual(EscapeSequence.unknown, EscapeSequence.parse(multi_param).?);
+
+    // Extremely long numeric parameters must not panic with integer overflow.
+    try std.testing.expectEqual(EscapeSequence.unknown, EscapeSequence.parse("\x1b[999999999999999~").?);
+    try std.testing.expectEqual(EscapeSequence.unknown, EscapeSequence.parse("\x1b[999999999999999;999999999999999C").?);
 }

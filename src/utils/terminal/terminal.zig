@@ -20,6 +20,30 @@ pub const windows = if (builtin.os.tag == .windows) struct {
     ) callconv(.winapi) std.os.windows.BOOL;
 } else struct {};
 
+/// Async-signal-safe saved terminal state so signals/crashes can restore raw
+/// mode and disable bracketed paste without allocating or taking locks.
+var saved_termios_active: std.atomic.Value(bool) = .init(false);
+var saved_bracketed_paste: std.atomic.Value(bool) = .init(false);
+var saved_termios: if (builtin.os.tag == .windows) u32 else std.posix.termios = undefined;
+
+/// Record whether bracketed paste mode (`ESC[?2004h`) is currently active so
+/// emergency restoration knows to emit `ESC[?2004l`.
+pub fn setBracketedPasteActive(active: bool) void {
+    saved_bracketed_paste.store(active, .release);
+}
+
+/// Async-signal-safe terminal restoration for fatal signals, `SIGTERM`, and
+/// `SIGHUP`: disables bracketed paste and restores saved `termios`.
+pub fn restoreEmergencyTerminalState() void {
+    if (comptime builtin.os.tag == .windows) return;
+    if (saved_bracketed_paste.swap(false, .acq_rel)) {
+        _ = std.c.write(posix.STDOUT_FILENO, "\x1b[?2004l", 8);
+    }
+    if (saved_termios_active.swap(false, .acq_rel)) {
+        terminal_mode.set(posix.STDIN_FILENO, .NOW, saved_termios) catch {};
+    }
+}
+
 /// Terminal mode management and raw input handling
 pub const Terminal = struct {
     original_termios: if (builtin.os.tag == .windows) ?u32 else ?std.posix.termios = null,
@@ -49,6 +73,8 @@ pub const Terminal = struct {
         const stdin_fd = posix.STDIN_FILENO;
         const original = try terminal_mode.get(stdin_fd);
         self.original_termios = original;
+        saved_termios = original;
+        saved_termios_active.store(true, .release);
 
         var raw = original;
 
@@ -83,7 +109,10 @@ pub const Terminal = struct {
         // that was already queued - the rest of a multi-line paste from a
         // terminal without bracketed paste, or keys typed ahead while the last
         // command ran - so it never reached the editor.
-        try terminal_mode.set(stdin_fd, .NOW, raw);
+        terminal_mode.set(stdin_fd, .NOW, raw) catch |err| {
+            saved_termios_active.store(false, .release);
+            return err;
+        };
         self.is_raw = true;
     }
 
@@ -156,6 +185,7 @@ pub const Terminal = struct {
 
         const stdin_fd = posix.STDIN_FILENO;
         // TCSANOW keeps queued input for the next prompt (see enableRawMode).
+        saved_termios_active.store(false, .release);
         try terminal_mode.set(stdin_fd, .NOW, self.original_termios.?);
         self.is_raw = false;
     }
@@ -196,14 +226,36 @@ pub const Terminal = struct {
             return buf[0];
         }
 
-        var buf: [1]u8 = undefined;
-        const bytes_read = posix.read(posix.STDIN_FILENO, &buf) catch |err| {
-            if (err == error.WouldBlock) return null;
+        // Use poll() before read() so a 100ms timeout is clearly distinguished
+        // from true EOF / PTY hangup (with VMIN=0, VTIME=1, bare read() returns
+        // 0 in both cases, causing orphaned shells to spin forever on hangup).
+        var fds = [_]posix.pollfd{.{
+            .fd = posix.STDIN_FILENO,
+            .events = posix.POLL.IN,
+            .revents = 0,
+        }};
+        const ready = posix.poll(&fds, 100) catch |err| {
+            if (err == error.Interrupted) return null;
             return err;
         };
+        if (ready == 0) return null; // 100ms timeout, no input yet
 
-        if (bytes_read == 0) return null;
-        return buf[0];
+        if ((fds[0].revents & (posix.POLL.ERR | posix.POLL.NVAL)) != 0) {
+            return error.EndOfStream;
+        }
+        if ((fds[0].revents & posix.POLL.IN) != 0) {
+            var buf: [1]u8 = undefined;
+            const bytes_read = posix.read(posix.STDIN_FILENO, &buf) catch |err| {
+                if (err == error.WouldBlock or err == error.Interrupted) return null;
+                return err;
+            };
+            if (bytes_read == 0) return error.EndOfStream;
+            return buf[0];
+        }
+        if ((fds[0].revents & posix.POLL.HUP) != 0) {
+            return error.EndOfStream;
+        }
+        return null;
     }
 
     /// Whether another byte of input is already waiting to be read. Bytes

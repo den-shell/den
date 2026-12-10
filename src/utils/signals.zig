@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const terminal_util = @import("terminal/terminal.zig");
 
 /// Signal handler state — bitmask so concurrent SIGINT and SIGTERM never overwrite each other.
 const BIT_INT: u32 = 1 << 0;
@@ -134,6 +135,23 @@ pub fn installHandlers() !void {
     std.posix.sigaction(std.posix.SIG.TSTP, &ign_action, null);
     std.posix.sigaction(std.posix.SIG.TTIN, &ign_action, null);
     std.posix.sigaction(std.posix.SIG.TTOU, &ign_action, null);
+
+    // Restore raw mode and bracketed paste on hangup or fatal crash before
+    // re-raising with SIG_DFL (SA.RESETHAND ensures we never loop).
+    var crash_action = std.posix.Sigaction{
+        .handler = .{ .handler = handleFatalSignal },
+        .mask = empty_mask,
+        .flags = std.posix.SA.RESETHAND,
+    };
+    std.posix.sigaction(std.posix.SIG.HUP, &crash_action, null);
+    std.posix.sigaction(std.posix.SIG.SEGV, &crash_action, null);
+    std.posix.sigaction(std.posix.SIG.ABRT, &crash_action, null);
+    std.posix.sigaction(std.posix.SIG.BUS, &crash_action, null);
+}
+
+fn handleFatalSignal(sig: std.posix.SIG) callconv(.c) void {
+    terminal_util.restoreEmergencyTerminalState();
+    _ = std.c.raise(sig);
 }
 
 /// Signal handler function - accept the platform-appropriate signal type
@@ -146,6 +164,7 @@ fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
             _ = pending_signals.fetchOr(BIT_INT, .release);
         },
         .terminate => {
+            terminal_util.restoreEmergencyTerminalState();
             _ = pending_signals.fetchOr(BIT_TERM, .release);
         },
         .winch => {
@@ -185,10 +204,24 @@ const c_tcsetpgrp = if (builtin.os.tag == .windows) struct {
 }.tcsetpgrp;
 
 /// Transfer controlling terminal foreground process group (best-effort; only on TTY).
+/// Temporarily ignores SIGTTOU around tcsetpgrp() so a background process group
+/// (including a freshly setpgid'd child or a `-i -c` shell) is never stopped by
+/// the kernel while transferring terminal control.
 pub fn setForegroundPgrp(pgid: if (builtin.os.tag == .windows) i32 else std.posix.pid_t) void {
     if (comptime builtin.os.tag == .windows) return;
+    if (pgid <= 0) return;
     if (std.c.isatty(std.posix.STDIN_FILENO) != 1) return;
+    var ign = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = std.posix.sigemptyset(),
+        .flags = 0,
+    };
+    var prev: std.posix.Sigaction = undefined;
+    const saved = std.c.sigaction(std.posix.SIG.TTOU, &ign, &prev) == 0;
     _ = c_tcsetpgrp(std.posix.STDIN_FILENO, pgid);
+    if (saved) {
+        _ = std.c.sigaction(std.posix.SIG.TTOU, &prev, null);
+    }
 }
 
 /// Check if window size changed and reset the flag
@@ -274,6 +307,10 @@ pub fn resetHandlers() !void {
     std.posix.sigaction(std.posix.SIG.TSTP, &dfl_action, null);
     std.posix.sigaction(std.posix.SIG.TTIN, &dfl_action, null);
     std.posix.sigaction(std.posix.SIG.TTOU, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.HUP, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.SEGV, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.ABRT, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.BUS, &dfl_action, null);
     pending_signals.store(0, .release);
 }
 

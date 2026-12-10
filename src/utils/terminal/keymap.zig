@@ -784,7 +784,7 @@ pub fn fallbackWidget(id: KeymapId, b: u8) ?Widget {
     return switch (id) {
         .emacs, .viins => if (printable) .self_insert else null,
         .vireplace => if (printable) .vi_replace_char else null,
-        .isearch => if (b >= 0x20 and b <= 0x7E)
+        .isearch => if (printable)
             .isearch_insert
         else
             .isearch_accept_and_redispatch,

@@ -18,8 +18,9 @@ const builtin = @import("builtin");
 const zunic = @import("zunic");
 
 // Import from sibling modules
-const Terminal = @import("terminal.zig").Terminal;
-const windows = @import("terminal.zig").windows;
+const terminal_mod = @import("terminal.zig");
+const Terminal = terminal_mod.Terminal;
+const windows = terminal_mod.windows;
 const ansi = @import("../ansi.zig");
 const EscapeSequence = @import("escape.zig").EscapeSequence;
 const types = @import("types.zig");
@@ -124,7 +125,7 @@ fn completionReplacement(path_prefix: []const u8, candidate: []const u8, scratch
 }
 
 fn completionText(candidate: []const u8) []const u8 {
-    return if (candidate.len > 0 and (candidate[0] == '\x02' or candidate[0] == '\x03'))
+    return if (candidate.len > 0 and (candidate[0] == '\x02' or candidate[0] == '\x03' or candidate[0] == '\x04'))
         candidate[1..]
     else
         candidate;
@@ -250,7 +251,7 @@ pub const LineEditor = struct {
     terminal: Terminal = .{},
     prompt: []const u8 = "",
     ps2_prompt: []const u8 = "> ", // Continuation prompt for multi-line input
-    history: ?*[1000]?[]const u8 = null,
+    history: ?[]?[]const u8 = null,
     history_count: ?*usize = null,
     history_index: ?usize = null,
     saved_line: ?[]const u8 = null, // Save current line when browsing history
@@ -283,8 +284,8 @@ pub const LineEditor = struct {
     reverse_search_query_len: usize = 0,
     reverse_search_match: ?[]const u8 = null,
     reverse_search_history_index: usize = 0,
-    // Undo/Redo support
-    undo_stack: [50]UndoState = undefined,
+    // Undo/Redo support (heap-sliced per entry so LineEditor stays <8 KB instead of 278 KB)
+    undo_stack: [50]?UndoState = @splat(null),
     undo_stack_size: usize = 0,
     undo_index: usize = 0, // Current position in undo stack
     // Multi-line input support
@@ -306,9 +307,8 @@ pub const LineEditor = struct {
     // Vi last command for repeat with '.'
     vi_last_cmd: ?u8 = null,
     vi_last_count: usize = 1,
-    // Emacs-style kill ring
-    kill_ring: [16][4096]u8 = undefined,
-    kill_ring_lens: [16]usize = @splat(0),
+    // Emacs-style kill ring (heap-sliced per entry)
+    kill_ring: [16]?[]u8 = @splat(null),
     kill_ring_count: usize = 0,
     kill_ring_index: usize = 0, // Current position for yank-pop
     // Fuzzy search mode (Ctrl+S to toggle during reverse search)
@@ -429,8 +429,7 @@ pub const LineEditor = struct {
     const DiscardEscape = enum { none, csi, string, string_esc };
 
     const UndoState = struct {
-        buffer: [4096]u8,
-        length: usize,
+        text: []u8,
         cursor: usize,
     };
 
@@ -442,7 +441,7 @@ pub const LineEditor = struct {
         };
     }
 
-    pub fn setHistory(self: *LineEditor, history: *[1000]?[]const u8, count: *usize) void {
+    pub fn setHistory(self: *LineEditor, history: []?[]const u8, count: *usize) void {
         self.history = history;
         self.history_count = count;
     }
@@ -510,56 +509,65 @@ pub const LineEditor = struct {
         self.vi_mode = .normal;
         self.vi_pending_op = null;
         self.numeric_arg = 0;
-        // Move cursor back one if not at start (vi convention)
+        // Move cursor back one grapheme if at end of line (vi convention)
         if (self.cursor > 0 and self.cursor == self.length) {
-            self.cursor -= 1;
+            self.cursor = self.graphemeAt(self.cursor - 1).start.value;
         }
     }
 
-    /// Move forward by one word (vi style)
+    /// Move forward by one word (vi style), stepping by grapheme spans so
+    /// multi-byte UTF-8 characters are never split mid-codepoint.
     fn moveForwardWord(self: *LineEditor) void {
         // Vi's `w` lands on the first character of the next word. This used to
         // skip the separators and then the word, which stops at the end of the
         // current word -- that is `e`, and it left `dw` deleting "alpha" out of
         // "alpha beta" rather than "alpha ".
         while (self.cursor < self.length and isWordChar(self.buffer[self.cursor])) {
-            self.cursor += 1;
+            self.cursor = self.graphemeAt(self.cursor).end.value;
         }
         while (self.cursor < self.length and !isWordChar(self.buffer[self.cursor])) {
-            self.cursor += 1;
+            self.cursor = self.graphemeAt(self.cursor).end.value;
         }
     }
 
-    /// Move backward by one word (vi style)
+    /// Move backward by one word (vi style), grapheme-aware.
     fn moveBackwardWord(self: *LineEditor) void {
         if (self.cursor == 0) return;
-        self.cursor -= 1;
-        // Skip spaces
+        self.cursor = self.graphemeAt(self.cursor - 1).start.value;
+        // Skip non-word separators
         while (self.cursor > 0 and !isWordChar(self.buffer[self.cursor])) {
-            self.cursor -= 1;
+            self.cursor = self.graphemeAt(self.cursor - 1).start.value;
         }
         // Find start of word
-        while (self.cursor > 0 and isWordChar(self.buffer[self.cursor - 1])) {
-            self.cursor -= 1;
+        while (self.cursor > 0) {
+            const prev_start = self.graphemeAt(self.cursor - 1).start.value;
+            if (!isWordChar(self.buffer[prev_start])) break;
+            self.cursor = prev_start;
         }
     }
 
-    /// Move to end of current word
+    /// Move to end of current word, grapheme-aware.
     fn moveToEndOfWord(self: *LineEditor) void {
         if (self.cursor >= self.length) return;
-        self.cursor += 1;
-        // Skip spaces
+        const first_next = self.graphemeAt(self.cursor).end.value;
+        if (first_next >= self.length) return;
+        self.cursor = first_next;
+        // Skip non-word separators
         while (self.cursor < self.length and !isWordChar(self.buffer[self.cursor])) {
-            self.cursor += 1;
+            const next = self.graphemeAt(self.cursor).end.value;
+            if (next >= self.length) return;
+            self.cursor = next;
         }
-        // Find end of word
-        while (self.cursor < self.length - 1 and isWordChar(self.buffer[self.cursor + 1])) {
-            self.cursor += 1;
+        // Advance while the following grapheme is still a word character
+        while (self.cursor < self.length) {
+            const next = self.graphemeAt(self.cursor).end.value;
+            if (next >= self.length or !isWordChar(self.buffer[next])) break;
+            self.cursor = next;
         }
     }
 
     fn isWordChar(c: u8) bool {
-        return std.ascii.isAlphanumeric(c) or c == '_';
+        return std.ascii.isAlphanumeric(c) or c == '_' or c >= 0x80;
     }
 
     /// Check if input is incomplete and needs continuation
@@ -724,29 +732,95 @@ pub const LineEditor = struct {
         try self.writeBytes("\x07");
     }
 
-    /// Overwrite the character under the cursor (vi replace mode).
+    /// Read any remaining UTF-8 continuation bytes for `lead` into `out`.
+    fn readUtf8Codepoint(self: *LineEditor, lead: u8, out: *[4]u8) !usize {
+        out[0] = lead;
+        const total = utf8SeqLen(lead);
+        var got: usize = 1;
+        while (got < total) : (got += 1) {
+            const b = (try self.nextByte()) orelse break;
+            if (!isUtf8Continuation(b)) {
+                self.pushBack(&.{b});
+                break;
+            }
+            out[got] = b;
+        }
+        return got;
+    }
+
+    /// Overwrite the grapheme under the cursor (vi replace mode).
     fn viReplaceChar(self: *LineEditor, key: []const u8) !void {
         if (key.len == 0 or self.cursor >= self.length) return;
+        var repl: [4]u8 = undefined;
+        const repl_len: usize = if (key.len > 1) blk: {
+            const n = @min(key.len, repl.len);
+            @memcpy(repl[0..n], key[0..n]);
+            break :blk n;
+        } else if (key[0] >= 0xC2)
+            try self.readUtf8Codepoint(key[0], &repl)
+        else blk: {
+            repl[0] = key[0];
+            break :blk 1;
+        };
+
+        const span = self.graphemeAt(self.cursor);
+        const old_len = span.end.value - span.start.value;
+        const new_total = self.length - old_len + repl_len;
+        if (new_total > self.buffer.len) return;
+
         self.saveUndoState();
-        self.buffer[self.cursor] = key[0];
-        if (self.cursor < self.length - 1) self.cursor += 1;
+        const tail_len = self.length - span.end.value;
+        if (repl_len < old_len) {
+            std.mem.copyForwards(
+                u8,
+                self.buffer[span.start.value + repl_len .. span.start.value + repl_len + tail_len],
+                self.buffer[span.end.value..self.length],
+            );
+        } else if (repl_len > old_len) {
+            std.mem.copyBackwards(
+                u8,
+                self.buffer[span.start.value + repl_len .. span.start.value + repl_len + tail_len],
+                self.buffer[span.end.value..self.length],
+            );
+        }
+        @memcpy(self.buffer[span.start.value .. span.start.value + repl_len], repl[0..repl_len]);
+        self.length = new_total;
+        const after_repl = span.start.value + repl_len;
+        if (after_repl < self.length) {
+            self.cursor = after_repl;
+        } else {
+            self.cursor = span.start.value;
+        }
         try self.redrawLine();
     }
 
-    /// Add a character to the incremental-search query.
+    /// Add a character (ASCII or UTF-8) to the incremental-search query.
     fn isearchInsert(self: *LineEditor, key: []const u8) !void {
         if (key.len == 0) return;
-        if (self.reverse_search_query_len >= self.reverse_search_query.len) return;
-        self.reverse_search_query[self.reverse_search_query_len] = key[0];
-        self.reverse_search_query_len += 1;
+        var bytes: [4]u8 = undefined;
+        const n: usize = if (key.len > 1) blk: {
+            const k = @min(key.len, bytes.len);
+            @memcpy(bytes[0..k], key[0..k]);
+            break :blk k;
+        } else if (key[0] >= 0xC2)
+            try self.readUtf8Codepoint(key[0], &bytes)
+        else blk: {
+            bytes[0] = key[0];
+            break :blk 1;
+        };
+        if (self.reverse_search_query_len + n > self.reverse_search_query.len) return;
+        @memcpy(self.reverse_search_query[self.reverse_search_query_len .. self.reverse_search_query_len + n], bytes[0..n]);
+        self.reverse_search_query_len += n;
         if (self.history_count) |count| self.reverse_search_history_index = count.*;
         try self.updateReverseSearch();
     }
 
-    /// Remove the last character from the incremental-search query.
+    /// Remove the last grapheme/UTF-8 character from the incremental-search query.
     fn isearchDeleteChar(self: *LineEditor) !void {
         if (self.reverse_search_query_len == 0) return;
-        self.reverse_search_query_len -= 1;
+        var q = self.reverse_search_query_len - 1;
+        while (q > 0 and isUtf8Continuation(self.reverse_search_query[q])) : (q -= 1) {}
+        self.reverse_search_query_len = q;
         if (self.history_count) |count| self.reverse_search_history_index = count.*;
         try self.updateReverseSearch();
     }
@@ -764,6 +838,7 @@ pub const LineEditor = struct {
     /// stop bracketed paste, and move off the prompt line.
     pub fn pauseForWidget(self: *LineEditor) !void {
         self.clearSuggestion();
+        terminal_mod.setBracketedPasteActive(false);
         self.writeBytes("\x1B[?2004l") catch {};
         try self.writeBytes("\r\n");
         try self.terminal.disableRawMode();
@@ -772,14 +847,10 @@ pub const LineEditor = struct {
     /// Step back in afterwards and repaint the line.
     pub fn resumeAfterWidget(self: *LineEditor) !void {
         try self.terminal.enableRawMode();
+        terminal_mod.setBracketedPasteActive(true);
         self.writeBytes("\x1B[?2004h") catch {};
         self.resetRenderedRowToPrompt();
-        try self.displayPrompt();
-        if (self.length > 0) try self.writeBytes(self.buffer[0..self.length]);
-        if (self.cursor < self.length) {
-            var i = self.length - self.cursor;
-            while (i > 0) : (i -= 1) try self.writeBytes("\x1B[D");
-        }
+        try self.redrawLine();
     }
 
     /// Replace the line with what a widget left behind.
@@ -815,7 +886,9 @@ pub const LineEditor = struct {
     }
 
     fn viAddNext(self: *LineEditor) void {
-        if (self.cursor < self.length) self.cursor += 1;
+        if (self.cursor < self.length) {
+            self.cursor = self.graphemeAt(self.cursor).end.value;
+        }
         self.viEnterInsertMode();
     }
 
@@ -1773,26 +1846,26 @@ pub const LineEditor = struct {
                         self.numeric_arg = 0;
                         self.universal_pending = false;
                     }
-                    self.numeric_arg = self.numeric_arg * 10 + (digit - '0');
+                    self.numeric_arg = @min(self.numeric_arg *| 10 +| (digit - '0'), 100_000);
                 }
             },
             .universal_argument => {
                 // Four, then four times that for each repeat. Digits typed after
                 // it replace the value rather than multiplying it, which falls
                 // out of digit-argument building from zero -- so reset here.
-                self.numeric_arg = if (self.numeric_arg == 0) 4 else self.numeric_arg * 4;
+                self.numeric_arg = if (self.numeric_arg == 0) 4 else @min(self.numeric_arg *| 4, 100_000);
                 self.universal_pending = true;
             },
             .vi_digit_or_beginning_of_line => {
                 if (self.numeric_arg == 0) {
                     try self.moveCursorHome();
                 } else {
-                    self.numeric_arg *= 10;
+                    self.numeric_arg = @min(self.numeric_arg *| 10, 100_000);
                 }
             },
             .vi_end_of_line => {
-                // Vi's `$`: the last character, not past it.
-                self.cursor = if (self.length > 0) self.length - 1 else 0;
+                // Vi's `$`: start of the last grapheme, not past it.
+                self.cursor = if (self.length > 0) self.graphemeAt(self.length - 1).start.value else 0;
                 try self.redrawLine();
             },
             // Operators are resolved in invokeBinding, which has the pending
@@ -2060,8 +2133,12 @@ pub const LineEditor = struct {
         // ESC[200~ ... ESC[201~. The defer disables it on every exit path so we
         // never leave the user's terminal stuck in bracketed-paste mode after
         // Den hands control back. See handlePaste for how the text is consumed.
+        terminal_mod.setBracketedPasteActive(true);
         self.writeBytes("\x1B[?2004h") catch {};
-        defer self.writeBytes("\x1B[?2004l") catch {};
+        defer {
+            terminal_mod.setBracketedPasteActive(false);
+            self.writeBytes("\x1B[?2004l") catch {};
+        }
         if (self.shell_integration) self.writeBytes("\x1b]133;B\x1b\\") catch {};
 
         // Reset state
@@ -2099,6 +2176,24 @@ pub const LineEditor = struct {
         self.vi_replay_remaining = 0;
 
         while (true) {
+            // Poll pending signals (SIGTERM / SIGINT) so the editor never
+            // ignores termination while waiting at the prompt.
+            if (self.terminal.script == null) {
+                if (signals.checkSignal()) |sig| {
+                    switch (sig) {
+                        .terminate => {
+                            try self.terminal.disableRawMode();
+                            return null;
+                        },
+                        .interrupt => {
+                            try self.terminal.disableRawMode();
+                            return error.Interrupted;
+                        },
+                        .winch, .none => {},
+                    }
+                }
+            }
+
             // Check for window resize (SIGWINCH)
             if (signals.checkWindowSizeChanged()) {
                 // Terminal was resized - redraw the current line
@@ -2397,16 +2492,47 @@ pub const LineEditor = struct {
             try self.writeBytes("\r\x1B[K");
         }
 
-        // Show reverse search prompt (indicate fuzzy mode with 'f')
+        // Show reverse search prompt (indicate fuzzy mode with 'f').
+        // Format dynamically and truncate long matches to terminal width so
+        // matching a >512-byte history entry never overflows a fixed buffer.
         const query = self.reverse_search_query[0..self.reverse_search_query_len];
         const mode_prefix = if (self.fuzzy_search_mode) "fuzzy-" else "";
-        var prompt_buf: [512]u8 = undefined;
-        const search_prompt = if (self.reverse_search_match) |match|
-            try std.fmt.bufPrint(&prompt_buf, "({s}reverse-i-search)`{s}': {s}", .{ mode_prefix, query, match })
-        else
-            try std.fmt.bufPrint(&prompt_buf, "(failed {s}reverse-i-search)`{s}': ", .{ mode_prefix, query });
+        const term_cols: usize = if (signals.getWindowSize()) |ws|
+            (if (ws.cols > 0) @as(usize, ws.cols) else 80)
+        else |_|
+            80;
 
-        try self.writeBytes(search_prompt);
+        var out: std.ArrayList(u8) = .empty;
+        defer out.deinit(self.allocator);
+
+        if (self.reverse_search_match) |match| {
+            try out.appendSlice(self.allocator, "(");
+            try out.appendSlice(self.allocator, mode_prefix);
+            try out.appendSlice(self.allocator, "reverse-i-search)`");
+            try out.appendSlice(self.allocator, query);
+            try out.appendSlice(self.allocator, "': ");
+            const max_match_cols = if (term_cols > out.items.len + 4) term_cols - out.items.len - 1 else 64;
+            const max_match_bytes = @min(match.len, max_match_cols * 4);
+            var end: usize = 0;
+            var cols_used: usize = 0;
+            var clusters = zunic.text(match[0..max_match_bytes]).graphemes().measured().iterator();
+            while (clusters.next()) |span| {
+                const w = @as(usize, span.columns);
+                if (cols_used + w > max_match_cols) break;
+                cols_used += w;
+                end = span.end.value;
+            }
+            try out.appendSlice(self.allocator, match[0..end]);
+            if (end < match.len) try out.appendSlice(self.allocator, "...");
+        } else {
+            try out.appendSlice(self.allocator, "(failed ");
+            try out.appendSlice(self.allocator, mode_prefix);
+            try out.appendSlice(self.allocator, "reverse-i-search)`");
+            try out.appendSlice(self.allocator, query);
+            try out.appendSlice(self.allocator, "': ");
+        }
+
+        try self.writeBytes(out.items);
     }
 
     /// Accept reverse search result
@@ -2688,6 +2814,7 @@ pub const LineEditor = struct {
         var matched: usize = 0;
 
         while (true) {
+            if (self.terminal.script == null and signals.hasPendingSignal()) break;
             const byte = (try self.nextByte()) orelse {
                 // No byte ready yet — wait briefly; a paste arrives as a burst,
                 // so this only spins at the very end.
@@ -2839,12 +2966,19 @@ pub const LineEditor = struct {
     }
 
     /// Scan from the beginning so boundaries also account for regional-indicator pairs.
+    /// Clamps safely instead of hitting `unreachable` if `offset >= self.length`.
     fn graphemeAt(self: *const LineEditor, offset: usize) zunic.Span {
-        var clusters = zunic.text(self.buffer[0..self.length]).graphemes().iterator();
-        while (clusters.next()) |span| {
-            if (offset < span.end.value) return span;
+        if (self.length == 0) {
+            return .{ .start = .{ .value = 0 }, .end = .{ .value = 0 } };
         }
-        unreachable;
+        const target = @min(offset, self.length - 1);
+        var clusters = zunic.text(self.buffer[0..self.length]).graphemes().iterator();
+        var last_span: zunic.Span = .{ .start = .{ .value = 0 }, .end = .{ .value = self.length } };
+        while (clusters.next()) |span| {
+            if (target < span.end.value) return span;
+            last_span = span;
+        }
+        return last_span;
     }
 
     /// An insertion or deletion can join the text on either side of the caret.
@@ -2930,57 +3064,40 @@ pub const LineEditor = struct {
     }
 
     fn transposeChars(self: *LineEditor) !void {
-        // Need at least 2 characters to transpose
-        if (self.length < 2) return;
-        if (self.cursor == 0) return;
+        // Need at least 2 graphemes to transpose
+        if (self.length < 2 or self.cursor == 0) return;
 
-        // Clear history search when user transposes
+        const span2 = if (self.cursor == self.length)
+            self.graphemeAt(self.length - 1)
+        else
+            self.graphemeAt(self.cursor);
+        if (span2.start.value == 0) return;
+        const span1 = self.graphemeAt(span2.start.value - 1);
+
+        const len1 = span1.end.value - span1.start.value;
+        const len2 = span2.end.value - span2.start.value;
+        if (len1 == 0 or len2 == 0 or span1.end.value != span2.start.value) return;
+
+        self.saveUndoState();
         self.clearHistorySearch();
 
-        var pos1: usize = undefined;
-        var pos2: usize = undefined;
-
-        if (self.cursor == self.length) {
-            // At end of line: swap last two characters
-            pos1 = self.length - 2;
-            pos2 = self.length - 1;
+        // Swap the two grapheme byte slices using a small scratch copy
+        var tmp_buf: [64]u8 = undefined;
+        const total = len1 + len2;
+        if (total <= tmp_buf.len) {
+            @memcpy(tmp_buf[0..len2], self.buffer[span2.start.value..span2.end.value]);
+            @memcpy(tmp_buf[len2..total], self.buffer[span1.start.value..span1.end.value]);
+            @memcpy(self.buffer[span1.start.value .. span1.start.value + total], tmp_buf[0..total]);
         } else {
-            // Middle of line: swap char before cursor with char at cursor
-            pos1 = self.cursor - 1;
-            pos2 = self.cursor;
+            const heap_tmp = try self.allocator.alloc(u8, total);
+            defer self.allocator.free(heap_tmp);
+            @memcpy(heap_tmp[0..len2], self.buffer[span2.start.value..span2.end.value]);
+            @memcpy(heap_tmp[len2..total], self.buffer[span1.start.value..span1.end.value]);
+            @memcpy(self.buffer[span1.start.value .. span1.start.value + total], heap_tmp);
         }
 
-        // Swap the characters
-        const temp = self.buffer[pos1];
-        self.buffer[pos1] = self.buffer[pos2];
-        self.buffer[pos2] = temp;
-
-        // Redraw the affected area
-        // Move cursor to pos1
-        while (self.cursor > pos1) {
-            try self.writeBytes("\x1B[D");
-            self.cursor -= 1;
-        }
-        while (self.cursor < pos1) {
-            try self.writeBytes("\x1B[C");
-            self.cursor += 1;
-        }
-
-        // Redraw from pos1 to end
-        try self.writeBytes(self.buffer[pos1..self.length]);
-
-        // Position cursor after the transposed pair
-        const target_pos = pos2 + 1;
-        while (self.cursor < target_pos and self.cursor < self.length) {
-            try self.writeBytes("\x1B[C");
-            self.cursor += 1;
-        }
-
-        // Move cursor back to where it should be
-        while (self.cursor > target_pos) {
-            try self.writeBytes("\x1B[D");
-            self.cursor -= 1;
-        }
+        self.cursor = span1.start.value + total;
+        try self.redrawLine();
     }
 
     fn moveCursorHome(self: *LineEditor) !void {
@@ -3025,34 +3142,10 @@ pub const LineEditor = struct {
 
         // Move remaining characters to start
         const remaining = self.length - self.cursor;
-        var i: usize = 0;
-        while (i < remaining) : (i += 1) {
-            self.buffer[i] = self.buffer[self.cursor + i];
-        }
+        std.mem.copyForwards(u8, self.buffer[0..remaining], self.buffer[self.cursor..self.length]);
         self.length = remaining;
-
-        // Move cursor to home
-        while (self.cursor > 0) {
-            try self.writeBytes("\x1B[D");
-            self.cursor -= 1;
-        }
-
-        // Redraw line
-        try self.writeBytes(self.buffer[0..self.length]);
-        try self.writeBytes("\x1B[K");
-
-        // The remaining text was just rewritten from column 0, so the terminal
-        // cursor sits at its end; walk it back to the start.
-        //
-        // This loop used to test `self.cursor < self.length` without ever
-        // changing `self.cursor`, which is already 0 by this point -- so it
-        // never terminated whenever any text followed the cursor. Ctrl+U with
-        // the cursor mid-line hung the shell, spinning on cursor-left escapes.
-        var back: usize = self.length;
-        while (back > 0) : (back -= 1) {
-            try self.writeBytes("\x1B[D");
-        }
         self.cursor = 0;
+        try self.redrawLine();
     }
 
     /// Push text to the kill ring
@@ -3067,8 +3160,11 @@ pub const LineEditor = struct {
         else
             (self.kill_ring_index + 1) % self.kill_ring.len;
 
-        @memcpy(self.kill_ring[idx][0..text.len], text);
-        self.kill_ring_lens[idx] = text.len;
+        const copy = self.allocator.dupe(u8, text) catch return;
+        if (self.kill_ring[idx]) |old| {
+            self.allocator.free(old);
+        }
+        self.kill_ring[idx] = copy;
 
         if (self.kill_ring_count < self.kill_ring.len) {
             self.kill_ring_count += 1;
@@ -3105,7 +3201,12 @@ pub const LineEditor = struct {
 
         // Step back one entry and insert that instead.
         self.kill_ring_index = (self.kill_ring_index + populated - 1) % populated;
-        const len = self.kill_ring_lens[self.kill_ring_index];
+        const entry = self.kill_ring[self.kill_ring_index] orelse {
+            self.cursor = at;
+            try self.redrawLine();
+            return;
+        };
+        const len = entry.len;
         if (self.length + len > self.buffer.len) {
             self.cursor = at;
             try self.redrawLine();
@@ -3117,7 +3218,7 @@ pub const LineEditor = struct {
             j -= 1;
             self.buffer[j + len] = self.buffer[j];
         }
-        @memcpy(self.buffer[at .. at + len], self.kill_ring[self.kill_ring_index][0..len]);
+        @memcpy(self.buffer[at .. at + len], entry);
         self.length += len;
         self.cursor = at + len;
 
@@ -3131,7 +3232,8 @@ pub const LineEditor = struct {
         if (self.kill_ring_count == 0) return;
 
         const idx = self.kill_ring_index;
-        const len = self.kill_ring_lens[idx];
+        const entry = self.kill_ring[idx] orelse return;
+        const len = entry.len;
         if (len == 0) return;
 
         // Save state for undo
@@ -3148,7 +3250,7 @@ pub const LineEditor = struct {
         }
 
         // Insert yanked text
-        @memcpy(self.buffer[self.cursor .. self.cursor + len], self.kill_ring[idx][0..len]);
+        @memcpy(self.buffer[self.cursor .. self.cursor + len], entry);
         self.length += len;
         self.last_yank_at = self.cursor;
         self.last_yank_len = len;
@@ -3407,11 +3509,8 @@ pub const LineEditor = struct {
         defer self.allocator.free(scored);
 
         for (completions, 0..) |completion, i| {
-            // Strip marker if present
-            const text = if (completion.len > 0 and (completion[0] == '\x02' or completion[0] == '\x03'))
-                completion[1..]
-            else
-                completion;
+            // Strip marker if present (\x02 subcommand, \x03 branch, \x04 package script)
+            const text = completionText(completion);
             const without_trailing_slash = std.mem.trimEnd(u8, text, "/");
             const match_text = std.fs.path.basename(without_trailing_slash);
 
@@ -3731,9 +3830,9 @@ pub const LineEditor = struct {
                 if (idx >= completions.len) break;
 
                 const completion = completions[idx];
-                const is_script = completion.len > 0 and completion[0] == '\x02';
                 const is_branch = completion.len > 0 and completion[0] == '\x03';
-                const display_text = if (is_script or is_branch) completion[1..] else completion;
+                const is_pkg_script = completion.len > 0 and completion[0] == '\x04';
+                const display_text = completionText(completion);
                 const is_dir = display_text.len > 0 and display_text[display_text.len - 1] == '/';
                 const name_part = if (is_dir) display_text[0 .. display_text.len - 1] else display_text;
 
@@ -3744,6 +3843,10 @@ pub const LineEditor = struct {
                     try self.writeBytes("\x1b[0m");
                 } else if (is_branch) {
                     try self.writeBytes("\x1b[1;35m");
+                    try self.writeBytes(display_text);
+                    try self.writeBytes("\x1b[0m");
+                } else if (is_pkg_script) {
+                    try self.writeBytes("\x1b[1;32m");
                     try self.writeBytes(display_text);
                     try self.writeBytes("\x1b[0m");
                 } else if (is_dir) {
@@ -3794,9 +3897,9 @@ pub const LineEditor = struct {
                 if (idx >= completions.len) break;
 
                 const completion = completions[idx];
-                const is_script = completion.len > 0 and completion[0] == '\x02';
                 const is_branch = completion.len > 0 and completion[0] == '\x03';
-                const display_text = if (is_script or is_branch) completion[1..] else completion;
+                const is_pkg_script = completion.len > 0 and completion[0] == '\x04';
+                const display_text = completionText(completion);
                 const is_dir = display_text.len > 0 and display_text[display_text.len - 1] == '/';
                 const name_part = if (is_dir) display_text[0 .. display_text.len - 1] else display_text;
 
@@ -3806,6 +3909,10 @@ pub const LineEditor = struct {
                     try self.writeBytes("\x1b[0m");
                 } else if (is_branch) {
                     try self.writeBytes("\x1b[1;35m");
+                    try self.writeBytes(display_text);
+                    try self.writeBytes("\x1b[0m");
+                } else if (is_pkg_script) {
+                    try self.writeBytes("\x1b[1;32m");
                     try self.writeBytes(display_text);
                     try self.writeBytes("\x1b[0m");
                 } else if (is_dir) {
@@ -3886,8 +3993,17 @@ pub const LineEditor = struct {
                     if (i < p.len) i += 1;
                 } else if (i < p.len and p[i] == ']') {
                     i += 1;
-                    while (i < p.len and p[i] != 0x07) : (i += 1) {}
-                    if (i < p.len) i += 1;
+                    while (i < p.len) {
+                        if (p[i] == 0x07) {
+                            i += 1;
+                            break;
+                        }
+                        if (p[i] == 0x1B and i + 1 < p.len and p[i + 1] == '\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
                 } else {
                     i += 1;
                 }
@@ -3927,8 +4043,17 @@ pub const LineEditor = struct {
                     if (i < p.len) i += 1;
                 } else if (i < p.len and p[i] == ']') {
                     i += 1;
-                    while (i < p.len and p[i] != 0x07) : (i += 1) {}
-                    if (i < p.len) i += 1;
+                    while (i < p.len) {
+                        if (p[i] == 0x07) {
+                            i += 1;
+                            break;
+                        }
+                        if (p[i] == 0x1B and i + 1 < p.len and p[i + 1] == '\\') {
+                            i += 2;
+                            break;
+                        }
+                        i += 1;
+                    }
                 } else {
                     i += 1;
                 }
@@ -4222,21 +4347,34 @@ pub const LineEditor = struct {
         // motion without comparing the whole buffer on each keystroke.
         self.edit_seq +%= 1;
 
+        // Free any redo tail being discarded
         if (self.undo_index < self.undo_stack_size) {
+            var k = self.undo_index;
+            while (k < self.undo_stack_size) : (k += 1) {
+                if (self.undo_stack[k]) |st| {
+                    self.allocator.free(st.text);
+                    self.undo_stack[k] = null;
+                }
+            }
             self.undo_stack_size = self.undo_index;
         }
 
+        const copy = self.allocator.dupe(u8, self.buffer[0..self.length]) catch return;
+
         if (self.undo_stack_size >= self.undo_stack.len) {
+            if (self.undo_stack[0]) |oldest| {
+                self.allocator.free(oldest.text);
+            }
             var i: usize = 0;
             while (i < self.undo_stack.len - 1) : (i += 1) {
                 self.undo_stack[i] = self.undo_stack[i + 1];
             }
+            self.undo_stack[self.undo_stack.len - 1] = null;
             self.undo_stack_size = self.undo_stack.len - 1;
         }
 
         self.undo_stack[self.undo_stack_size] = .{
-            .buffer = self.buffer,
-            .length = self.length,
+            .text = copy,
             .cursor = self.cursor,
         };
         self.undo_stack_size += 1;
@@ -4256,7 +4394,9 @@ pub const LineEditor = struct {
         }
 
         self.undo_index -= 1;
-        try self.restoreUndoState(self.undo_stack[self.undo_index]);
+        if (self.undo_stack[self.undo_index]) |st| {
+            try self.restoreUndoState(st);
+        }
     }
 
     /// Step forward again through the undo stack.
@@ -4270,13 +4410,16 @@ pub const LineEditor = struct {
         }
         self.undo_index += 1;
         self.edit_seq +%= 1;
-        try self.restoreUndoState(self.undo_stack[self.undo_index]);
+        if (self.undo_stack[self.undo_index]) |st| {
+            try self.restoreUndoState(st);
+        }
     }
 
     fn restoreUndoState(self: *LineEditor, state: UndoState) !void {
-        self.buffer = state.buffer;
-        self.length = state.length;
-        self.cursor = state.cursor;
+        const len = @min(state.text.len, self.buffer.len);
+        @memcpy(self.buffer[0..len], state.text[0..len]);
+        self.length = len;
+        self.cursor = @min(state.cursor, len);
         self.last_yank_at = null;
 
         try self.redrawLine();
@@ -4284,6 +4427,22 @@ pub const LineEditor = struct {
 
     pub fn deinit(self: *LineEditor) void {
         self.terminal.disableRawMode() catch {};
+        for (&self.undo_stack) |*slot| {
+            if (slot.*) |st| {
+                self.allocator.free(st.text);
+                slot.* = null;
+            }
+        }
+        self.undo_stack_size = 0;
+        self.undo_index = 0;
+        for (&self.kill_ring) |*slot| {
+            if (slot.*) |entry| {
+                self.allocator.free(entry);
+                slot.* = null;
+            }
+        }
+        self.kill_ring_count = 0;
+        self.kill_ring_index = 0;
         if (self.reported_working_directory) |cwd| self.allocator.free(cwd);
         self.reported_working_directory = null;
         if (self.saved_line) |saved| {
