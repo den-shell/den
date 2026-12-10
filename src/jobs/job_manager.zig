@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const IO = @import("../utils/io.zig").IO;
 const types = @import("../types/mod.zig");
 const process = @import("../utils/process.zig");
+const signals = @import("../utils/signals.zig");
 
 /// Job status enum representing the current state of a background job.
 pub const JobStatus = enum {
@@ -111,6 +112,52 @@ pub const JobManager = struct {
         }
     }
 
+    /// Record a foreground job that was stopped (e.g. via Ctrl+Z / SIGTSTP).
+    pub fn addStopped(self: *Self, pid: ProcessId, command: []const u8) !usize {
+        var slot_index: ?usize = null;
+        for (self.jobs, 0..) |maybe_job, i| {
+            if (maybe_job == null) {
+                slot_index = i;
+                break;
+            }
+        }
+        if (slot_index == null) return error.TooManyBackgroundJobs;
+
+        const job_id = self.next_job_id;
+        self.next_job_id += 1;
+        const command_copy = try self.allocator.dupe(u8, command);
+
+        self.jobs[slot_index.?] = BackgroundJob{
+            .pid = pid,
+            .job_id = job_id,
+            .command = command_copy,
+            .status = .stopped,
+        };
+        self.job_count += 1;
+        return job_id;
+    }
+
+    /// Send a signal to a job's process group (`-pid`), falling back to `pid`
+    /// if the child is not a process group leader.
+    fn signalJob(pid: ProcessId, sig: if (builtin.os.tag == .windows) u8 else std.posix.SIG) void {
+        if (comptime builtin.os.tag == .windows) return;
+        std.posix.kill(-pid, sig) catch {
+            std.posix.kill(pid, sig) catch {};
+        };
+    }
+
+    /// Decode a raw POSIX wait status into shell exit code (128 + sig if signaled).
+    fn decodeWaitStatus(raw: u32) i32 {
+        if (comptime builtin.os.tag == .windows) return @intCast(raw);
+        if (std.posix.W.IFSIGNALED(raw)) {
+            return 128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(raw))));
+        }
+        if (std.posix.W.IFSTOPPED(raw)) {
+            return 128 + @as(i32, @intCast(@backingInt(std.posix.W.STOPSIG(raw))));
+        }
+        return getExitStatus(raw);
+    }
+
     /// Check for completed background jobs (non-blocking).
     /// Prints completion messages and removes finished jobs.
     pub fn checkCompleted(self: *Self) !void {
@@ -129,7 +176,12 @@ pub const JobManager = struct {
                 else
                     unreachable;
 
-                if (wait_pid == job.pid) {
+                if (wait_pid < 0) {
+                    // ECHILD: process already reaped or no longer a child — evict stale slot
+                    self.allocator.free(job.command);
+                    self.jobs[i] = null;
+                    self.job_count -= 1;
+                } else if (wait_pid == job.pid) {
                     const raw: u32 = @bitCast(wait_status);
                     if (std.posix.W.IFSTOPPED(raw)) {
                         // Job was stopped (e.g. Ctrl+Z), mark as stopped but keep in table
@@ -137,10 +189,7 @@ pub const JobManager = struct {
                         i += 1;
                     } else {
                         // Job completed or was signaled
-                        const exit_status = if (std.posix.W.IFSIGNALED(raw))
-                            128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(raw))))
-                        else
-                            getExitStatus(raw);
+                        const exit_status = decodeWaitStatus(raw);
                         if (self.interactive) {
                             try IO.print("[{d}]  Done ({d})    {s}\n", .{ job.job_id, exit_status, job.command });
                         }
@@ -173,12 +222,14 @@ pub const JobManager = struct {
             return;
         }
 
-        // Unix: send SIGTERM to all background jobs, then SIGKILL if needed
+        // Unix: send SIGTERM (and SIGCONT for stopped jobs) to each job's process group, then SIGKILL if needed
         for (self.jobs) |maybe_job| {
             if (maybe_job) |job| {
-                if (job.status == .running) {
-                    // First try SIGTERM for graceful termination
-                    _ = std.posix.kill(job.pid, std.posix.SIG.TERM) catch {};
+                if (job.status == .running or job.status == .stopped) {
+                    if (job.status == .stopped) {
+                        signalJob(job.pid, std.posix.SIG.CONT);
+                    }
+                    signalJob(job.pid, std.posix.SIG.TERM);
 
                     // Give process a short time to exit gracefully
                     std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(@as(i96, 100_000_000)), .awake) catch {}; // 100ms
@@ -190,8 +241,8 @@ pub const JobManager = struct {
                     else
                         unreachable;
                     if (kill_wait_pid == 0) {
-                        // Still running, force kill
-                        _ = std.posix.kill(job.pid, std.posix.SIG.KILL) catch {};
+                        // Still running, force kill entire process group
+                        signalJob(job.pid, std.posix.SIG.KILL);
                         // Reap the zombie
                         var reap_status: c_int = 0;
                         if (comptime builtin.os.tag != .windows) {
@@ -388,15 +439,27 @@ pub const JobManager = struct {
             };
             exit_status = result.status.code;
         } else {
-            // Send SIGCONT to resume the stopped process before waiting.
-            // Use negative pid to target the entire process group.
-            // Ignore errors: the process might already be running.
-            _ = std.posix.kill(-job.pid, std.posix.SIG.CONT) catch {};
+            // Transfer controlling terminal to job's process group while foregrounded,
+            // and always reclaim it for the shell afterwards.
+            const shell_pgid = process.getProcessGroup(0) catch std.c.getpid();
+            if (self.interactive) {
+                signals.setForegroundPgrp(job.pid);
+            }
+            defer if (self.interactive) {
+                signals.setForegroundPgrp(shell_pgid);
+            };
+
+            // Send SIGCONT to resume the stopped process group before waiting.
+            signalJob(job.pid, std.posix.SIG.CONT);
+            if (job_slot) |slot| self.jobs[slot].?.status = .running;
 
             var fg_wait_status: c_int = 0;
-            // Retry on EINTR: SIGCHLD/SIGWINCH/etc. can interrupt this wait,
-            // leaving an uninitialized status if we don't loop.
-            _ = process.waitpidIntr(job.pid, &fg_wait_status, std.c.W.UNTRACED);
+            const waited = process.waitpidIntr(job.pid, &fg_wait_status, std.c.W.UNTRACED);
+            if (waited < 0) {
+                // ECHILD: already exited/reaped
+                if (job_slot) |slot| self.remove(slot);
+                return 0;
+            }
 
             const raw: u32 = @bitCast(fg_wait_status);
             if (std.posix.W.IFSTOPPED(raw)) {
@@ -406,11 +469,8 @@ pub const JobManager = struct {
                 }
                 try IO.print("\n", .{});
                 exit_status = 128 + @as(i32, @intCast(@backingInt(std.posix.W.STOPSIG(raw))));
-            } else if (std.posix.W.IFSIGNALED(raw)) {
-                exit_status = 128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(raw))));
-                if (job_slot) |slot| self.remove(slot);
             } else {
-                exit_status = getExitStatus(@as(u32, @bitCast(fg_wait_status)));
+                exit_status = decodeWaitStatus(raw);
                 if (job_slot) |slot| self.remove(slot);
             }
         }
@@ -450,9 +510,9 @@ pub const JobManager = struct {
             return 1;
         }
 
-        // Send SIGCONT to continue the job (Unix only)
+        // Send SIGCONT to continue the job's process group (Unix only)
         if (comptime builtin.os.tag != .windows) {
-            _ = std.posix.kill(job.pid, std.posix.SIG.CONT) catch {};
+            signalJob(job.pid, std.posix.SIG.CONT);
         }
         // On Windows, we can't resume stopped processes
 
@@ -523,51 +583,73 @@ pub const JobManager = struct {
             for (args) |raw_arg| {
                 const is_job_spec = raw_arg.len > 0 and raw_arg[0] == '%';
                 const arg = if (is_job_spec) raw_arg[1..] else raw_arg;
-                const number = std.fmt.parseInt(usize, arg, 10) catch {
-                    try IO.eprint("den: wait: {s}: no such job\n", .{raw_arg});
+
+                if (is_job_spec) {
+                    const job_id = std.fmt.parseInt(usize, arg, 10) catch {
+                        try IO.eprint("den: wait: {s}: no such job\n", .{raw_arg});
+                        last_status = 127;
+                        continue;
+                    };
+                    if (self.findByJobId(job_id)) |found| {
+                        const job = self.jobs[found].?;
+                        var specific_wait_status: c_int = 0;
+                        const reaped = process.waitpidIntr(job.pid, &specific_wait_status, 0);
+                        self.remove(found);
+                        if (reaped < 0) {
+                            last_status = 127;
+                        } else {
+                            last_status = decodeWaitStatus(@as(u32, @bitCast(specific_wait_status)));
+                        }
+                    } else {
+                        try IO.eprint("den: wait: {d}: no such job\n", .{job_id});
+                        last_status = 127;
+                    }
+                    continue;
+                }
+
+                // Bare numeric argument is a process ID: parse directly as pid_t
+                // so huge numbers cannot panic `@intCast` or wrap to negative PGIDs.
+                const pid_val = std.fmt.parseInt(std.posix.pid_t, arg, 10) catch {
+                    try IO.eprint("den: wait: {s}: not a valid pid\n", .{raw_arg});
                     last_status = 127;
                     continue;
                 };
+                if (pid_val <= 0) {
+                    try IO.eprint("den: wait: {s}: no such job\n", .{raw_arg});
+                    last_status = 127;
+                    continue;
+                }
 
-                // `%n` is a job spec; a bare number is a process id, as in zsh
-                // and bash. Treating every number as a job id meant `wait $!`
-                // could never match, since a pid is not a job id.
-                const slot = if (is_job_spec)
-                    self.findByJobId(number)
-                else
-                    self.findByPid(@intCast(number));
-
-                if (slot) |found| {
+                if (self.findByPid(pid_val)) |found| {
                     const job = self.jobs[found].?;
                     var specific_wait_status: c_int = 0;
-                    _ = process.waitpidIntr(job.pid, &specific_wait_status, 0);
-                    last_status = getExitStatus(@as(u32, @bitCast(specific_wait_status)));
+                    const reaped = process.waitpidIntr(job.pid, &specific_wait_status, 0);
                     self.remove(found);
+                    if (reaped < 0) {
+                        last_status = 127;
+                    } else {
+                        last_status = decodeWaitStatus(@as(u32, @bitCast(specific_wait_status)));
+                    }
                     continue;
                 }
 
-                if (is_job_spec) {
-                    try IO.eprint("den: wait: {d}: no such job\n", .{number});
-                    last_status = 127;
-                    continue;
-                }
-
-                // Not a job we track. It may still be a child of ours, which is
-                // what bash waits for; a pid that is not reports no such job.
+                // Not a job we track. It may still be a child of ours.
                 var orphan_status: c_int = 0;
-                const reaped = process.waitpidIntr(@intCast(number), &orphan_status, 0);
+                const reaped = process.waitpidIntr(pid_val, &orphan_status, 0);
                 if (reaped <= 0) {
-                    try IO.eprint("den: wait: {d}: no such job\n", .{number});
+                    try IO.eprint("den: wait: {d}: no such job\n", .{pid_val});
                     last_status = 127;
                     continue;
                 }
-                last_status = getExitStatus(@as(u32, @bitCast(orphan_status)));
+                last_status = decodeWaitStatus(@as(u32, @bitCast(orphan_status)));
             }
             return last_status;
         } else {
-            // Wait for all background jobs
-            for (&self.jobs, 0..) |*maybe_job, i| {
+            // Wait for all active (non-stopped) background jobs.
+            // POSIX: waiting on a stopped job without WUNTRACED would hang forever.
+            for (&self.jobs) |*maybe_job| {
                 if (maybe_job.*) |job| {
+                    if (job.status == .stopped) continue;
                     var all_wait_status: c_int = 0;
                     if (comptime builtin.os.tag != .windows) {
                         _ = process.waitpidIntr(job.pid, &all_wait_status, 0);
@@ -575,13 +657,8 @@ pub const JobManager = struct {
                     self.allocator.free(job.command);
                     maybe_job.* = null;
                     self.job_count -= 1;
-                    _ = i;
                 }
             }
-            // POSIX: `wait` with no operands exits zero once every job it knows
-            // about has finished, whatever those jobs exited with. zsh and bash
-            // both do this; returning the last job's status instead made
-            // `false & wait && ...` short-circuit where it should not.
             return 0;
         }
     }

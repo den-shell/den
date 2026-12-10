@@ -1,8 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
 
-/// Signal handler state
-var signal_received: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
+/// Signal handler state — bitmask so concurrent SIGINT and SIGTERM never overwrite each other.
+const BIT_INT: u32 = 1 << 0;
+const BIT_TERM: u32 = 1 << 1;
+var pending_signals: std.atomic.Value(u32) = std.atomic.Value(u32).init(0);
 var window_size_changed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false);
 
 /// Windows console control event types
@@ -60,13 +62,11 @@ fn windowsCtrlHandler(ctrl_type: u32) callconv(std.builtin.CallingConvention.win
     const signal = Signal.fromWindowsEvent(ctrl_type);
     switch (signal) {
         .interrupt => {
-            // Store interrupt signal (use a sentinel value distinct from POSIX)
-            signal_received.store(1, .release);
+            _ = pending_signals.fetchOr(BIT_INT, .release);
             return .TRUE; // Handled
         },
         .terminate => {
-            // Store terminate signal
-            signal_received.store(2, .release);
+            _ = pending_signals.fetchOr(BIT_TERM, .release);
             return .TRUE; // Handled
         },
         .none, .winch => {
@@ -122,6 +122,18 @@ pub fn installHandlers() !void {
         .flags = std.posix.SA.RESTART, // Restart syscalls if interrupted
     };
     std.posix.sigaction(std.posix.SIG.WINCH, &sigwinch_action, null);
+
+    // Interactive shells ignore job-control stop/tty signals so the shell itself
+    // is not suspended by Ctrl+Z or tcsetpgrp() transitions. Children reset these
+    // to SIG_DFL immediately after fork().
+    var ign_action = std.posix.Sigaction{
+        .handler = .{ .handler = std.posix.SIG.IGN },
+        .mask = empty_mask,
+        .flags = 0,
+    };
+    std.posix.sigaction(std.posix.SIG.TSTP, &ign_action, null);
+    std.posix.sigaction(std.posix.SIG.TTIN, &ign_action, null);
+    std.posix.sigaction(std.posix.SIG.TTOU, &ign_action, null);
 }
 
 /// Signal handler function - accept the platform-appropriate signal type
@@ -130,8 +142,11 @@ fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
     const signal = Signal.fromPosix(sig_val);
 
     switch (signal) {
-        .interrupt, .terminate => {
-            signal_received.store(sig_val, .release);
+        .interrupt => {
+            _ = pending_signals.fetchOr(BIT_INT, .release);
+        },
+        .terminate => {
+            _ = pending_signals.fetchOr(BIT_TERM, .release);
         },
         .winch => {
             window_size_changed.store(true, .release);
@@ -140,20 +155,40 @@ fn handleSignal(sig: std.posix.SIG) callconv(.c) void {
     }
 }
 
-/// Check if a signal was received and return it
-pub fn checkSignal() ?Signal {
-    const sig = signal_received.swap(0, .acquire);
-    if (sig == 0) return null;
+/// Non-consuming check for whether SIGINT or SIGTERM is pending.
+pub fn hasPendingSignal() bool {
+    return (pending_signals.load(.acquire) & (BIT_INT | BIT_TERM)) != 0;
+}
 
-    if (builtin.os.tag == .windows) {
-        // Windows uses sentinel values: 1 = interrupt, 2 = terminate
-        return switch (sig) {
-            1 => .interrupt,
-            2 => .terminate,
-            else => .none,
-        };
+/// Check if a signal was received and atomically clear that signal bit.
+/// SIGTERM takes priority over SIGINT if both arrived concurrently.
+pub fn checkSignal() ?Signal {
+    const bits = pending_signals.load(.acquire);
+    if (bits == 0) return null;
+    if ((bits & BIT_TERM) != 0) {
+        _ = pending_signals.fetchAnd(~BIT_TERM, .acq_rel);
+        return .terminate;
     }
-    return Signal.fromPosix(sig);
+    if ((bits & BIT_INT) != 0) {
+        _ = pending_signals.fetchAnd(~BIT_INT, .acq_rel);
+        return .interrupt;
+    }
+    return null;
+}
+
+const c_tcsetpgrp = if (builtin.os.tag == .windows) struct {
+    fn tcsetpgrp(_: c_int, _: i32) c_int {
+        return -1;
+    }
+}.tcsetpgrp else struct {
+    extern "c" fn tcsetpgrp(fd: c_int, pgrp: std.posix.pid_t) c_int;
+}.tcsetpgrp;
+
+/// Transfer controlling terminal foreground process group (best-effort; only on TTY).
+pub fn setForegroundPgrp(pgid: if (builtin.os.tag == .windows) i32 else std.posix.pid_t) void {
+    if (comptime builtin.os.tag == .windows) return;
+    if (std.c.isatty(std.posix.STDIN_FILENO) != 1) return;
+    _ = c_tcsetpgrp(std.posix.STDIN_FILENO, pgid);
 }
 
 /// Check if window size changed and reset the flag
@@ -229,13 +264,17 @@ pub fn resetHandlers() !void {
     };
     std.posix.sigaction(std.posix.SIG.TERM, &sigterm_action, null);
 
-    // Reset SIGWINCH
-    var sigwinch_action = std.posix.Sigaction{
+    // Reset SIGWINCH and job-control signals to SIG_DFL for child processes
+    var dfl_action = std.posix.Sigaction{
         .handler = .{ .handler = std.posix.SIG.DFL },
         .mask = empty_mask,
         .flags = 0,
     };
-    std.posix.sigaction(std.posix.SIG.WINCH, &sigwinch_action, null);
+    std.posix.sigaction(std.posix.SIG.WINCH, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.TSTP, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.TTIN, &dfl_action, null);
+    std.posix.sigaction(std.posix.SIG.TTOU, &dfl_action, null);
+    pending_signals.store(0, .release);
 }
 
 test "signal handling basic" {

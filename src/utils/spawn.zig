@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const process = @import("process.zig");
+const signals = @import("signals.zig");
 const posix = std.posix;
 
 const is_windows = builtin.os.tag == .windows;
@@ -183,13 +184,15 @@ fn forkAndExecPosix(allocator: std.mem.Allocator, opts: SpawnOptions) !posix.pid
     defer allocator.free(argv_buf);
 
     var arg_zs = try allocator.alloc([:0]u8, opts.argv.len);
+    var arg_zs_filled: usize = 0;
     defer {
-        for (arg_zs) |z| allocator.free(z);
+        for (arg_zs[0..arg_zs_filled]) |z| allocator.free(z);
         allocator.free(arg_zs);
     }
 
     for (opts.argv, 0..) |arg, i| {
         arg_zs[i] = try allocator.dupeSentinel(u8, arg, 0);
+        arg_zs_filled = i + 1;
         argv_buf[i] = arg_zs[i].ptr;
     }
     argv_buf[opts.argv.len] = null;
@@ -201,18 +204,25 @@ fn forkAndExecPosix(allocator: std.mem.Allocator, opts: SpawnOptions) !posix.pid
     const pid: posix.pid_t = @intCast(fork_ret);
 
     if (pid == 0) {
-        // Child process: apply redirections
+        // Child process: restore default signal handlers and apply redirections
+        signals.resetHandlers() catch {};
         if (opts.stdin_fd) |fd| {
-            if (std.c.dup2(fd, posix.STDIN_FILENO) < 0) std.c._exit(1);
-            _ = std.c.close(fd);
+            if (fd != posix.STDIN_FILENO) {
+                if (std.c.dup2(fd, posix.STDIN_FILENO) < 0) std.c._exit(1);
+                _ = std.c.close(fd);
+            }
         }
         if (opts.stdout_fd) |fd| {
-            if (std.c.dup2(fd, posix.STDOUT_FILENO) < 0) std.c._exit(1);
-            _ = std.c.close(fd);
+            if (fd != posix.STDOUT_FILENO) {
+                if (std.c.dup2(fd, posix.STDOUT_FILENO) < 0) std.c._exit(1);
+                _ = std.c.close(fd);
+            }
         }
         if (opts.stderr_fd) |fd| {
-            if (std.c.dup2(fd, posix.STDERR_FILENO) < 0) std.c._exit(1);
-            _ = std.c.close(fd);
+            if (fd != posix.STDERR_FILENO) {
+                if (std.c.dup2(fd, posix.STDERR_FILENO) < 0) std.c._exit(1);
+                _ = std.c.close(fd);
+            }
         }
 
         // Change cwd if requested
@@ -298,10 +308,11 @@ fn captureOutputWindows(allocator: std.mem.Allocator, opts: SpawnOptions) !Captu
         else => 1,
     };
 
-    var result = try output.toOwnedSlice(allocator);
-    while (result.len > 0 and result[result.len - 1] == '\n') {
-        result = result[0 .. result.len - 1];
+    // Trim trailing newlines BEFORE toOwnedSlice so allocation length matches slice len
+    while (output.items.len > 0 and output.items[output.items.len - 1] == '\n') {
+        _ = output.pop();
     }
+    const result = try output.toOwnedSlice(allocator);
 
     return CaptureResult{
         .stdout = result,
@@ -342,52 +353,73 @@ pub const PipelineResult = struct {
 };
 
 fn spawnPipelinePosix(allocator: std.mem.Allocator, commands: []const SpawnOptions) !PipelineResult {
-    const num_pipes = commands.len - 1;
-    if (num_pipes > 16) return error.TooManyPipes;
+    if (commands.len == 0) return PipelineResult{ .exit_code = 0, .pipefail_code = 0 };
+    if (commands.len == 1) {
+        const code = try spawnAndWaitPosix(allocator, commands[0]);
+        return PipelineResult{ .exit_code = code, .pipefail_code = if (code != 0) code else 0 };
+    }
 
-    var pipes_buffer: [16][2]posix.fd_t = undefined;
+    const num_pipes = commands.len - 1;
+    const pipes = try allocator.alloc([2]posix.fd_t, num_pipes);
+    defer allocator.free(pipes);
+    var pipes_created: usize = 0;
+    errdefer {
+        for (pipes[0..pipes_created]) |fds| {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
+        }
+    }
+
     for (0..num_pipes) |i| {
         var fds: [2]posix.fd_t = undefined;
         if (std.c.pipe(&fds) != 0) return error.Unexpected;
-        pipes_buffer[i] = fds;
+        pipes[i] = fds;
+        pipes_created = i + 1;
     }
 
-    var pids_buffer: [17]posix.pid_t = undefined;
+    const pids = try allocator.alloc(posix.pid_t, commands.len);
+    defer allocator.free(pids);
+    var spawned: usize = 0;
+    errdefer {
+        for (pids[0..spawned]) |pid| {
+            var st: c_int = 0;
+            _ = process.waitpidIntr(pid, &st, 0);
+        }
+    }
 
     for (commands, 0..) |cmd, i| {
         var modified = cmd;
+        if (i > 0) modified.stdin_fd = pipes[i - 1][0];
+        if (i < num_pipes) modified.stdout_fd = pipes[i][1];
 
-        // Connect stdin from previous pipe
-        if (i > 0) {
-            modified.stdin_fd = pipes_buffer[i - 1][0];
-        }
-        // Connect stdout to next pipe
-        if (i < num_pipes) {
-            modified.stdout_fd = pipes_buffer[i][1];
-        }
-
-        pids_buffer[i] = try forkAndExecPosix(allocator, modified);
+        pids[i] = try forkAndExecPosix(allocator, modified);
+        spawned = i + 1;
     }
 
     // Parent: close all pipe fds
-    for (0..num_pipes) |i| {
-        _ = std.c.close(pipes_buffer[i][0]);
-        _ = std.c.close(pipes_buffer[i][1]);
+    for (pipes[0..num_pipes]) |fds| {
+        _ = std.c.close(fds[0]);
+        _ = std.c.close(fds[1]);
     }
+    pipes_created = 0;
 
     // Wait for all children
     var last_status: i32 = 0;
     var pipefail_status: i32 = 0;
-    for (pids_buffer[0..commands.len]) |pid| {
+    for (pids[0..commands.len]) |pid| {
         var wait_status: c_int = 0;
         if (comptime builtin.os.tag != .windows) {
             _ = process.waitpidIntr(pid, &wait_status, 0);
         }
         const status_u32: u32 = @bitCast(wait_status);
-        const status: i32 = @intCast(posix.W.EXITSTATUS(status_u32));
+        const status: i32 = if (posix.W.IFSIGNALED(status_u32))
+            128 + @as(i32, @intCast(@backingInt(posix.W.TERMSIG(status_u32))))
+        else
+            @intCast(posix.W.EXITSTATUS(status_u32));
         last_status = status;
         if (status != 0) pipefail_status = status;
     }
+    spawned = 0;
 
     return PipelineResult{
         .exit_code = last_status,

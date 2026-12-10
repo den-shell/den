@@ -651,10 +651,9 @@ pub const Shell = struct {
         var thread_pool = try concurrency.ThreadPool.init(allocator, 0);
         errdefer thread_pool.deinit();
 
-        // Install signal handlers
-        signals.installHandlers() catch |err| {
-            IO.eprint("den: warning: failed to install signal handlers: {}\n", .{err}) catch {};
-        };
+        // Note: signal handlers are installed only when entering the interactive
+        // REPL in `Shell.run()`, so non-interactive `-c` and script invocations
+        // retain default OS SIGINT/SIGTERM termination behavior.
 
         var shell = Shell{
             .allocator = allocator,
@@ -1048,6 +1047,11 @@ pub const Shell = struct {
 
     pub fn run(self: *Shell) !void {
         self.running = true;
+        if (self.is_interactive) {
+            signals.installHandlers() catch |err| {
+                IO.eprint("den: warning: failed to install signal handlers: {}\n", .{err}) catch {};
+            };
+        }
         const shell_integration = self.is_interactive and
             std.mem.eql(u8, getenv("DEN_SHELL_INTEGRATION") orelse "", "1") and
             !std.mem.eql(u8, getenv("TERM") orelse "", "dumb") and

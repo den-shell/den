@@ -1025,9 +1025,10 @@ pub const ControlFlowExecutor = struct {
         return std.fmt.parseInt(i64, t, 10) catch null;
     }
 
-    /// Whether an `exit`, or a `return` from the running function, is
-    /// unwinding: no further command of the body or iteration may run.
+    /// Whether an `exit`, a `return` from the running function, or a pending
+    /// SIGINT/SIGTERM is unwinding: no further command of the body or iteration may run.
     fn unwinding(self: *ControlFlowExecutor) bool {
+        if (@import("../utils/signals.zig").hasPendingSignal()) return true;
         if (self.shell.exit_requested) return true;
         if (self.shell.function_manager.currentFrame()) |frame| {
             if (frame.return_requested) return true;

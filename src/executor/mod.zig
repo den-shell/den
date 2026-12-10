@@ -7,6 +7,7 @@ const builtin = @import("builtin");
 const common = @import("builtins/common.zig");
 const c = common.c_exec;
 const process = @import("../utils/process.zig");
+const signals = @import("../utils/signals.zig");
 const TypoCorrection = @import("../utils/typo_correction.zig").TypoCorrection;
 const env_utils = @import("../utils/env.zig");
 const networking = @import("networking.zig");
@@ -537,12 +538,28 @@ pub const Executor = struct {
             }
         }
 
+        const is_interactive = if (self.shell) |s| s.is_interactive else false;
+        const shell_pgid: std.posix.pid_t = if (is_interactive) (process.getProcessGroup(0) catch std.c.getpid()) else 0;
+        var pipeline_pgid: std.posix.pid_t = 0;
+
+        defer if (is_interactive and pipeline_pgid > 0) {
+            signals.setForegroundPgrp(shell_pgid);
+        };
+
         for (commands, 0..) |*cmd, i| {
             const fork_ret = std.c.fork();
             if (fork_ret < 0) return error.Unexpected;
             const pid: std.posix.pid_t = @intCast(fork_ret);
 
             if (pid == 0) {
+                // Child process: restore default signal handlers and join pipeline process group
+                signals.resetHandlers() catch {};
+                if (is_interactive) {
+                    const target_pgid = if (i == 0) std.c.getpid() else pipeline_pgid;
+                    _ = std.c.setpgid(0, target_pgid);
+                    if (i == 0) signals.setForegroundPgrp(target_pgid);
+                }
+
                 // Child process — dup2 failures must terminate immediately;
                 // returning an error would continue with unredirected fds.
 
@@ -617,9 +634,18 @@ pub const Executor = struct {
                     std.c._exit(0);
                 }
             } else {
-                // Parent - store pid
+                // Parent - store pid and assign to shared pipeline process group
                 pids[i] = pid;
                 spawned = i + 1;
+                if (is_interactive) {
+                    if (i == 0) {
+                        pipeline_pgid = pid;
+                        _ = std.c.setpgid(pid, pid);
+                        signals.setForegroundPgrp(pid);
+                    } else {
+                        _ = std.c.setpgid(pid, pipeline_pgid);
+                    }
+                }
             }
         }
 
@@ -1980,13 +2006,24 @@ pub const Executor = struct {
         }
         argv[argv_len] = null;
 
+        const is_interactive = if (self.shell) |s| s.is_interactive else false;
+        const shell_pgid: std.posix.pid_t = if (is_interactive) (process.getProcessGroup(0) catch std.c.getpid()) else 0;
+
         // Fork and exec
         const fork_ret = std.c.fork();
         if (fork_ret < 0) return error.Unexpected;
         const pid: std.posix.pid_t = @intCast(fork_ret);
 
         if (pid == 0) {
-            // Child process - apply redirections before exec
+            // Child process: reset signal handlers and place in own process group when interactive
+            signals.resetHandlers() catch {};
+            if (is_interactive) {
+                const self_pid = std.c.getpid();
+                _ = std.c.setpgid(0, self_pid);
+                signals.setForegroundPgrp(self_pid);
+            }
+
+            // Apply redirections before exec
             self.applyRedirections(command.redirections) catch {
                 std.c._exit(1);
             };
@@ -1997,12 +2034,31 @@ pub const Executor = struct {
             // directory or a file without its executable bit is 126, not 127.
             std.c._exit(@intCast(reportUnrunnable(command.name)));
         } else {
-            // Parent process - wait for child (retry on EINTR from signals)
+            // Parent process: race-free process group setup + foreground terminal transfer
+            if (is_interactive) {
+                _ = std.c.setpgid(pid, pid);
+                signals.setForegroundPgrp(pid);
+            }
+            defer if (is_interactive) {
+                signals.setForegroundPgrp(shell_pgid);
+            };
+
+            // Wait for child (WUNTRACED in interactive mode so Ctrl+Z suspends instead of hanging)
             var wait_status_exec: c_int = 0;
             if (comptime builtin.os.tag != .windows) {
-                _ = process.waitpidIntr(pid, &wait_status_exec, 0);
+                const wait_flags: c_int = if (is_interactive) std.c.W.UNTRACED else 0;
+                _ = process.waitpidIntr(pid, &wait_status_exec, wait_flags);
                 const raw: u32 = @bitCast(wait_status_exec);
-                if (std.posix.W.IFSIGNALED(raw)) {
+                if (is_interactive and std.posix.W.IFSTOPPED(raw)) {
+                    const stop_sig: i32 = @intCast(@backingInt(std.posix.W.STOPSIG(raw)));
+                    if (self.shell) |shell| {
+                        const job_id = shell.job_manager.addStopped(pid, command.name) catch 0;
+                        if (job_id > 0) {
+                            IO.eprint("\n[{d}]+ Stopped    {s}\n", .{ job_id, command.name }) catch {};
+                        }
+                    }
+                    return 128 + stop_sig;
+                } else if (std.posix.W.IFSIGNALED(raw)) {
                     return 128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(raw))));
                 } else {
                     return @intCast(std.posix.W.EXITSTATUS(raw));
@@ -2049,12 +2105,15 @@ pub const Executor = struct {
             if (builtin_fork < 0) return error.Unexpected;
             const builtin_pid: std.posix.pid_t = @intCast(builtin_fork);
             if (builtin_pid == 0) {
+                signals.resetHandlers() catch {};
+                _ = std.c.setpgid(0, 0);
                 self.applyRedirections(command.redirections) catch {
                     std.c._exit(1);
                 };
                 const code = self.executeBuiltin(command) catch 1;
-                std.c._exit(@intCast(code));
+                std.c._exit(@intCast(@as(u32, @bitCast(code)) & 0xff));
             }
+            _ = std.c.setpgid(builtin_pid, builtin_pid);
             try self.registerBackgroundJob(builtin_pid, command);
             return;
         }
@@ -2096,7 +2155,12 @@ pub const Executor = struct {
         const pid: std.posix.pid_t = @intCast(fork_ret);
 
         if (pid == 0) {
-            // Child process - apply redirections before exec
+            // Child process: reset signal handlers and place in its own process group
+            // so foreground Ctrl+C does not kill background jobs.
+            signals.resetHandlers() catch {};
+            _ = std.c.setpgid(0, 0);
+
+            // Apply redirections before exec
             self.applyRedirections(command.redirections) catch {
                 std.c._exit(1);
             };
@@ -2107,7 +2171,8 @@ pub const Executor = struct {
             // directory or a file without its executable bit is 126, not 127.
             std.c._exit(@intCast(reportUnrunnable(command.name)));
         } else {
-            // Parent process - don't wait; record the job so `$!` and `wait` see it.
+            // Parent process - set child's process group (race-free) and record job
+            _ = std.c.setpgid(pid, pid);
             try self.registerBackgroundJob(pid, command);
         }
     }

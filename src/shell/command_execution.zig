@@ -159,6 +159,10 @@ pub fn executeInBackground(self: *Shell, chain: *types.CommandChain, original_in
     const pid: std.posix.pid_t = @intCast(fork_ret);
 
     if (pid == 0) {
+        // Child process: reset signal handlers and isolate into its own process group
+        @import("../utils/signals.zig").resetHandlers() catch {};
+        _ = std.c.setpgid(0, 0);
+
         // Child process - execute the chain.
         //
         // The executor needs the shell: without it, a shell-level builtin such
@@ -180,9 +184,10 @@ pub fn executeInBackground(self: *Shell, chain: *types.CommandChain, original_in
         }
 
         const exit_code = executor.executeChain(chain) catch 1;
-        std.c._exit(@intCast(exit_code));
+        std.c._exit(@intCast(@as(u32, @bitCast(exit_code)) & 0xff));
     } else {
-        // Parent process - add to background jobs
+        // Parent process - assign child to its own process group (race-free) and track job
+        _ = std.c.setpgid(pid, pid);
         try self.job_manager.add(pid, original_input);
     }
 }
