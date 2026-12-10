@@ -142,31 +142,49 @@ pub fn setVariableValue(self: *Shell, name: []const u8, value: []const u8) !void
 
     // If inside a function and the variable exists as a local, update local instead
     if (self.function_manager.currentFrame()) |frame| {
-        if (frame.local_vars.getKey(resolved_name)) |_| {
+        if (frame.local_vars.getPtr(resolved_name)) |existing_val| {
             const val = if (case_buf) |buf| buf else try self.allocator.dupe(u8, final_value);
-            errdefer if (case_buf == null) self.allocator.free(val);
-            const gop = try frame.local_vars.getOrPut(resolved_name);
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-            }
-            gop.value_ptr.* = val;
+            self.allocator.free(existing_val.*);
+            existing_val.* = val;
             return;
         }
     }
 
-    // Set the value in global environment
+    // Set the value in global environment without leaving uninitialized slots on OOM
     const new_val = if (case_buf) |buf| buf else try self.allocator.dupe(u8, final_value);
     errdefer if (case_buf == null) self.allocator.free(new_val);
-    const gop = try self.environment.getOrPut(resolved_name);
-    if (gop.found_existing) {
-        self.allocator.free(gop.value_ptr.*);
+    if (self.environment.getPtr(resolved_name)) |existing_val| {
+        self.allocator.free(existing_val.*);
+        existing_val.* = new_val;
     } else {
-        gop.key_ptr.* = try self.allocator.dupe(u8, resolved_name);
+        const key_copy = try self.allocator.dupe(u8, resolved_name);
+        errdefer self.allocator.free(key_copy);
+        try self.environment.put(key_copy, new_val);
     }
-    gop.value_ptr.* = new_val;
 
     // Fire env_change hook for environment variable changes (especially PWD, OLDPWD, PATH, etc.)
     fireEnvChangeHook(self, resolved_name);
+}
+
+fn putAssocEntry(allocator: std.mem.Allocator, map: *std.StringHashMap([]const u8), key: []const u8, val: []const u8) !void {
+    const val_copy = try allocator.dupe(u8, val);
+    errdefer allocator.free(val_copy);
+    if (map.getPtr(key)) |existing| {
+        allocator.free(existing.*);
+        existing.* = val_copy;
+    } else {
+        const key_copy = try allocator.dupe(u8, key);
+        errdefer allocator.free(key_copy);
+        try map.put(key_copy, val_copy);
+    }
+}
+
+fn getOrCreateAssocMap(self: *Shell, name: []const u8) !*std.StringHashMap([]const u8) {
+    if (self.assoc_arrays.getPtr(name)) |existing| return existing;
+    const key_copy = try self.allocator.dupe(u8, name);
+    errdefer self.allocator.free(key_copy);
+    try self.assoc_arrays.put(key_copy, std.StringHashMap([]const u8).init(self.allocator));
+    return self.assoc_arrays.getPtr(name).?;
 }
 
 /// Fire the env_change hook when an environment variable is modified
@@ -220,19 +238,8 @@ pub fn executeArrayElementAssignment(self: *Shell, input: []const u8) !void {
     }
 
     // Check if this is an associative array
-    if (self.assoc_arrays.contains(name)) {
-        const gop = try self.assoc_arrays.getOrPut(name);
-        if (!gop.found_existing) {
-            gop.key_ptr.* = try self.allocator.dupe(u8, name);
-            gop.value_ptr.* = std.StringHashMap([]const u8).init(self.allocator);
-        }
-        const inner_gop = try gop.value_ptr.getOrPut(index_str);
-        if (inner_gop.found_existing) {
-            self.allocator.free(inner_gop.value_ptr.*);
-        } else {
-            inner_gop.key_ptr.* = try self.allocator.dupe(u8, index_str);
-        }
-        inner_gop.value_ptr.* = try self.allocator.dupe(u8, raw_value);
+    if (self.assoc_arrays.getPtr(name)) |assoc_map| {
+        try putAssocEntry(self.allocator, assoc_map, index_str, raw_value);
         self.last_exit_code = 0;
         return;
     }
@@ -262,12 +269,15 @@ pub fn executeArrayElementAssignment(self: *Shell, input: []const u8) !void {
 
     // Get or create the indexed array, then set the single subscript sparsely
     // (gaps stay unset, matching bash).
-    const gop = try self.arrays.getOrPut(name);
-    if (!gop.found_existing) {
-        gop.key_ptr.* = try self.allocator.dupe(u8, name);
-        gop.value_ptr.* = try types.IndexedArray.initEmpty(self.allocator);
-    }
-    try gop.value_ptr.setIndex(self.allocator, @intCast(resolved), raw_value);
+    const arr_ptr = if (self.arrays.getPtr(name)) |existing| existing else blk: {
+        const key_copy = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key_copy);
+        var empty_arr = try types.IndexedArray.initEmpty(self.allocator);
+        errdefer empty_arr.deinit(self.allocator);
+        try self.arrays.put(key_copy, empty_arr);
+        break :blk self.arrays.getPtr(name).?;
+    };
+    try arr_ptr.setIndex(self.allocator, @intCast(resolved), raw_value);
     self.last_exit_code = 0;
 }
 
@@ -688,19 +698,15 @@ pub fn executeAssocArrayAssignment(self: *Shell, input: []const u8) !void {
     const end_paren = std.mem.lastIndexOfScalar(u8, input, ')') orelse return error.InvalidSyntax;
 
     // Get or create the associative array
-    const gop = try self.assoc_arrays.getOrPut(name);
-    if (!gop.found_existing) {
-        const key = try self.allocator.dupe(u8, name);
-        gop.key_ptr.* = key;
-        gop.value_ptr.* = std.StringHashMap([]const u8).init(self.allocator);
-    } else {
+    const assoc_map = try getOrCreateAssocMap(self, name);
+    {
         // Clear existing entries
-        var iter = gop.value_ptr.iterator();
+        var iter = assoc_map.iterator();
         while (iter.next()) |entry| {
             self.allocator.free(entry.key_ptr.*);
             self.allocator.free(entry.value_ptr.*);
         }
-        gop.value_ptr.clearRetainingCapacity();
+        assoc_map.clearRetainingCapacity();
     }
 
     if (end_paren <= start_paren + 1) {
@@ -735,13 +741,7 @@ pub fn executeAssocArrayAssignment(self: *Shell, input: []const u8) !void {
                     while (i < content.len and content[i] != ' ' and content[i] != '\t') i += 1;
                     val_end = i;
                 }
-                const inner_gop = try gop.value_ptr.getOrPut(akey);
-                if (inner_gop.found_existing) {
-                    self.allocator.free(inner_gop.value_ptr.*);
-                } else {
-                    inner_gop.key_ptr.* = try self.allocator.dupe(u8, akey);
-                }
-                inner_gop.value_ptr.* = try self.allocator.dupe(u8, content[val_start..val_end]);
+                try putAssocEntry(self.allocator, assoc_map, akey, content[val_start..val_end]);
             }
         } else {
             while (i < content.len and content[i] != ' ' and content[i] != '\t') i += 1;
@@ -785,20 +785,8 @@ pub fn executeAssocArrayElementAssignment(self: *Shell, input: []const u8) !void
         raw_value = raw_value[1 .. raw_value.len - 1];
     }
 
-    const gop = try self.assoc_arrays.getOrPut(name);
-    if (!gop.found_existing) {
-        const dup_name = try self.allocator.dupe(u8, name);
-        gop.key_ptr.* = dup_name;
-        gop.value_ptr.* = std.StringHashMap([]const u8).init(self.allocator);
-    }
-
-    const inner_gop = try gop.value_ptr.getOrPut(key);
-    if (inner_gop.found_existing) {
-        self.allocator.free(inner_gop.value_ptr.*);
-    } else {
-        inner_gop.key_ptr.* = try self.allocator.dupe(u8, key);
-    }
-    inner_gop.value_ptr.* = try self.allocator.dupe(u8, raw_value);
+    const assoc_map = try getOrCreateAssocMap(self, name);
+    try putAssocEntry(self.allocator, assoc_map, key, raw_value);
     self.last_exit_code = 0;
 }
 

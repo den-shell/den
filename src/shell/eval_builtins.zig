@@ -581,6 +581,7 @@ pub fn builtinCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
     };
 
     var executor = executor_mod.Executor.init(self.allocator, &self.environment);
+    defer executor.deinit();
     const exit_code = executor.executeChain(&chain) catch |err| {
         try IO.eprint("den: command: {}\n", .{err});
         self.last_exit_code = 127;
@@ -735,6 +736,7 @@ pub fn builtinBuiltin(self: *Shell, cmd: *types.ParsedCommand) !void {
 
     // Execute using executor (builtins will be dispatched there)
     var executor = executor_mod.Executor.init(self.allocator, &self.environment);
+    defer executor.deinit();
     const exit_code = try executor.executeChain(&chain);
     self.last_exit_code = exit_code;
 }

@@ -167,6 +167,7 @@ pub fn executeInBackground(self: *Shell, chain: *types.CommandChain, original_in
         // is a forked child that exits, so anything the builtin changes stays
         // here rather than reaching the parent.
         var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
+        defer executor.deinit();
 
         // The `&` that sent us here is still on the chain. Leaving it there made
         // the child background its own last command and report 0 whatever that

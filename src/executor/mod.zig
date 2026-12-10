@@ -77,11 +77,46 @@ pub fn shouldAutoCd(is_directory: bool, exists_in_path: bool) bool {
     return is_directory and !exists_in_path;
 }
 
+/// Return true if `word` is a valid POSIX shell variable assignment `NAME=...`.
+fn isAssignmentWord(word: []const u8) bool {
+    const eq_pos = std.mem.indexOfScalar(u8, word, '=') orelse return false;
+    if (eq_pos == 0) return false;
+    const name = word[0..eq_pos];
+    if (!std.ascii.isAlphabetic(name[0]) and name[0] != '_') return false;
+    for (name[1..]) |ch| {
+        if (!std.ascii.isAlphanumeric(ch) and ch != '_') return false;
+    }
+    return true;
+}
+
+fn isRestrictedVarName(name: []const u8) bool {
+    return std.mem.eql(u8, name, "PATH") or
+        std.mem.eql(u8, name, "SHELL") or
+        std.mem.eql(u8, name, "ENV") or
+        std.mem.eql(u8, name, "BASH_ENV");
+}
+
 pub const Executor = struct {
     allocator: std.mem.Allocator,
     environment: *std.StringHashMap([]const u8),
     shell: ?*Shell, // Optional reference to shell for options
     command_pool: memory_pool.CommandMemoryPool, // Memory pool for command execution
+
+    fn setCEnv(self: *Executor, name: []const u8, value: []const u8) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const nz = self.allocator.dupeSentinel(u8, name, 0) catch return;
+        defer self.allocator.free(nz);
+        const vz = self.allocator.dupeSentinel(u8, value, 0) catch return;
+        defer self.allocator.free(vz);
+        _ = libc_env.setenv(nz, vz, 1);
+    }
+
+    fn unsetCEnv(self: *Executor, name: []const u8) void {
+        if (comptime builtin.os.tag == .windows) return;
+        const nz = self.allocator.dupeSentinel(u8, name, 0) catch return;
+        defer self.allocator.free(nz);
+        _ = libc_env.unsetenv(nz);
+    }
 
     /// Initialize an executor without a shell reference.
     /// Used for standalone command execution.
@@ -206,6 +241,23 @@ pub const Executor = struct {
 
                         // Skip to the end of the pipeline
                         i = pipeline_end + 1;
+
+                        // Update $? and fire ERR trap / errexit (SH-4)
+                        if (self.shell) |shell| {
+                            shell.last_exit_code = last_exit_code;
+                            const in_and_or_chain = (pipeline_start > 0 and (chain.operators[pipeline_start - 1] == .and_op or chain.operators[pipeline_start - 1] == .or_op)) or
+                                (pipeline_end < chain.operators.len and (chain.operators[pipeline_end] == .and_op or chain.operators[pipeline_end] == .or_op));
+                            if (last_exit_code != 0 and !in_and_or_chain) {
+                                shell.executeErrTrap();
+                                if (shell.option_errexit) {
+                                    try IO.eprint("den: command failed with exit code {d} (errexit enabled)\n", .{last_exit_code});
+                                    if (shell.current_line > 0) {
+                                        try IO.eprint("den: line {d}\n", .{shell.current_line});
+                                    }
+                                    return last_exit_code;
+                                }
+                            }
+                        }
                         continue;
                     },
                     .semicolon, .background => {
@@ -232,6 +284,23 @@ pub const Executor = struct {
 
                 // Skip to the end of the pipeline
                 i = pipeline_end + 1;
+
+                // Update $? and fire ERR trap / errexit (SH-4)
+                if (self.shell) |shell| {
+                    shell.last_exit_code = last_exit_code;
+                    const in_and_or_chain = (pipeline_start > 0 and (chain.operators[pipeline_start - 1] == .and_op or chain.operators[pipeline_start - 1] == .or_op)) or
+                        (pipeline_end < chain.operators.len and (chain.operators[pipeline_end] == .and_op or chain.operators[pipeline_end] == .or_op));
+                    if (last_exit_code != 0 and !in_and_or_chain) {
+                        shell.executeErrTrap();
+                        if (shell.option_errexit) {
+                            try IO.eprint("den: command failed with exit code {d} (errexit enabled)\n", .{last_exit_code});
+                            if (shell.current_line > 0) {
+                                try IO.eprint("den: line {d}\n", .{shell.current_line});
+                            }
+                            return last_exit_code;
+                        }
+                    }
+                }
                 continue;
             }
 
@@ -438,21 +507,35 @@ pub const Executor = struct {
     }
 
     fn executePipelinePosix(self: *Executor, commands: []types.ParsedCommand) !i32 {
-        // Create pipes for communication
-        var pipes_buffer: [16][2]std.posix.fd_t = undefined;
         const num_pipes = commands.len - 1;
-
-        if (num_pipes > pipes_buffer.len) return error.TooManyPipes;
+        const pipes = try self.allocator.alloc([2]std.posix.fd_t, num_pipes);
+        defer self.allocator.free(pipes);
+        var pipes_created: usize = 0;
+        errdefer {
+            for (pipes[0..pipes_created]) |fds| {
+                _ = std.c.close(fds[0]);
+                _ = std.c.close(fds[1]);
+            }
+        }
 
         // Create all pipes
         for (0..num_pipes) |i| {
             var fds: [2]std.posix.fd_t = undefined;
             if (std.c.pipe(&fds) != 0) return error.Unexpected;
-            pipes_buffer[i] = fds;
+            pipes[i] = fds;
+            pipes_created = i + 1;
         }
 
-        // Spawn all commands in the pipeline
-        var pids_buffer: [17]std.posix.pid_t = undefined;
+        const pids = try self.allocator.alloc(std.posix.pid_t, commands.len);
+        defer self.allocator.free(pids);
+        var spawned: usize = 0;
+        errdefer {
+            // Reap any children already forked before returning an error
+            for (pids[0..spawned]) |pid| {
+                var st: c_int = 0;
+                _ = process.waitpidIntr(pid, &st, 0);
+            }
+        }
 
         for (commands, 0..) |*cmd, i| {
             const fork_ret = std.c.fork();
@@ -465,43 +548,39 @@ pub const Executor = struct {
 
                 // Set up stdin from previous pipe
                 if (i > 0) {
-                    if (std.c.dup2(pipes_buffer[i - 1][0], std.posix.STDIN_FILENO) < 0) std.c._exit(1);
+                    if (std.c.dup2(pipes[i - 1][0], std.posix.STDIN_FILENO) < 0) std.c._exit(1);
                 }
 
                 // Set up stdout to next pipe
                 if (i < num_pipes) {
-                    if (std.c.dup2(pipes_buffer[i][1], std.posix.STDOUT_FILENO) < 0) std.c._exit(1);
+                    if (std.c.dup2(pipes[i][1], std.posix.STDOUT_FILENO) < 0) std.c._exit(1);
                 }
 
                 // Close all pipe fds in child
                 for (0..num_pipes) |j| {
-                    _ = std.c.close(pipes_buffer[j][0]);
-                    _ = std.c.close(pipes_buffer[j][1]);
+                    _ = std.c.close(pipes[j][0]);
+                    _ = std.c.close(pipes[j][1]);
                 }
 
                 // Execute the command
                 // Check if this is a control flow construct (while, for, if, until, case)
                 if (self.isControlFlowKeyword(cmd.name)) {
+                    if (cmd.redirections.len > 0) {
+                        self.applyRedirections(cmd.redirections) catch {
+                            std.c._exit(1);
+                        };
+                    }
                     // Reconstruct the full command string and execute via shell
                     if (self.shell) |shell| {
-                        var buf: [8192]u8 = undefined;
-                        var pos: usize = 0;
-                        // Add command name
-                        if (pos + cmd.name.len < buf.len) {
-                            @memcpy(buf[pos..][0..cmd.name.len], cmd.name);
-                            pos += cmd.name.len;
-                        }
-                        // Add args
+                        var buf = std.ArrayList(u8).empty;
+                        defer buf.deinit(self.allocator);
+                        buf.appendSlice(self.allocator, cmd.name) catch std.c._exit(1);
                         for (cmd.args) |arg| {
-                            if (pos + 1 + arg.len < buf.len) {
-                                buf[pos] = ' ';
-                                pos += 1;
-                                @memcpy(buf[pos..][0..arg.len], arg);
-                                pos += arg.len;
-                            }
+                            buf.append(self.allocator, ' ') catch std.c._exit(1);
+                            buf.appendSlice(self.allocator, arg) catch std.c._exit(1);
                         }
-                        executeControlFlowInPipeline(shell, buf[0..pos]);
-                        std.c._exit(@intCast(if (shell.last_exit_code >= 0) @as(u32, @intCast(shell.last_exit_code)) else 1));
+                        executeControlFlowInPipeline(shell, buf.items);
+                        std.c._exit(@intCast(if (shell.last_exit_code >= 0) @as(u32, @intCast(shell.last_exit_code)) & 0xff else 1));
                     } else {
                         std.c._exit(1);
                     }
@@ -509,10 +588,15 @@ pub const Executor = struct {
                     (self.shell.?.function_manager.hasFunction(cmd.name) or
                         self.shell.?.resolveAutoload(cmd.name) == .defined))
                 {
+                    if (cmd.redirections.len > 0) {
+                        self.applyRedirections(cmd.redirections) catch {
+                            std.c._exit(1);
+                        };
+                    }
                     // User-defined function in pipeline
                     const shell = self.shell.?;
                     const exit_code = shell.function_manager.executeFunction(shell, cmd.name, cmd.args) catch 1;
-                    std.c._exit(@intCast(if (exit_code >= 0) @as(u32, @intCast(exit_code)) else 1));
+                    std.c._exit(@intCast(if (exit_code >= 0) @as(u32, @intCast(exit_code)) & 0xff else 1));
                 } else if (self.isBuiltin(cmd.name)) {
                     // Apply redirections for builtins in pipelines
                     if (cmd.redirections.len > 0) {
@@ -521,7 +605,11 @@ pub const Executor = struct {
                         };
                     }
                     const exit_code = self.executeBuiltin(cmd) catch 1;
-                    std.c._exit(@intCast(exit_code));
+                    std.c._exit(@intCast(@as(u32, @bitCast(exit_code)) & 0xff));
+                } else if (isAssignmentWord(cmd.name)) {
+                    // Prefix assignment in a pipeline stage (e.g. `FOO=1 env | cat`)
+                    const exit_code = self.executeCommand(cmd) catch 1;
+                    std.c._exit(@intCast(@as(u32, @bitCast(exit_code)) & 0xff));
                 } else {
                     _ = try self.executeExternalInChild(cmd);
                     // executeExternalInChild normally execves and never returns;
@@ -530,21 +618,24 @@ pub const Executor = struct {
                 }
             } else {
                 // Parent - store pid
-                pids_buffer[i] = pid;
+                pids[i] = pid;
+                spawned = i + 1;
             }
         }
 
-        // Parent: close all pipes
-        for (0..num_pipes) |i| {
-            _ = std.c.close(pipes_buffer[i][0]);
-            _ = std.c.close(pipes_buffer[i][1]);
+        // Parent: close all pipes before waiting so children observe EOF/SIGPIPE
+        for (pipes[0..num_pipes]) |fds| {
+            _ = std.c.close(fds[0]);
+            _ = std.c.close(fds[1]);
         }
+        pipes_created = 0;
 
         // Wait for all children and collect PIPESTATUS
         var last_status: i32 = 0;
         var pipefail_status: i32 = 0;
-        var pipestatus_buf: [17]i32 = undefined;
-        for (pids_buffer[0..commands.len], 0..) |pid, pi| {
+        const pipestatus = try self.allocator.alloc(i32, commands.len);
+        defer self.allocator.free(pipestatus);
+        for (pids[0..commands.len], 0..) |pid, pi| {
             var wait_status: c_int = 0;
             if (comptime builtin.os.tag != .windows) {
                 _ = process.waitpidIntr(pid, &wait_status, 0);
@@ -555,16 +646,16 @@ pub const Executor = struct {
             else
                 @intCast(std.posix.W.EXITSTATUS(raw));
             last_status = status;
-            pipestatus_buf[pi] = status;
-            // For pipefail: track rightmost non-zero exit status
+            pipestatus[pi] = status;
             if (status != 0) {
                 pipefail_status = status;
             }
         }
+        spawned = 0;
 
         // Set PIPESTATUS array in the shell (one element per pipeline stage).
         if (self.shell) |shell| {
-            shell.setPipeStatus(pipestatus_buf[0..commands.len]);
+            shell.setPipeStatus(pipestatus);
 
             if (shell.option_pipefail and pipefail_status != 0) {
                 return pipefail_status;
@@ -797,120 +888,194 @@ pub const Executor = struct {
             }
         }
 
-        // Handle bare variable assignment: VAR=value (when command name contains =)
-        if (std.mem.indexOfScalar(u8, command.name, '=')) |eq_pos| {
-            if (eq_pos > 0) {
-                const var_name = command.name[0..eq_pos];
-                // Verify it's a valid variable name
-                var is_valid = std.ascii.isAlphabetic(var_name[0]) or var_name[0] == '_';
-                if (is_valid) {
-                    for (var_name[1..]) |ch| {
-                        if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
-                            is_valid = false;
-                            break;
+        // Handle leading variable assignment(s):
+        //   - Bare assignments: `A=1 B=2` (persist in shell; only sync C env if exported or allexport)
+        //   - Prefix assignments: `FOO=1 BAR=2 cmd args...` (scoped ONLY to `cmd` and its child env)
+        if (isAssignmentWord(command.name)) {
+            // Count how many leading args are also assignment words
+            var cmd_arg_idx: usize = 0;
+            while (cmd_arg_idx < command.args.len and isAssignmentWord(command.args[cmd_arg_idx])) : (cmd_arg_idx += 1) {}
+
+            const total_assigns = 1 + cmd_arg_idx;
+
+            if (cmd_arg_idx == command.args.len) {
+                // Pure assignment command (no command word follows): persist in shell.
+                if (command.redirections.len > 0 and builtin.os.tag != .windows) {
+                    var saved = redirection.SavedFds.save();
+                    defer saved.restore();
+                    self.applyRedirections(command.redirections) catch return 1;
+                }
+                for (0..total_assigns) |ai| {
+                    const word = if (ai == 0) command.name else command.args[ai - 1];
+                    const eq_pos = std.mem.indexOfScalar(u8, word, '=').?;
+                    const var_name = word[0..eq_pos];
+                    const value = word[eq_pos + 1 ..];
+
+                    if (self.shell) |shell| {
+                        if (shell.option_restricted and isRestrictedVarName(var_name)) {
+                            IO.eprint("den: {s}: restricted: cannot modify in restricted mode\n", .{var_name}) catch {};
+                            return 1;
+                        }
+                        shell.setVariableValue(var_name, value) catch |err| {
+                            if (err == error.ReadonlyVariable) return 1;
+                            return 1;
+                        };
+                        // Only export to C environ if the variable is already exported
+                        const is_exported = (if (shell.var_attributes.get(var_name)) |a| a.exported else false) or
+                            (if (builtin.os.tag != .windows) blk: {
+                                const nz = self.allocator.dupeSentinel(u8, var_name, 0) catch break :blk false;
+                                defer self.allocator.free(nz);
+                                break :blk std.c.getenv(nz) != null;
+                            } else false);
+                        if (is_exported) {
+                            self.setCEnv(var_name, value);
                         }
                     }
                 }
-                if (is_valid) {
-                    // Restricted mode: block modifications to PATH, SHELL, ENV, BASH_ENV
-                    if (self.shell) |shell| {
-                        if (shell.option_restricted) {
-                            if (std.mem.eql(u8, var_name, "PATH") or
-                                std.mem.eql(u8, var_name, "SHELL") or
-                                std.mem.eql(u8, var_name, "ENV") or
-                                std.mem.eql(u8, var_name, "BASH_ENV"))
-                            {
-                                IO.eprint("den: {s}: restricted: cannot modify in restricted mode\n", .{var_name}) catch {};
-                                return 1;
-                            }
-                        }
-                    }
+                return command.cmd_sub_exit_code orelse 0;
+            }
 
-                    const value = command.name[eq_pos + 1 ..];
-                    if (self.shell) |shell| {
-                        // If inside a function and variable exists as local, update local
-                        if (shell.function_manager.currentFrame()) |frame| {
-                            if (frame.local_vars.getKey(var_name)) |_| {
-                                const val_copy = self.allocator.dupe(u8, value) catch return 1;
-                                const gop = frame.local_vars.getOrPut(var_name) catch {
-                                    self.allocator.free(val_copy);
-                                    return 1;
-                                };
-                                if (gop.found_existing) {
-                                    self.allocator.free(gop.value_ptr.*);
-                                }
-                                gop.value_ptr.* = val_copy;
-                                // Preserve exit code from command substitution (bash behavior)
-                                return command.cmd_sub_exit_code orelse 0;
-                            }
-                        }
+            // Prefix assignments before a command (`FOO=1 BAR=2 cmd args...`):
+            // Temporarily apply assignments for ONLY this command, then restore both
+            // shell environment and C environ unconditionally.
+            const SavedVar = struct {
+                name: []const u8,
+                had_shell_val: bool,
+                old_shell_val: ?[]u8,
+                had_local_val: bool,
+                old_local_val: ?[]u8,
+                had_c_env: bool,
+                old_c_env: ?[]u8,
+            };
+            const saved_vars = try self.allocator.alloc(SavedVar, total_assigns);
+            defer self.allocator.free(saved_vars);
+            var applied_count: usize = 0;
 
-                        // Set the variable in the shell environment
-                        const key_copy = self.allocator.dupe(u8, var_name) catch return 1;
-                        const val_copy = self.allocator.dupe(u8, value) catch {
-                            self.allocator.free(key_copy);
-                            return 1;
-                        };
-                        if (shell.environment.fetchRemove(var_name)) |old| {
-                            self.allocator.free(old.key);
-                            self.allocator.free(old.value);
-                        }
-                        shell.environment.put(key_copy, val_copy) catch {
-                            self.allocator.free(key_copy);
-                            self.allocator.free(val_copy);
-                            return 1;
-                        };
-                        // Also set in the C environment for child processes
-                        var name_buf: [512]u8 = undefined;
-                        var val_buf: [4096]u8 = undefined;
-                        if (builtin.os.tag != .windows) {
-                            if (var_name.len < name_buf.len and value.len < val_buf.len) {
-                                @memcpy(name_buf[0..var_name.len], var_name);
-                                name_buf[var_name.len] = 0;
-                                @memcpy(val_buf[0..value.len], value);
-                                val_buf[value.len] = 0;
-                                _ = libc_env.setenv(name_buf[0..var_name.len :0], val_buf[0..value.len :0], 1);
-                            }
-                        }
-                    }
-                    // A simple command made up entirely of assignment words sets
-                    // ALL of them (bash: `A=1 B=2` sets both). The command name
-                    // handled the first; apply any further leading assignment args
-                    // here, stopping at the first arg that is not an assignment.
+            defer {
+                // Restore in reverse order so duplicate prefix assignments (FOO=1 FOO=2 cmd)
+                // unwind back to the original pre-command state.
+                var ri = applied_count;
+                while (ri > 0) {
+                    ri -= 1;
+                    const sv = saved_vars[ri];
                     if (self.shell) |shell| {
-                        for (command.args) |arg| {
-                            const aeq = std.mem.indexOfScalar(u8, arg, '=') orelse break;
-                            if (aeq == 0) break;
-                            const aname = arg[0..aeq];
-                            var avalid = std.ascii.isAlphabetic(aname[0]) or aname[0] == '_';
-                            if (avalid) {
-                                for (aname[1..]) |ch| {
-                                    if (!std.ascii.isAlphanumeric(ch) and ch != '_') {
-                                        avalid = false;
-                                        break;
+                        if (sv.had_local_val) {
+                            if (shell.function_manager.currentFrame()) |frame| {
+                                if (frame.local_vars.getPtr(sv.name)) |vp| {
+                                    if (sv.old_local_val) |ov| {
+                                        const copy = self.allocator.dupe(u8, ov) catch null;
+                                        if (copy) |c_val| {
+                                            self.allocator.free(vp.*);
+                                            vp.* = c_val;
+                                        }
                                     }
                                 }
                             }
-                            if (!avalid) break;
-                            const aval = arg[aeq + 1 ..];
-                            shell.setVariableValue(aname, aval) catch break;
-                            // Export to the C environment so child processes see it too.
-                            if (builtin.os.tag != .windows and aname.len < 512 and aval.len < 4096) {
-                                var nb: [512]u8 = undefined;
-                                var vb: [4096]u8 = undefined;
-                                @memcpy(nb[0..aname.len], aname);
-                                nb[aname.len] = 0;
-                                @memcpy(vb[0..aval.len], aval);
-                                vb[aval.len] = 0;
-                                _ = libc_env.setenv(nb[0..aname.len :0], vb[0..aval.len :0], 1);
+                        }
+                        if (sv.had_shell_val) {
+                            if (sv.old_shell_val) |ov| {
+                                if (shell.environment.getPtr(sv.name)) |vp| {
+                                    if (self.allocator.dupe(u8, ov)) |c_val| {
+                                        self.allocator.free(vp.*);
+                                        vp.* = c_val;
+                                    } else |_| {}
+                                } else {
+                                    const k = self.allocator.dupe(u8, sv.name) catch null;
+                                    const v = self.allocator.dupe(u8, ov) catch null;
+                                    if (k != null and v != null) {
+                                        shell.environment.put(k.?, v.?) catch {
+                                            self.allocator.free(k.?);
+                                            self.allocator.free(v.?);
+                                        };
+                                    } else {
+                                        if (k) |kk| self.allocator.free(kk);
+                                        if (v) |vv| self.allocator.free(vv);
+                                    }
+                                }
+                            }
+                        } else {
+                            if (shell.environment.fetchRemove(sv.name)) |removed| {
+                                self.allocator.free(removed.key);
+                                self.allocator.free(removed.value);
                             }
                         }
                     }
-                    // Preserve exit code from command substitution (bash behavior)
-                    // e.g. x=$(exit 42); echo $? → 42
-                    return command.cmd_sub_exit_code orelse 0;
+                    if (sv.had_c_env) {
+                        if (sv.old_c_env) |oc| self.setCEnv(sv.name, oc);
+                    } else {
+                        self.unsetCEnv(sv.name);
+                    }
+                    if (sv.old_shell_val) |ov| self.allocator.free(ov);
+                    if (sv.old_local_val) |ov| self.allocator.free(ov);
+                    if (sv.old_c_env) |oc| self.allocator.free(oc);
                 }
             }
+
+            for (0..total_assigns) |ai| {
+                const word = if (ai == 0) command.name else command.args[ai - 1];
+                const eq_pos = std.mem.indexOfScalar(u8, word, '=').?;
+                const var_name = word[0..eq_pos];
+                const value = word[eq_pos + 1 ..];
+
+                if (self.shell) |shell| {
+                    if (shell.option_restricted and isRestrictedVarName(var_name)) {
+                        IO.eprint("den: {s}: restricted: cannot modify in restricted mode\n", .{var_name}) catch {};
+                        return 1;
+                    }
+                    if (shell.var_attributes.get(var_name)) |attrs| {
+                        if (attrs.readonly) {
+                            IO.eprint("den: {s}: readonly variable\n", .{var_name}) catch {};
+                            return 1;
+                        }
+                    }
+                }
+
+                var sv = SavedVar{
+                    .name = var_name,
+                    .had_shell_val = false,
+                    .old_shell_val = null,
+                    .had_local_val = false,
+                    .old_local_val = null,
+                    .had_c_env = false,
+                    .old_c_env = null,
+                };
+                if (self.shell) |shell| {
+                    if (shell.function_manager.currentFrame()) |frame| {
+                        if (frame.local_vars.get(var_name)) |lv| {
+                            sv.had_local_val = true;
+                            sv.old_local_val = try self.allocator.dupe(u8, lv);
+                        }
+                    }
+                    if (shell.environment.get(var_name)) |ev| {
+                        sv.had_shell_val = true;
+                        sv.old_shell_val = try self.allocator.dupe(u8, ev);
+                    }
+                }
+                if (comptime builtin.os.tag != .windows) {
+                    const nz = try self.allocator.dupeSentinel(u8, var_name, 0);
+                    defer self.allocator.free(nz);
+                    if (std.c.getenv(nz)) |cv| {
+                        sv.had_c_env = true;
+                        sv.old_c_env = try self.allocator.dupe(u8, std.mem.span(@as([*:0]const u8, @ptrCast(cv))));
+                    }
+                }
+
+                saved_vars[ai] = sv;
+                applied_count = ai + 1;
+
+                if (self.shell) |shell| {
+                    shell.setVariableValue(var_name, value) catch |err| {
+                        if (err == error.ReadonlyVariable) return 1;
+                        return 1;
+                    };
+                }
+                self.setCEnv(var_name, value);
+            }
+
+            var sub_cmd = command.*;
+            sub_cmd.name = command.args[cmd_arg_idx];
+            sub_cmd.args = command.args[cmd_arg_idx + 1 ..];
+            return try self.executeCommand(&sub_cmd);
         }
 
         // Check if it's a user-defined function (POSIX: functions before builtins)
@@ -1012,6 +1177,11 @@ pub const Executor = struct {
         if (self.shell) |shell| {
             if (self.trySuffixAlias(shell, command)) |new_command| {
                 var suffix_cmd = new_command;
+                defer {
+                    self.allocator.free(suffix_cmd.name);
+                    for (suffix_cmd.args) |a| self.allocator.free(a);
+                    self.allocator.free(suffix_cmd.args);
+                }
                 return try self.executeExternal(&suffix_cmd);
             }
         }

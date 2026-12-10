@@ -1669,178 +1669,11 @@ pub const Shell = struct {
                             self.last_exit_code = 0;
                             return;
                         }
-                        // Check for per-command temporary variable assignment: VAR=val cmd args
-                        // The first token(s) are assignments but there's a non-assignment command after
-                        if (!all_assignments) {
-                            // Collect leading assignments and find the command
-                            var prefix_assignments: [32]struct { name: []const u8, value: []const u8 } = undefined;
-                            var prefix_count: usize = 0;
-                            var cmd_start_offset: usize = 0;
-                            // Set when the token after the leading assignment(s) is a
-                            // control operator (&&, ||, |, &). That means the assignment
-                            // is a standalone command in a chain/pipeline (e.g.
-                            // `V=x && cmd`), not a prefix to a temporary-assignment
-                            // command — so we defer the whole input to the normal
-                            // parser/executor instead of treating the operator as a command.
-                            var chain_after_assignment = false;
-
-                            // Walk through quote-aware tokens to find assignments vs command
-                            var scan_pos: usize = 0;
-                            while (scan_pos < trimmed_input.len) {
-                                // Skip leading whitespace
-                                while (scan_pos < trimmed_input.len and trimmed_input[scan_pos] == ' ') scan_pos += 1;
-                                if (scan_pos >= trimmed_input.len) break;
-
-                                // Find end of this token (respecting quotes)
-                                const tok_start = scan_pos;
-                                scan_pos = shell_mod.wordEnd(trimmed_input, tok_start);
-                                const tok = trimmed_input[tok_start..scan_pos];
-
-                                // Check if this token is an assignment
-                                var is_assignment = false;
-                                if (std.mem.indexOfScalar(u8, tok, '=')) |teq| {
-                                    if (teq > 0) {
-                                        const tname = tok[0..teq];
-                                        var tvalid = tname[0] == '_' or std.ascii.isAlphabetic(tname[0]);
-                                        if (tvalid) {
-                                            for (tname[1..]) |tc| {
-                                                if (!std.ascii.isAlphanumeric(tc) and tc != '_') {
-                                                    tvalid = false;
-                                                    break;
-                                                }
-                                            }
-                                        }
-                                        if (tvalid and prefix_count < prefix_assignments.len) {
-                                            is_assignment = true;
-                                            const tval_raw = tok[teq + 1 ..];
-                                            // Strip surrounding quotes from value
-                                            const tval = if (tval_raw.len >= 2 and
-                                                ((tval_raw[0] == '"' and tval_raw[tval_raw.len - 1] == '"') or
-                                                    (tval_raw[0] == '\'' and tval_raw[tval_raw.len - 1] == '\'')))
-                                                tval_raw[1 .. tval_raw.len - 1]
-                                            else
-                                                tval_raw;
-                                            prefix_assignments[prefix_count] = .{ .name = tname, .value = tval };
-                                            prefix_count += 1;
-                                        }
-                                    }
-                                }
-                                if (!is_assignment) {
-                                    // A control operator as the "command" means this is
-                                    // `assignment <op> ...` — let the real parser handle
-                                    // the chain (it runs the bare assignment as its own
-                                    // command segment, then applies the operator).
-                                    if (tok.len > 0 and (tok[0] == '&' or tok[0] == '|')) {
-                                        chain_after_assignment = true;
-                                    }
-                                    cmd_start_offset = tok_start;
-                                    break;
-                                }
-                            }
-
-                            if (!chain_after_assignment and prefix_count > 0 and cmd_start_offset > 0) {
-                                const cmd_rest = trimmed_input[cmd_start_offset..];
-
-                                // Save old values (must dupe since setArithVariable frees them)
-                                var saved_values: [32]?[]const u8 = undefined;
-                                for (prefix_assignments[0..prefix_count], 0..) |a, ai| {
-                                    if (shell_mod.getVariableValue(self, a.name)) |val| {
-                                        saved_values[ai] = self.allocator.dupe(u8, val) catch null;
-                                    } else {
-                                        saved_values[ai] = null;
-                                    }
-                                }
-                                defer {
-                                    for (0..prefix_count) |di| {
-                                        if (saved_values[di]) |sv| self.allocator.free(@constCast(sv));
-                                    }
-                                }
-
-                                // Set temporary values (in both shell env and C env)
-                                for (prefix_assignments[0..prefix_count]) |a| {
-                                    shell_mod.setArithVariable(self, a.name, a.value);
-                                    if (comptime @import("builtin").os.tag != .windows) {
-                                        if (a.name.len < 512 and a.value.len < 4096) {
-                                            var nbuf: [512]u8 = undefined;
-                                            var vbuf: [4096]u8 = undefined;
-                                            @memcpy(nbuf[0..a.name.len], a.name);
-                                            nbuf[a.name.len] = 0;
-                                            @memcpy(vbuf[0..a.value.len], a.value);
-                                            vbuf[a.value.len] = 0;
-                                            const c_env = @import("executor/mod.zig").libc_env;
-                                            _ = c_env.setenv(nbuf[0..a.name.len :0], vbuf[0..a.value.len :0], 1);
-                                        }
-                                    }
-                                }
-
-                                // Execute the command
-                                self.executeCommand(cmd_rest) catch |err| {
-                                    // Restore old values before propagating error
-                                    for (prefix_assignments[0..prefix_count], 0..) |a, ai| {
-                                        if (saved_values[ai]) |old_val| {
-                                            shell_mod.setArithVariable(self, a.name, old_val);
-                                        } else {
-                                            // Variable didn't exist before - remove it
-                                            if (self.environment.fetchRemove(a.name)) |old| {
-                                                self.allocator.free(old.key);
-                                                self.allocator.free(old.value);
-                                            }
-                                        }
-                                        if (comptime @import("builtin").os.tag != .windows) {
-                                            if (a.name.len < 512) {
-                                                var nbuf2: [512]u8 = undefined;
-                                                @memcpy(nbuf2[0..a.name.len], a.name);
-                                                nbuf2[a.name.len] = 0;
-                                                const c_env2 = @import("executor/mod.zig").libc_env;
-                                                if (saved_values[ai]) |old_val| {
-                                                    if (old_val.len < 4096) {
-                                                        var vbuf2: [4096]u8 = undefined;
-                                                        @memcpy(vbuf2[0..old_val.len], old_val);
-                                                        vbuf2[old_val.len] = 0;
-                                                        _ = c_env2.setenv(nbuf2[0..a.name.len :0], vbuf2[0..old_val.len :0], 1);
-                                                    }
-                                                } else {
-                                                    _ = c_env2.unsetenv(nbuf2[0..a.name.len :0]);
-                                                }
-                                            }
-                                        }
-                                    }
-                                    if (err == error.Exit) return err;
-                                    return;
-                                };
-
-                                // Restore old values
-                                for (prefix_assignments[0..prefix_count], 0..) |a, ai| {
-                                    if (saved_values[ai]) |old_val| {
-                                        shell_mod.setArithVariable(self, a.name, old_val);
-                                    } else {
-                                        if (self.environment.fetchRemove(a.name)) |old| {
-                                            self.allocator.free(old.key);
-                                            self.allocator.free(old.value);
-                                        }
-                                    }
-                                    if (comptime @import("builtin").os.tag != .windows) {
-                                        if (a.name.len < 512) {
-                                            var nbuf3: [512]u8 = undefined;
-                                            @memcpy(nbuf3[0..a.name.len], a.name);
-                                            nbuf3[a.name.len] = 0;
-                                            const c_env3 = @import("executor/mod.zig").libc_env;
-                                            if (saved_values[ai]) |old_val| {
-                                                if (old_val.len < 4096) {
-                                                    var vbuf3: [4096]u8 = undefined;
-                                                    @memcpy(vbuf3[0..old_val.len], old_val);
-                                                    vbuf3[old_val.len] = 0;
-                                                    _ = c_env3.setenv(nbuf3[0..a.name.len :0], vbuf3[0..old_val.len :0], 1);
-                                                }
-                                            } else {
-                                                _ = c_env3.unsetenv(nbuf3[0..a.name.len :0]);
-                                            }
-                                        }
-                                    }
-                                }
-                                return;
-                            }
-                        }
+                        // Non-all-assignment lines starting with VAR=val (such as
+                        // `VAR=val cmd`, `VAR=$x cmd`, `VAR=1 cmd1 && cmd2`, or
+                        // `VAR=1 cmd | cat`) fall through to the normal parser,
+                        // expander, and Executor.executeCommand so values are
+                        // properly expanded and scoped only to the single command.
                     }
                     if (!found_space_outside_quotes) {
                         const raw_value = trimmed_input[eq_pos + 1 ..];
@@ -2057,8 +1890,12 @@ pub const Shell = struct {
             return;
         }
 
-        // Check for let/mut variable bindings: let x = value (immutable), mut y = value (mutable)
-        if (std.mem.startsWith(u8, trimmed_input, "let ") or std.mem.startsWith(u8, trimmed_input, "mut ")) {
+        // Check for Den let/mut variable bindings: `let ident = value` (immutable), `mut ident = value` (mutable).
+        // Bash's `let` builtin (`let "a = 1 + 2"`, `let i++`, `let a+=1`, `let x=1 y=2`)
+        // does NOT use `let <ident> = <value>` with spaces around `=`, so only intercept
+        // `let ` when it matches Den's binding syntax (space-delimited `=` after identifier),
+        // letting bash `let` arithmetic statements dispatch to the `let` builtin!
+        if (isDenLetMutBinding(trimmed_input)) {
             self.executeLetMut(trimmed_input) catch |err| {
                 if (err == error.Exit) return err;
                 try IO.eprint("den: variable binding error: {}\n", .{err});
@@ -2351,6 +2188,7 @@ pub const Shell = struct {
         } else {
             // Execute normally
             var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
+            defer executor.deinit();
             const exit_code = executor.executeChain(&chain) catch |err| {
                 // BrokenPipe is expected when a downstream pipe consumer closes early.
                 // UnboundVariable (set -u, from deferred per-segment expansion) has
@@ -2847,17 +2685,39 @@ pub const Shell = struct {
     }
 
     /// Execute a let or mut variable binding.
+    /// Distinguish Den's `let ident = expr` / `mut ident = expr` variable binding
+    /// from bash's arithmetic `let` builtin (e.g., `let "a = 1 + 2"`, `let i++`,
+    /// `let a+=1`, `let x=1 y=2`, `let x=1`).
+    /// `mut ` is always Den syntax; `let ` matches Den binding syntax ONLY when
+    /// followed by `<valid_ident> = ...` (with whitespace before `=`).
+    fn isDenLetMutBinding(trimmed: []const u8) bool {
+        if (std.mem.startsWith(u8, trimmed, "mut ")) return true;
+        if (!std.mem.startsWith(u8, trimmed, "let ")) return false;
+        const rest = std.mem.trimStart(u8, trimmed[4..], " \t");
+        if (rest.len == 0) return false;
+        if (!std.ascii.isAlphabetic(rest[0]) and rest[0] != '_') return false;
+        var idx: usize = 1;
+        while (idx < rest.len and (std.ascii.isAlphanumeric(rest[idx]) or rest[idx] == '_')) : (idx += 1) {}
+        // Must have at least one space/tab after identifier followed by `=` (and not `==`)
+        var sp = idx;
+        while (sp < rest.len and (rest[sp] == ' ' or rest[sp] == '\t')) : (sp += 1) {}
+        if (sp == idx) return false; // `let x=1`, `let i++`, `let a+=1` -> bash let builtin
+        if (sp >= rest.len or rest[sp] != '=') return false;
+        if (sp + 1 < rest.len and rest[sp + 1] == '=') return false;
+        return true;
+    }
+
+    /// Execute let/mut variable binding (Den language feature)
     /// Syntax: let x = value (immutable) or mut y = value (mutable)
     fn executeLetMut(self: *Shell, input: []const u8) !void {
         const is_let = std.mem.startsWith(u8, input, "let ");
-        const rest = if (is_let) input[4..] else input[4..]; // "let " or "mut " both 4 chars
+        const rest = input[4..]; // "let " or "mut " both 4 chars
         const trimmed = std.mem.trim(u8, rest, &std.ascii.whitespace);
 
         // Parse: name = value
-        // Find the = sign (with or without spaces)
         var name_end: usize = 0;
         for (trimmed, 0..) |c, idx| {
-            if (c == '=' or c == ' ') {
+            if (c == '=' or c == ' ' or c == '\t') {
                 name_end = idx;
                 break;
             }
@@ -2871,104 +2731,101 @@ pub const Shell = struct {
         }
 
         const var_name = trimmed[0..name_end];
-        if (var_name.len == 0) {
-            try IO.eprint("den: {s}: missing variable name\n", .{if (is_let) "let" else "mut"});
+        if (var_name.len == 0 or (!std.ascii.isAlphabetic(var_name[0]) and var_name[0] != '_')) {
+            try IO.eprint("den: {s}: invalid variable name\n", .{if (is_let) "let" else "mut"});
             self.last_exit_code = 1;
             return;
         }
 
-        // Check if variable already exists and is immutable (can't rebind let vars)
-        if (is_let) {
-            if (self.var_attributes.get(var_name)) |attrs| {
-                if (attrs.immutable) {
-                    try IO.eprint("den: {s}: immutable variable (declared with let)\n", .{var_name});
-                    self.last_exit_code = 1;
-                    return;
-                }
+        // Check restricted mode and existing immutable/readonly attributes
+        if (self.option_restricted and
+            (std.mem.eql(u8, var_name, "PATH") or
+                std.mem.eql(u8, var_name, "SHELL") or
+                std.mem.eql(u8, var_name, "ENV") or
+                std.mem.eql(u8, var_name, "BASH_ENV")))
+        {
+            try IO.eprint("den: {s}: restricted: cannot modify in restricted mode\n", .{var_name});
+            self.last_exit_code = 1;
+            return;
+        }
+        if (self.var_attributes.get(var_name)) |attrs| {
+            if (attrs.readonly) {
+                try IO.eprint("den: {s}: readonly variable\n", .{var_name});
+                self.last_exit_code = 1;
+                return;
+            }
+            if (attrs.immutable) {
+                try IO.eprint("den: {s}: immutable variable (declared with let)\n", .{var_name});
+                self.last_exit_code = 1;
+                return;
             }
         }
 
         // Find the value after = (skip optional spaces around =)
         var value_start = name_end;
-        // Skip spaces
-        while (value_start < trimmed.len and trimmed[value_start] == ' ') value_start += 1;
-        // Skip =
+        while (value_start < trimmed.len and (trimmed[value_start] == ' ' or trimmed[value_start] == '\t')) value_start += 1;
         if (value_start < trimmed.len and trimmed[value_start] == '=') {
             value_start += 1;
         } else {
-            // No value means empty string
-            const empty_val = try self.allocator.dupe(u8, "");
-            const gop = try self.environment.getOrPut(var_name);
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-            } else {
-                gop.key_ptr.* = try self.allocator.dupe(u8, var_name);
-            }
-            gop.value_ptr.* = empty_val;
-
-            // Set immutable attribute for let bindings
+            try self.setVariableValue(var_name, "");
             if (is_let) {
                 const var_builtins = @import("shell/variable_builtins.zig");
                 try var_builtins.setVarAttributes(self, var_name, types.VarAttributes{ .immutable = true }, false);
             }
-
             self.last_exit_code = 0;
             return;
         }
-        // Skip spaces after =
-        while (value_start < trimmed.len and trimmed[value_start] == ' ') value_start += 1;
+        while (value_start < trimmed.len and (trimmed[value_start] == ' ' or trimmed[value_start] == '\t')) value_start += 1;
 
         const raw_value = if (value_start < trimmed.len) trimmed[value_start..] else "";
+        const is_single_quoted = raw_value.len >= 2 and raw_value[0] == '\'' and raw_value[raw_value.len - 1] == '\'';
+        const is_double_quoted = raw_value.len >= 2 and raw_value[0] == '"' and raw_value[raw_value.len - 1] == '"';
 
-        // Check if value needs expansion (contains $, `)
-        var needs_expansion = false;
-        for (raw_value) |c| {
-            if (c == '$' or c == '`') {
-                needs_expansion = true;
-                break;
-            }
-        }
-
-        if (needs_expansion) {
-            // Use Expansion to resolve variables/command substitutions
-            var expander = Expansion.init(self.allocator, &self.environment, self.last_exit_code);
-            expander.arrays = &self.arrays;
-            expander.assoc_arrays = &self.assoc_arrays;
-            const expanded = expander.expand(raw_value) catch raw_value;
-            const val = if (expanded.ptr != raw_value.ptr) expanded else try self.allocator.dupe(u8, raw_value);
-
-            const gop = try self.environment.getOrPut(var_name);
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-            } else {
-                gop.key_ptr.* = try self.allocator.dupe(u8, var_name);
-            }
-            gop.value_ptr.* = val;
+        if (is_single_quoted) {
+            // Single-quoted string literal: preserve verbatim, never evaluate as arithmetic
+            try self.setVariableValue(var_name, raw_value[1 .. raw_value.len - 1]);
+        } else if (is_double_quoted) {
+            // Double-quoted string literal: expand variables/command subs, never coerce to 0
+            const inner = raw_value[1 .. raw_value.len - 1];
+            var storage: shell_mod.command_expansion.ExpanderStorage = .{};
+            var expander = shell_mod.command_expansion.makeExpander(self, &storage);
+            const expanded = expander.expand(inner) catch inner;
+            defer if (expanded.ptr != inner.ptr) self.allocator.free(expanded);
+            try self.setVariableValue(var_name, expanded);
         } else {
-            // Simple literal value - strip surrounding quotes
-            const stripped = if (raw_value.len >= 2 and
-                ((raw_value[0] == '"' and raw_value[raw_value.len - 1] == '"') or
-                    (raw_value[0] == '\'' and raw_value[raw_value.len - 1] == '\'')))
-                raw_value[1 .. raw_value.len - 1]
-            else
-                raw_value;
-
-            // Evaluate as arithmetic expression (let/mut support arithmetic like bash's let)
-            const loops = @import("shell/loops.zig");
-            const arith_result = loops.evaluateArithmeticExpression(self, stripped);
-            // Use arithmetic result if the expression contained operators, otherwise use literal
-            const val = if (std.fmt.parseInt(i64, stripped, 10) == error.InvalidCharacter)
-                try std.fmt.allocPrint(self.allocator, "{d}", .{arith_result})
-            else
-                try self.allocator.dupe(u8, stripped);
-
-            const gop = try self.environment.getOrPut(var_name);
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-            } else {
-                gop.key_ptr.* = try self.allocator.dupe(u8, var_name);
+            // Unquoted expression: expand variables/command subs first if present
+            var needs_expansion = false;
+            for (raw_value) |c| {
+                if (c == '$' or c == '`') {
+                    needs_expansion = true;
+                    break;
+                }
             }
-            gop.value_ptr.* = val;
+            const candidate = if (needs_expansion) blk: {
+                var storage: shell_mod.command_expansion.ExpanderStorage = .{};
+                var expander = shell_mod.command_expansion.makeExpander(self, &storage);
+                break :blk expander.expand(raw_value) catch raw_value;
+            } else raw_value;
+            defer if (candidate.ptr != raw_value.ptr) self.allocator.free(candidate);
+
+            // Only evaluate as arithmetic if unquoted and contains arithmetic operators
+            // AND parses cleanly as arithmetic (never turning arbitrary strings into "0")
+            const has_arith_op = std.mem.indexOfAny(u8, candidate, "+-*/%()&|^<>") != null;
+            if (has_arith_op and candidate.len > 0 and candidate[0] != '/') {
+                const arith_mod = @import("utils/arithmetic.zig");
+                var arith = arith_mod.Arithmetic.initWithVariables(self.allocator, &self.environment);
+                if (self.function_manager.currentFrame()) |frame| arith.local_vars = &frame.local_vars;
+                arith.arrays = &self.arrays;
+                if (arith.eval(candidate)) |res| {
+                    var nbuf: [32]u8 = undefined;
+                    const nstr = std.fmt.bufPrint(&nbuf, "{d}", .{res}) catch "0";
+                    try self.setVariableValue(var_name, nstr);
+                } else |_| {
+                    try self.setVariableValue(var_name, candidate);
+                }
+            } else {
+                try self.setVariableValue(var_name, candidate);
+            }
         }
 
         // Set immutable attribute for let bindings

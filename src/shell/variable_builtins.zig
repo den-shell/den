@@ -675,72 +675,18 @@ pub fn builtinLet(shell: *Shell, cmd: *types.ParsedCommand) !void {
     }
 
     var arith = arithmetic.Arithmetic.initWithVariables(shell.allocator, &shell.environment);
+    arith.arrays = &shell.arrays;
+    if (shell.function_manager.currentFrame()) |frame| {
+        arith.local_vars = &frame.local_vars;
+    }
     var last_result: i64 = 0;
 
     for (cmd.args) |arg| {
-        // Handle assignment: var=expr or var+=expr etc
-        if (std.mem.indexOfScalar(u8, arg, '=')) |eq_pos| {
-            // Check for compound assignment operators
-            var op_start = eq_pos;
-            var compound_op: ?u8 = null;
-            if (eq_pos > 0) {
-                const before = arg[eq_pos - 1];
-                if (before == '+' or before == '-' or before == '*' or before == '/' or before == '%') {
-                    compound_op = before;
-                    op_start = eq_pos - 1;
-                }
-            }
-
-            const var_name = arg[0..op_start];
-            const expr = arg[eq_pos + 1 ..];
-
-            // Evaluate expression
-            var result = arith.eval(expr) catch |err| {
-                try IO.eprint("den: let: {s}: arithmetic error: {}\n", .{ expr, err });
-                shell.last_exit_code = 1;
-                return;
-            };
-
-            // Apply compound operator
-            if (compound_op) |op| {
-                const current_val: i64 = blk: {
-                    if (shell.environment.get(var_name)) |val| {
-                        break :blk std.fmt.parseInt(i64, val, 10) catch 0;
-                    }
-                    break :blk 0;
-                };
-                result = switch (op) {
-                    '+' => current_val +% result,
-                    '-' => current_val -% result,
-                    '*' => current_val *% result,
-                    '/' => if (result != 0) @divTrunc(current_val, result) else 0,
-                    '%' => if (result != 0) @mod(current_val, result) else 0,
-                    else => result,
-                };
-            }
-
-            // Store result
-            var buf: [32]u8 = undefined;
-            const result_str = std.fmt.bufPrint(&buf, "{d}", .{result}) catch "0";
-            const dup_value = try shell.allocator.dupe(u8, result_str);
-            const gop = try shell.environment.getOrPut(var_name);
-            if (gop.found_existing) {
-                shell.allocator.free(gop.value_ptr.*);
-                gop.value_ptr.* = dup_value;
-            } else {
-                const key = try shell.allocator.dupe(u8, var_name);
-                gop.key_ptr.* = key;
-                gop.value_ptr.* = dup_value;
-            }
-            last_result = result;
-        } else {
-            // Just evaluate expression
-            last_result = arith.eval(arg) catch |err| {
-                try IO.eprint("den: let: {s}: arithmetic error: {}\n", .{ arg, err });
-                shell.last_exit_code = 1;
-                return;
-            };
-        }
+        last_result = arith.eval(arg) catch |err| {
+            try IO.eprint("den: let: {s}: arithmetic error: {}\n", .{ arg, err });
+            shell.last_exit_code = 1;
+            return;
+        };
     }
 
     // Return 1 if last result is 0, else 0 (bash behavior)

@@ -519,9 +519,10 @@ pub const ExecutableCache = struct {
         for (&self.entries) |*entry_opt| {
             if (entry_opt.*) |*entry| {
                 if (std.mem.eql(u8, entry.name, name)) {
-                    // Update existing entry
+                    // Allocate replacement path before freeing old one so OOM never leaves a dangling pointer
+                    const new_path = self.allocator.dupe(u8, path) catch return;
                     self.allocator.free(entry.path);
-                    entry.path = self.allocator.dupe(u8, path) catch return;
+                    entry.path = new_path;
                     entry.age = self.current_age;
                     self.current_age +%= 1;
                     return;
@@ -529,16 +530,22 @@ pub const ExecutableCache = struct {
             }
         }
 
+        // Allocate both strings before mutating/evicting any slot so OOM leaves cache consistent
+        const name_copy = self.allocator.dupe(u8, name) catch return;
+        const path_copy = self.allocator.dupe(u8, path) catch {
+            self.allocator.free(name_copy);
+            return;
+        };
+
         // Find empty slot or evict oldest
         var oldest_idx: usize = 0;
         var oldest_age: u64 = std.math.maxInt(u64);
 
         for (self.entries, 0..) |entry_opt, i| {
             if (entry_opt == null) {
-                // Found empty slot
                 self.entries[i] = Entry{
-                    .name = self.allocator.dupe(u8, name) catch return,
-                    .path = self.allocator.dupe(u8, path) catch return,
+                    .name = name_copy,
+                    .path = path_copy,
                     .age = self.current_age,
                 };
                 self.current_age +%= 1;
@@ -556,8 +563,8 @@ pub const ExecutableCache = struct {
         }
 
         self.entries[oldest_idx] = Entry{
-            .name = self.allocator.dupe(u8, name) catch return,
-            .path = self.allocator.dupe(u8, path) catch return,
+            .name = name_copy,
+            .path = path_copy,
             .age = self.current_age,
         };
         self.current_age +%= 1;
