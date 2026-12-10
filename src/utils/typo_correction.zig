@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const env_utils = @import("env.zig");
 const compound = @import("../parser/compound.zig");
+const builtin_names = @import("builtin_names.zig");
 
 /// Typo correction utilities using fuzzy matching (Levenshtein distance)
 pub const TypoCorrection = struct {
@@ -11,48 +12,61 @@ pub const TypoCorrection = struct {
         return .{ .allocator = allocator };
     }
 
-    /// Compute Damerau-Levenshtein distance between two strings
-    /// This handles transpositions as a single edit (e.g., "gti" -> "git" = 1)
+    /// Compute Damerau-Levenshtein distance between two strings using a 3-row
+    /// rolling DP buffer (zero heap allocations for strings <= 127 bytes).
+    /// Handles adjacent transpositions as a single edit (e.g., "gti" -> "git" = 1).
     pub fn levenshteinDistance(self: *TypoCorrection, a: []const u8, b: []const u8) !usize {
         if (a.len == 0) return b.len;
         if (b.len == 0) return a.len;
 
-        // Full matrix needed for Damerau-Levenshtein (transposition detection)
-        const rows = a.len + 1;
         const cols = b.len + 1;
-        var matrix = try self.allocator.alloc(usize, rows * cols);
-        defer self.allocator.free(matrix);
+        const stack_cap = 128;
+        var stack_rows: [3 * stack_cap]usize = undefined;
+        var heap_rows: ?[]usize = null;
+        defer if (heap_rows) |buf| self.allocator.free(buf);
 
-        // Initialize first row and column
+        const buf: []usize = if (cols <= stack_cap)
+            stack_rows[0 .. 3 * cols]
+        else blk: {
+            heap_rows = try self.allocator.alloc(usize, 3 * cols);
+            break :blk heap_rows.?;
+        };
+
+        var prev2 = buf[0..cols];
+        var prev1 = buf[cols .. 2 * cols];
+        var curr = buf[2 * cols .. 3 * cols];
+
         for (0..cols) |j| {
-            matrix[j] = j;
-        }
-        for (0..rows) |i| {
-            matrix[i * cols] = i;
+            prev1[j] = j;
+            prev2[j] = 0;
         }
 
-        // Fill the matrix
         for (a, 0..) |char_a, i| {
+            curr[0] = i + 1;
             for (b, 0..) |char_b, j| {
                 const cost: usize = if (char_a == char_b) 0 else 1;
-
-                const idx = (i + 1) * cols + (j + 1);
-                matrix[idx] = @min(
-                    @min(
-                        matrix[idx - 1] + 1, // insertion
-                        matrix[idx - cols] + 1, // deletion
-                    ),
-                    matrix[idx - cols - 1] + cost, // substitution
+                var val = @min(
+                    @min(curr[j] + 1, prev1[j + 1] + 1),
+                    prev1[j] + cost,
                 );
-
-                // Check for transposition (Damerau extension)
                 if (i > 0 and j > 0 and char_a == b[j - 1] and a[i - 1] == char_b) {
-                    matrix[idx] = @min(matrix[idx], matrix[(i - 1) * cols + (j - 1)] + 1);
+                    val = @min(val, prev2[j - 1] + 1);
                 }
+                curr[j + 1] = val;
             }
+            const tmp = prev2;
+            prev2 = prev1;
+            prev1 = curr;
+            curr = tmp;
         }
 
-        return matrix[rows * cols - 1];
+        return prev1[b.len];
+    }
+
+    fn similarityFromDistance(distance: usize, len_a: usize, len_b: usize) f32 {
+        const max_len = @max(len_a, len_b);
+        if (max_len == 0) return 1.0;
+        return 1.0 - (@as(f32, @floatFromInt(distance)) / @as(f32, @floatFromInt(max_len)));
     }
 
     /// Calculate similarity score (0.0 to 1.0) between two strings
@@ -61,7 +75,7 @@ pub const TypoCorrection = struct {
         if (max_len == 0) return 1.0;
 
         const distance = try self.levenshteinDistance(a, b);
-        return 1.0 - (@as(f32, @floatFromInt(distance)) / @as(f32, @floatFromInt(max_len)));
+        return similarityFromDistance(distance, a.len, b.len);
     }
 
     /// Suggestion for a typo correction
@@ -75,6 +89,10 @@ pub const TypoCorrection = struct {
     /// Returns suggestions sorted by similarity (best matches first)
     pub fn findSuggestions(self: *TypoCorrection, typo: []const u8, max_suggestions: usize) ![]Suggestion {
         var suggestions = std.ArrayList(Suggestion).empty;
+        errdefer {
+            for (suggestions.items) |s| self.allocator.free(s.command);
+            suggestions.deinit(self.allocator);
+        }
         defer suggestions.deinit(self.allocator);
 
         // Maximum distance to consider (too different = not helpful)
@@ -97,18 +115,22 @@ pub const TypoCorrection = struct {
                 // Include files and symlinks (many commands are symlinks)
                 if (entry.kind != .file and entry.kind != .sym_link) continue;
 
+                // Quick length-difference lower bound before stat + DP
+                const len_diff = if (typo.len >= entry.name.len) typo.len - entry.name.len else entry.name.len - typo.len;
+                if (len_diff > max_distance) continue;
+
                 // Check if executable
                 const stat = dir.statFile(std.Options.debug_io, entry.name, .{}) catch continue;
                 const is_executable = if (builtin.os.tag == .windows) true else (stat.permissions.toMode() & 0o111) != 0;
                 if (!is_executable) continue;
 
-                // Calculate distance
+                // Calculate distance once and derive similarity directly
                 const distance = try self.levenshteinDistance(typo, entry.name);
 
                 // Only consider if within max distance, and only once: the
                 // same name in two PATH directories is one suggestion.
                 if (distance <= max_distance and !containsCommand(suggestions.items, entry.name)) {
-                    const sim = try self.similarity(typo, entry.name);
+                    const sim = similarityFromDistance(distance, typo.len, entry.name.len);
                     try suggestions.append(self.allocator, .{
                         .command = try self.allocator.dupe(u8, entry.name),
                         .distance = distance,
@@ -118,25 +140,13 @@ pub const TypoCorrection = struct {
             }
         }
 
-        // Also check shell builtins
-        const builtins = [_][]const u8{
-            "cd",      "pwd",     "echo",      "exit",     "export",
-            "unset",   "set",     "alias",     "unalias",  "source",
-            "history", "jobs",    "fg",        "bg",       "kill",
-            "wait",    "true",    "false",     "test",     "type",
-            "which",   "read",    "printf",    "time",     "times",
-            "ulimit",  "umask",   "trap",      "eval",     "exec",
-            "command", "local",   "declare",   "typeset",  "let",
-            "shift",   "getopts", "return",    "break",    "continue",
-            "logout",  "dirs",    "pushd",     "popd",     "suspend",
-            "help",    "enable",  "shopt",     "complete", "compgen",
-            "compopt", "mapfile", "readarray",
-        };
-
-        for (builtins) |builtin_cmd| {
+        // Also check the canonical shell builtin list
+        for (builtin_names.all) |builtin_cmd| {
+            const len_diff = if (typo.len >= builtin_cmd.len) typo.len - builtin_cmd.len else builtin_cmd.len - typo.len;
+            if (len_diff > max_distance) continue;
             const distance = try self.levenshteinDistance(typo, builtin_cmd);
             if (distance <= max_distance and !containsCommand(suggestions.items, builtin_cmd)) {
-                const sim = try self.similarity(typo, builtin_cmd);
+                const sim = similarityFromDistance(distance, typo.len, builtin_cmd.len);
                 try suggestions.append(self.allocator, .{
                     .command = try self.allocator.dupe(u8, builtin_cmd),
                     .distance = distance,

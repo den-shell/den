@@ -1,8 +1,103 @@
 const std = @import("std");
+const builtin = @import("builtin");
 
 fn getenv(key: [*:0]const u8) ?[]const u8 {
     const value = std.c.getenv(key) orelse return null;
     return std.mem.span(@as([*:0]const u8, @ptrCast(value)));
+}
+
+fn monotonicMs() i64 {
+    if (comptime builtin.os.tag == .windows) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.MONOTONIC, &ts) == 0) {
+        return @as(i64, ts.sec) * 1000 + @divTrunc(@as(i64, ts.nsec), 1_000_000);
+    }
+    return 0;
+}
+
+/// Run an external completion helper command with a bounded timeout and stdout
+/// cap so unreachable daemons (docker, kubectl, slow git) never freeze typing.
+pub fn runCommandWithTimeout(
+    allocator: std.mem.Allocator,
+    args: []const []const u8,
+    timeout_ms: i64,
+    max_bytes: usize,
+) ![]u8 {
+    var child = try std.process.spawn(std.Options.debug_io, .{
+        .argv = args,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    var waited = false;
+    defer {
+        if (!waited) {
+            if (comptime builtin.os.tag != .windows) {
+                if (child.id) |pid| {
+                    _ = std.posix.kill(pid, std.posix.SIG.KILL) catch {};
+                }
+            }
+            _ = child.wait(std.Options.debug_io) catch {};
+        }
+    }
+
+    const stdout = child.stdout orelse return error.NoStdout;
+
+    var output_buf = std.ArrayList(u8).empty;
+    errdefer output_buf.deinit(allocator);
+
+    if (comptime builtin.os.tag != .windows) {
+        const deadline = monotonicMs() + timeout_ms;
+        var read_buf: [4096]u8 = undefined;
+        while (output_buf.items.len < max_bytes) {
+            const remaining = deadline - monotonicMs();
+            if (remaining <= 0) return error.Timeout;
+
+            var fds = [_]std.posix.pollfd{.{
+                .fd = stdout.handle,
+                .events = std.posix.POLL.IN,
+                .revents = 0,
+            }};
+            const wait_ms: i32 = @intCast(@min(remaining, @as(i64, std.math.maxInt(i32))));
+            const ready = std.posix.poll(&fds, wait_ms) catch |err| {
+                if (err == error.Interrupted) continue;
+                break;
+            };
+            if (ready == 0) return error.Timeout;
+
+            if ((fds[0].revents & std.posix.POLL.IN) != 0) {
+                const n = std.posix.read(stdout.handle, &read_buf) catch |err| {
+                    if (err == error.WouldBlock or err == error.Interrupted) continue;
+                    break;
+                };
+                if (n == 0) break;
+                const to_take = @min(n, max_bytes - output_buf.items.len);
+                try output_buf.appendSlice(allocator, read_buf[0..to_take]);
+            } else if ((fds[0].revents & (std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                break;
+            }
+        }
+    } else {
+        var read_buf: [4096]u8 = undefined;
+        while (output_buf.items.len < max_bytes) {
+            const bytes_read = stdout.readStreaming(std.Options.debug_io, &.{&read_buf}) catch |err| switch (err) {
+                error.EndOfStream => break,
+                else => break,
+            };
+            if (bytes_read == 0) break;
+            const to_take = @min(bytes_read, max_bytes - output_buf.items.len);
+            try output_buf.appendSlice(allocator, read_buf[0..to_take]);
+        }
+    }
+
+    const term = child.wait(std.Options.debug_io) catch return error.WaitFailed;
+    waited = true;
+    const ok = switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) return error.CommandFailed;
+
+    return try output_buf.toOwnedSlice(allocator);
 }
 
 /// Context-Aware Completion
@@ -71,7 +166,9 @@ pub const ContextCompletion = struct {
     /// Parse command line to determine completion context
     fn parseContext(self: *ContextCompletion, line: []const u8, cursor_pos: usize) Context {
         _ = self;
-        const trimmed = std.mem.trim(u8, line[0..@min(cursor_pos, line.len)], " \t");
+        const raw_slice = line[0..@min(cursor_pos, line.len)];
+        const has_trailing_space = raw_slice.len > 0 and (raw_slice[raw_slice.len - 1] == ' ' or raw_slice[raw_slice.len - 1] == '\t');
+        const trimmed = std.mem.trim(u8, raw_slice, " \t");
         if (trimmed.len == 0) {
             return .{ .kind = .unknown, .command = "", .prefix = "" };
         }
@@ -93,7 +190,12 @@ pub const ContextCompletion = struct {
 
         const words = words_buf[0..word_count];
         const cmd = words[0];
-        const current_word = if (word_count > 1) words[word_count - 1] else "";
+        const current_word = if (has_trailing_space)
+            ""
+        else if (word_count > 1)
+            words[word_count - 1]
+        else
+            "";
 
         // Check for environment variable completion ($)
         if (current_word.len > 0 and current_word[0] == '$') {
@@ -115,7 +217,7 @@ pub const ContextCompletion = struct {
 
         // Git context
         if (std.mem.eql(u8, cmd, "git")) {
-            if (word_count == 1 or (word_count == 2 and !std.mem.endsWith(u8, trimmed, " "))) {
+            if (word_count == 1 or (word_count == 2 and !has_trailing_space)) {
                 return .{
                     .kind = .git_subcommand,
                     .command = "git",
@@ -145,7 +247,7 @@ pub const ContextCompletion = struct {
                     std.mem.eql(u8, subcmd, "pull") or
                     std.mem.eql(u8, subcmd, "fetch"))
                 {
-                    if (word_count == 2 or (word_count == 3 and !std.mem.endsWith(u8, trimmed, " "))) {
+                    if (word_count == 2 or (word_count == 3 and !has_trailing_space)) {
                         return .{
                             .kind = .git_remote,
                             .command = "git",
@@ -185,7 +287,7 @@ pub const ContextCompletion = struct {
 
         // npm context
         if (std.mem.eql(u8, cmd, "npm") or std.mem.eql(u8, cmd, "bun") or std.mem.eql(u8, cmd, "yarn") or std.mem.eql(u8, cmd, "pnpm")) {
-            if (word_count == 1 or (word_count == 2 and !std.mem.endsWith(u8, trimmed, " "))) {
+            if (word_count == 1 or (word_count == 2 and !has_trailing_space)) {
                 return .{
                     .kind = .npm_subcommand,
                     .command = cmd,
@@ -199,7 +301,7 @@ pub const ContextCompletion = struct {
                     return .{
                         .kind = .npm_script,
                         .command = cmd,
-                        .prefix = if (word_count > 2) current_word else "",
+                        .prefix = current_word,
                     };
                 }
             }
@@ -207,7 +309,7 @@ pub const ContextCompletion = struct {
 
         // Docker context
         if (std.mem.eql(u8, cmd, "docker")) {
-            if (word_count == 1 or (word_count == 2 and !std.mem.endsWith(u8, trimmed, " "))) {
+            if (word_count == 1 or (word_count == 2 and !has_trailing_space)) {
                 return .{
                     .kind = .docker_subcommand,
                     .command = "docker",
@@ -252,7 +354,7 @@ pub const ContextCompletion = struct {
 
         // kubectl context
         if (std.mem.eql(u8, cmd, "kubectl") or std.mem.eql(u8, cmd, "k")) {
-            if (word_count == 1 or (word_count == 2 and !std.mem.endsWith(u8, trimmed, " "))) {
+            if (word_count == 1 or (word_count == 2 and !has_trailing_space)) {
                 return .{
                     .kind = .kubectl_subcommand,
                     .command = "kubectl",
@@ -271,9 +373,14 @@ pub const ContextCompletion = struct {
                     std.mem.eql(u8, subcmd, "apply") or
                     std.mem.eql(u8, subcmd, "create"))
                 {
-                    // Check for -n flag for namespace completion
-                    if (current_word.len > 0 and word_count >= 3) {
-                        const prev_word = words[word_count - 2];
+                    // Check for -n / --namespace flag right before current position
+                    const prev_flag_opt: ?[]const u8 = if (has_trailing_space and word_count >= 2)
+                        words[word_count - 1]
+                    else if (!has_trailing_space and word_count >= 3)
+                        words[word_count - 2]
+                    else
+                        null;
+                    if (prev_flag_opt) |prev_word| {
                         if (std.mem.eql(u8, prev_word, "-n") or std.mem.eql(u8, prev_word, "--namespace")) {
                             return .{
                                 .kind = .kubectl_namespace,
@@ -294,7 +401,7 @@ pub const ContextCompletion = struct {
                     return .{
                         .kind = .kubectl_namespace,
                         .command = "kubectl",
-                        .prefix = if (word_count > 2) current_word else "",
+                        .prefix = current_word,
                     };
                 }
             }
@@ -1195,28 +1302,7 @@ pub const ContextCompletion = struct {
     // ========================================================================
 
     fn runCommand(self: *ContextCompletion, args: []const []const u8) ![]const u8 {
-        var child = std.process.spawn(std.Options.debug_io, .{
-            .argv = args,
-            .stdout = .pipe,
-            .stderr = .ignore,
-        }) catch |err| return err;
-
-        const stdout = child.stdout orelse return error.NoStdout;
-
-        // Read output using loop instead of reader API
-        var output_buf = std.ArrayList(u8).empty;
-        errdefer output_buf.deinit(self.allocator);
-
-        var read_buf: [4096]u8 = undefined;
-        while (true) {
-            const bytes_read = stdout.readStreaming(std.Options.debug_io, &.{&read_buf}) catch break;
-            if (bytes_read == 0) break;
-            try output_buf.appendSlice(self.allocator, read_buf[0..bytes_read]);
-        }
-
-        _ = child.wait(std.Options.debug_io) catch {};
-
-        return try output_buf.toOwnedSlice(self.allocator);
+        return runCommandWithTimeout(self.allocator, args, 500, 256 * 1024);
     }
 };
 

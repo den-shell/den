@@ -246,20 +246,32 @@ pub const Completion = struct {
 
     /// Find command completions from PATH (with caching)
     pub fn completeCommand(self: *Completion, prefix: []const u8) ![][]const u8 {
-        // Check cache first
-        const cache_key = blk: {
-            var key_buf: [512]u8 = undefined;
-            break :blk try std.fmt.bufPrint(&key_buf, "cmd:{d}:{s}", .{ @intFromBool(self.case_sensitive), prefix });
-        };
+        // Check cache first (include PATH hash so PATH updates invalidate cache,
+        // and keep key_buf in outer scope so cache_key never dangles).
+        var key_buf: [512]u8 = undefined;
+        const path_hash = std.hash.Wyhash.hash(0, env_utils.getEnv("PATH") orelse "");
+        const cache_key: ?[]const u8 = std.fmt.bufPrint(
+            &key_buf,
+            "cmd:{d}:{x}:{s}",
+            .{ @intFromBool(self.case_sensitive), path_hash, prefix },
+        ) catch null;
 
         if (self.cache) |cache| {
-            if (cache.get(cache_key)) |cached_results| {
-                // Return a copy of cached results
-                const result = try self.allocator.alloc([]const u8, cached_results.len);
-                for (cached_results, 0..) |r, i| {
-                    result[i] = try self.allocator.dupe(u8, r);
+            if (cache_key) |ck| {
+                if (cache.get(ck)) |cached_results| {
+                    // Return a copy of cached results
+                    const result = try self.allocator.alloc([]const u8, cached_results.len);
+                    var copied: usize = 0;
+                    errdefer {
+                        for (result[0..copied]) |r| self.allocator.free(r);
+                        self.allocator.free(result);
+                    }
+                    for (cached_results, 0..) |r, i| {
+                        result[i] = try self.allocator.dupe(u8, r);
+                        copied = i + 1;
+                    }
+                    return result;
                 }
-                return result;
             }
         }
 
@@ -345,7 +357,9 @@ pub const Completion = struct {
 
         // Store in cache
         if (self.cache) |cache| {
-            cache.put(cache_key, result) catch {};
+            if (cache_key) |ck| {
+                cache.put(ck, result) catch {};
+            }
         }
 
         return result;
@@ -363,9 +377,9 @@ pub const Completion = struct {
         // Parse directory and filename parts
         // If prefix ends with '/', we want to list contents of that directory
         const dir_path = if (use_prefix.len > 0 and use_prefix[use_prefix.len - 1] == '/') blk: {
-            // Remove trailing slash for dirname
+            // Remove trailing slash for dirname, preserving root "/"
             const without_slash = use_prefix[0 .. use_prefix.len - 1];
-            break :blk if (without_slash.len > 0) without_slash else ".";
+            break :blk if (without_slash.len > 0) without_slash else "/";
         } else blk: {
             break :blk std.fs.path.dirname(use_prefix) orelse ".";
         };
@@ -414,7 +428,7 @@ pub const Completion = struct {
                 // from guessing whether it should prepend the typed path.
                 const dir_prefix = use_prefix[0 .. use_prefix.len - file_prefix.len];
                 var path_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
-                const completion_text = try std.fmt.bufPrint(&path_buf, "{s}{s}/", .{ dir_prefix, entry.name });
+                const completion_text = std.fmt.bufPrint(&path_buf, "{s}{s}/", .{ dir_prefix, entry.name }) catch continue;
 
                 // Escape special characters (spaces, etc.)
                 const escaped = try self.escapeFilename(completion_text);
@@ -446,9 +460,9 @@ pub const Completion = struct {
         // Parse directory and filename parts
         // If prefix ends with '/', we want to list contents of that directory
         const dir_path = if (use_prefix.len > 0 and use_prefix[use_prefix.len - 1] == '/') blk: {
-            // Remove trailing slash for dirname
+            // Remove trailing slash for dirname, preserving root "/"
             const without_slash = use_prefix[0 .. use_prefix.len - 1];
-            break :blk if (without_slash.len > 0) without_slash else ".";
+            break :blk if (without_slash.len > 0) without_slash else "/";
         } else blk: {
             break :blk std.fs.path.dirname(use_prefix) orelse ".";
         };
@@ -483,19 +497,12 @@ pub const Completion = struct {
             if (self.prefixMatches(entry.name, file_prefix)) {
                 if (match_count >= matches_buffer.len) break;
 
-                const completion_text = blk: {
-                    // Rebuild with the literal directory prefix the user typed,
-                    // including "./", "../", or a trailing slash. Candidates are
-                    // always complete shell words rather than sometimes being a
-                    // basename and sometimes a full path.
-                    const dir_prefix = use_prefix[0 .. use_prefix.len - file_prefix.len];
-                    var path_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
-                    if (entry.kind == .directory) {
-                        break :blk try std.fmt.bufPrint(&path_buf, "{s}{s}/", .{ dir_prefix, entry.name });
-                    } else {
-                        break :blk try std.fmt.bufPrint(&path_buf, "{s}{s}", .{ dir_prefix, entry.name });
-                    }
-                };
+                var path_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+                const dir_prefix = use_prefix[0 .. use_prefix.len - file_prefix.len];
+                const completion_text = (if (entry.kind == .directory)
+                    std.fmt.bufPrint(&path_buf, "{s}{s}/", .{ dir_prefix, entry.name })
+                else
+                    std.fmt.bufPrint(&path_buf, "{s}{s}", .{ dir_prefix, entry.name })) catch continue;
 
                 // Escape special characters (spaces, etc.)
                 const escaped = try self.escapeFilename(completion_text);
@@ -605,19 +612,21 @@ pub const Completion = struct {
             if (self.prefixMatches(entry.name, file_prefix)) {
                 if (match_count >= matches_buffer.len) break;
 
-                // Build full path
+                // Build full path (keep buffers in outer scope so slices never dangle)
                 var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                const full_path = if (std.mem.eql(u8, dir_path, ".")) blk: {
-                    break :blk try std.fmt.bufPrint(&path_buf, "{s}", .{entry.name});
-                } else blk: {
-                    break :blk try std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name });
-                };
+                const full_path = (if (std.mem.eql(u8, dir_path, "."))
+                    std.fmt.bufPrint(&path_buf, "{s}", .{entry.name})
+                else if (std.mem.eql(u8, dir_path, "/"))
+                    std.fmt.bufPrint(&path_buf, "/{s}", .{entry.name})
+                else
+                    std.fmt.bufPrint(&path_buf, "{s}/{s}", .{ dir_path, entry.name })) catch continue;
 
                 // Add trailing slash for directories
-                const with_slash = if (entry.kind == .directory) blk: {
-                    var slash_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
-                    break :blk try std.fmt.bufPrint(&slash_buf, "{s}/", .{full_path});
-                } else full_path;
+                var slash_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+                const with_slash = if (entry.kind == .directory)
+                    std.fmt.bufPrint(&slash_buf, "{s}/", .{full_path}) catch continue
+                else
+                    full_path;
 
                 matches_buffer[match_count] = try self.allocator.dupe(u8, with_slash);
                 match_count += 1;
@@ -741,19 +750,23 @@ pub const Completion = struct {
         // Skip special directories
         if (std.mem.eql(u8, segment, ".") or std.mem.eql(u8, segment, "..")) {
             var new_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const new_dir = if (std.mem.eql(u8, current_dir, "/"))
-                try std.fmt.bufPrint(&new_dir_buf, "/{s}", .{segment})
+            const new_dir = (if (std.mem.eql(u8, current_dir, "/"))
+                std.fmt.bufPrint(&new_dir_buf, "/{s}", .{segment})
             else if (std.mem.eql(u8, current_dir, "."))
-                try std.fmt.bufPrint(&new_dir_buf, "{s}", .{segment})
+                std.fmt.bufPrint(&new_dir_buf, "{s}", .{segment})
             else
-                try std.fmt.bufPrint(&new_dir_buf, "{s}/{s}", .{ current_dir, segment });
+                std.fmt.bufPrint(&new_dir_buf, "{s}/{s}", .{ current_dir, segment })) catch return null;
 
             return try self.expandPathWithLookahead(new_dir, rest, depth + 1);
         }
 
-        // Find all matching directories
-        var matches: [64][]const u8 = undefined;
+        // Find all matching directories — dupe each entry.name because
+        // Dir.Iterator reuses its internal name buffer across .next() calls.
+        var matches: [64][]u8 = undefined;
         var match_count: usize = 0;
+        defer {
+            for (matches[0..match_count]) |m| self.allocator.free(m);
+        }
 
         var dir = std.Io.Dir.cwd().openDir(std.Options.debug_io, current_dir, .{ .iterate = true }) catch return null;
         defer dir.close(std.Options.debug_io);
@@ -769,7 +782,7 @@ pub const Completion = struct {
 
             if (self.prefixMatches(entry.name, segment)) {
                 if (match_count >= matches.len) break;
-                matches[match_count] = entry.name;
+                matches[match_count] = try self.allocator.dupe(u8, entry.name);
                 match_count += 1;
             }
         }
@@ -779,12 +792,12 @@ pub const Completion = struct {
         // If only one match, expand and continue
         if (match_count == 1) {
             var new_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const new_dir = if (std.mem.eql(u8, current_dir, "/"))
-                try std.fmt.bufPrint(&new_dir_buf, "/{s}", .{matches[0]})
+            const new_dir = (if (std.mem.eql(u8, current_dir, "/"))
+                std.fmt.bufPrint(&new_dir_buf, "/{s}", .{matches[0]})
             else if (std.mem.eql(u8, current_dir, "."))
-                try std.fmt.bufPrint(&new_dir_buf, "{s}", .{matches[0]})
+                std.fmt.bufPrint(&new_dir_buf, "{s}", .{matches[0]})
             else
-                try std.fmt.bufPrint(&new_dir_buf, "{s}/{s}", .{ current_dir, matches[0] });
+                std.fmt.bufPrint(&new_dir_buf, "{s}/{s}", .{ current_dir, matches[0] })) catch return null;
 
             return try self.expandPathWithLookahead(new_dir, rest, depth + 1);
         }
@@ -796,12 +809,12 @@ pub const Completion = struct {
 
             for (matches[0..match_count]) |match| {
                 var test_dir_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                const test_dir = if (std.mem.eql(u8, current_dir, "/"))
-                    try std.fmt.bufPrint(&test_dir_buf, "/{s}", .{match})
+                const test_dir = (if (std.mem.eql(u8, current_dir, "/"))
+                    std.fmt.bufPrint(&test_dir_buf, "/{s}", .{match})
                 else if (std.mem.eql(u8, current_dir, "."))
-                    try std.fmt.bufPrint(&test_dir_buf, "{s}", .{match})
+                    std.fmt.bufPrint(&test_dir_buf, "{s}", .{match})
                 else
-                    try std.fmt.bufPrint(&test_dir_buf, "{s}/{s}", .{ current_dir, match });
+                    std.fmt.bufPrint(&test_dir_buf, "{s}/{s}", .{ current_dir, match })) catch continue;
 
                 if (try self.expandPathWithLookahead(test_dir, rest, depth + 1)) |expanded_path| {
                     if (successful_path) |old_path| {
@@ -883,10 +896,10 @@ pub const Completion = struct {
                 if (self.prefixMatches(username, username_prefix)) {
                     if (match_count >= matches_buffer.len) break;
 
-                    // Check for duplicates
+                    // Check for duplicates (stored entries carry a leading '~')
                     var is_dup = false;
                     for (matches_buffer[0..match_count]) |existing| {
-                        if (std.mem.eql(u8, existing, username)) {
+                        if (existing.len > 1 and std.mem.eql(u8, existing[1..], username)) {
                             is_dup = true;
                             break;
                         }
@@ -1008,9 +1021,10 @@ pub const Completion = struct {
         };
         defer dir.close(std.Options.debug_io);
 
-        // Find entries that start with this segment
-        var matches_buffer: [16][]const u8 = undefined;
-        var match_count: usize = 0;
+        // Find a unique matching entry — dupe on first match because
+        // Dir.Iterator reuses its internal name buffer across .next() calls.
+        var first_match: ?[]u8 = null;
+        errdefer if (first_match) |m| self.allocator.free(m);
 
         var iter = dir.iterate();
         while (iter.next(std.Options.debug_io) catch null) |entry| {
@@ -1018,21 +1032,16 @@ pub const Completion = struct {
             if (segment[0] != '.' and entry.name.len > 0 and entry.name[0] == '.') continue;
 
             if (self.prefixMatches(entry.name, segment)) {
-                if (match_count >= matches_buffer.len) {
-                    // Too many matches, ambiguous
+                if (first_match != null) {
+                    // Ambiguous (more than one match)
+                    self.allocator.free(first_match.?);
                     return null;
                 }
-                matches_buffer[match_count] = entry.name;
-                match_count += 1;
+                first_match = try self.allocator.dupe(u8, entry.name);
             }
         }
 
-        // Only expand if exactly one match
-        if (match_count == 1) {
-            return try self.allocator.dupe(u8, matches_buffer[0]);
-        }
-
-        return null;
+        return first_match;
     }
 };
 

@@ -267,6 +267,8 @@ pub const SyntaxHighlighter = struct {
         var in_double_quote = false;
         var escape_next = false;
 
+        var effective_end: usize = line.len;
+
         for (line, 0..) |c, i| {
             if (escape_next) {
                 escape_next = false;
@@ -276,6 +278,18 @@ pub const SyntaxHighlighter = struct {
             if (c == '\\' and !in_single_quote) {
                 escape_next = true;
                 continue;
+            }
+
+            // A '#' outside quotes at line start or after whitespace/command separator starts a comment
+            if (c == '#' and !in_single_quote and !in_double_quote) {
+                const is_comment_start = (i == 0) or switch (line[i - 1]) {
+                    ' ', '\t', ';', '|', '&', '(', '\n' => true,
+                    else => false,
+                };
+                if (is_comment_start) {
+                    effective_end = i;
+                    break;
+                }
             }
 
             if (c == '\'' and !in_double_quote) {
@@ -325,13 +339,13 @@ pub const SyntaxHighlighter = struct {
         in_double_quote = false;
         escape_next = false;
 
-        for (line, 0..) |c, i| {
+        for (line[0..effective_end], 0..) |c, i| {
             if (escape_next) {
                 escape_next = false;
                 continue;
             }
 
-            if (c == '\\') {
+            if (c == '\\' and !in_single_quote) {
                 escape_next = true;
                 continue;
             }
@@ -414,11 +428,14 @@ pub const SyntaxHighlighter = struct {
             });
         }
 
-        // Check for trailing operators
-        const trimmed = std.mem.trimEnd(u8, line, &std.ascii.whitespace);
+        // Check for trailing incomplete binary operators (|, ||, &&).
+        // A single trailing '&' is a valid background job operator (`sleep 10 &`).
+        const trimmed = std.mem.trimEnd(u8, line[0..effective_end], &std.ascii.whitespace);
         if (trimmed.len > 0) {
             const last_char = trimmed[trimmed.len - 1];
-            if (last_char == '|' or last_char == '&') {
+            const is_trailing_incomplete = last_char == '|' or
+                (last_char == '&' and trimmed.len >= 2 and trimmed[trimmed.len - 2] == '&');
+            if (is_trailing_incomplete) {
                 // Check if it's not escaped
                 var escaped = false;
                 if (trimmed.len > 1) {
@@ -520,6 +537,12 @@ pub const SyntaxHighlighter = struct {
                 if (!in_error) try result.appendSlice(self.allocator, Color.YELLOW);
                 try result.append(self.allocator, c);
                 pos += 1;
+                continue;
+            } else if (in_string and string_char == '"' and c == '\\' and pos + 1 < line.len) {
+                // Preserve escaped characters inside double quotes (e.g. \" and \\)
+                try result.append(self.allocator, c);
+                try result.append(self.allocator, line[pos + 1]);
+                pos += 2;
                 continue;
             } else if (in_string and c == string_char) {
                 try result.append(self.allocator, c);

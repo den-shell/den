@@ -3,17 +3,42 @@
 
 const std = @import("std");
 const types = @import("../types/mod.zig");
-const Completion = @import("../utils/completion.zig").Completion;
-const ContextCompletion = @import("../utils/context_completion.zig").ContextCompletion;
+const completion_mod = @import("../utils/completion.zig");
+const Completion = completion_mod.Completion;
+const CompletionCache = completion_mod.CompletionCache;
+const context_completion_mod = @import("../utils/context_completion.zig");
+const ContextCompletion = context_completion_mod.ContextCompletion;
 
-/// Global completion configuration (thread-local)
+/// Global completion configuration and persistent cache (backed by c_allocator
+/// so cached PATH walks survive across Tab presses without leaking DebugAllocator).
 var g_completion_config: types.CompletionConfig = .{};
 var g_completion_config_initialized: bool = false;
+var g_completion_cache: ?CompletionCache = null;
 
 /// Set the global completion configuration
 pub fn setCompletionConfig(config: types.CompletionConfig) void {
     g_completion_config = config;
     g_completion_config_initialized = true;
+    if (g_completion_cache) |*cache| {
+        cache.deinit();
+        g_completion_cache = null;
+    }
+    if (config.cache.enabled and config.cache.max_entries > 0) {
+        g_completion_cache = CompletionCache.init(std.heap.c_allocator, config.cache.ttl, config.cache.max_entries);
+    }
+}
+
+fn ensureCompletionCache() ?*CompletionCache {
+    if (g_completion_config_initialized and !g_completion_config.cache.enabled) return null;
+    if (g_completion_cache == null) {
+        const ttl = if (g_completion_config_initialized) g_completion_config.cache.ttl else 3600000;
+        const max_e = if (g_completion_config_initialized and g_completion_config.cache.max_entries > 0)
+            g_completion_config.cache.max_entries
+        else
+            1000;
+        g_completion_cache = CompletionCache.init(std.heap.c_allocator, ttl, max_e);
+    }
+    return &g_completion_cache.?;
 }
 
 /// Get the global completion configuration
@@ -36,6 +61,10 @@ pub fn setHistorySource(history: []const ?[]const u8, count: *const usize) void 
 pub fn clearHistorySource() void {
     g_history = null;
     g_history_count = null;
+    if (g_completion_cache) |*cache| {
+        cache.deinit();
+        g_completion_cache = null;
+    }
 }
 
 /// The command word of a history entry: `git push --force` -> `git`.
@@ -194,6 +223,9 @@ pub fn tabCompletionFn(input: []const u8, allocator: std.mem.Allocator) ![][]con
     var completion = Completion.init(allocator);
     if (g_completion_config_initialized) {
         completion.setCaseSensitive(g_completion_config.case_sensitive);
+    }
+    if (ensureCompletionCache()) |cache| {
+        completion.cache = cache;
     }
     var ctx_completion = ContextCompletion.init(allocator);
 
@@ -867,20 +899,19 @@ fn getDockerContainers(allocator: std.mem.Allocator, prefix: []const u8) ![][]co
     var results = std.ArrayList([]const u8).empty;
     defer results.deinit(allocator);
 
-    // Run: docker ps -a --format {{.Names}}
-    const result = std.process.run(allocator, std.Options.debug_io, .{
-        .argv = &[_][]const u8{ "docker", "ps", "-a", "--format", "{{.Names}}" },
-    }) catch {
+    // Run: docker ps -a --format {{.Names}} with a 500ms timeout so an
+    // unreachable Docker daemon never stalls interactive typing.
+    const stdout = context_completion_mod.runCommandWithTimeout(
+        allocator,
+        &[_][]const u8{ "docker", "ps", "-a", "--format", "{{.Names}}" },
+        500,
+        128 * 1024,
+    ) catch {
         return &[_][]const u8{};
     };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
+    defer allocator.free(stdout);
 
-    if (result.term.exited != 0) {
-        return &[_][]const u8{};
-    }
-
-    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
         if (trimmed.len == 0) continue;
@@ -900,20 +931,18 @@ fn getDockerImages(allocator: std.mem.Allocator, prefix: []const u8) ![][]const 
     var results = std.ArrayList([]const u8).empty;
     defer results.deinit(allocator);
 
-    // Run: docker images --format {{.Repository}}:{{.Tag}}
-    const result = std.process.run(allocator, std.Options.debug_io, .{
-        .argv = &[_][]const u8{ "docker", "images", "--format", "{{.Repository}}:{{.Tag}}" },
-    }) catch {
+    // Run: docker images --format {{.Repository}}:{{.Tag}} with a 500ms timeout.
+    const stdout = context_completion_mod.runCommandWithTimeout(
+        allocator,
+        &[_][]const u8{ "docker", "images", "--format", "{{.Repository}}:{{.Tag}}" },
+        500,
+        128 * 1024,
+    ) catch {
         return &[_][]const u8{};
     };
-    defer allocator.free(result.stdout);
-    defer allocator.free(result.stderr);
+    defer allocator.free(stdout);
 
-    if (result.term.exited != 0) {
-        return &[_][]const u8{};
-    }
-
-    var lines = std.mem.splitScalar(u8, result.stdout, '\n');
+    var lines = std.mem.splitScalar(u8, stdout, '\n');
     while (lines.next()) |line| {
         const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
         if (trimmed.len == 0) continue;
