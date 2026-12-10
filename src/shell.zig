@@ -65,10 +65,18 @@ fn applySystemPaths(allocator: std.mem.Allocator, env: *std.StringHashMap([]cons
     var seen = std.StringHashMap(void).init(allocator);
     defer seen.deinit();
 
-    // 1. Base system paths.
+    // 1. Preserve entries already present in the inherited PATH first so
+    // caller-configured toolchains (Homebrew, Pantry, Nix, virtualenvs) keep
+    // their precedence.
+    if (env.get("PATH")) |existing| {
+        var it = std.mem.splitScalar(u8, existing, ':');
+        while (it.next()) |p| addUniquePath(allocator, &list, &seen, p) catch {};
+    }
+
+    // 2. Append missing base system paths.
     appendPathsFromFile(allocator, &list, &seen, "/etc/paths");
 
-    // 2. Drop-in fragments, applied in sorted filename order (as path_helper does).
+    // 3. Append missing drop-in fragments in sorted filename order.
     if (std.Io.Dir.openDirAbsolute(std.Options.debug_io, "/etc/paths.d", .{ .iterate = true })) |dir_const| {
         var dir = dir_const;
         defer dir.close(std.Options.debug_io);
@@ -98,12 +106,6 @@ fn applySystemPaths(allocator: std.mem.Allocator, env: *std.StringHashMap([]cons
             appendPathsFromFile(allocator, &list, &seen, full);
         }
     } else |_| {}
-
-    // 3. Preserve entries already present in the inherited PATH.
-    if (env.get("PATH")) |existing| {
-        var it = std.mem.splitScalar(u8, existing, ':');
-        while (it.next()) |p| addUniquePath(allocator, &list, &seen, p) catch {};
-    }
 
     if (list.items.len == 0) return;
 
@@ -173,11 +175,10 @@ const compound_parser = @import("parser/compound.zig");
 const dir_hooks = @import("shell/dir_hooks.zig");
 const autoload_builtin = @import("shell/autoload_builtin.zig");
 const build_options = @import("build_options");
+const upgrade = @import("upgrade.zig");
 
-/// Hard limit for in-memory history entries.
-/// This ensures predictable memory usage regardless of config.history.max_entries.
-/// The effective max is min(config.history.max_entries, HISTORY_HARD_LIMIT).
-const HISTORY_HARD_LIMIT: usize = 1000;
+/// Upper bound for in-memory history entries to protect against huge config values.
+const HISTORY_HARD_LIMIT: usize = 100_000;
 
 /// Format a parser error into a user-friendly message.
 fn formatParseError(err: anyerror) []const u8 {
@@ -287,12 +288,10 @@ pub const Shell = struct {
     suffix_aliases: std.StringHashMap([]const u8), // extension -> command (zsh-style suffix aliases)
     last_exit_code: i32,
     job_manager: JobManager,
-    // History buffer: fixed-size array with effective_max from config
-    // Note: max hard limit is 1000 for predictable memory; config.history.max_entries
-    // can be smaller but not larger than this.
-    history: [HISTORY_HARD_LIMIT]?[]const u8,
+    // Dynamically sized history buffer honoring config.history.max_entries
+    history: []?[]const u8,
     history_count: usize,
-    history_max: usize, // Effective max from config (capped at HISTORY_HARD_LIMIT)
+    history_max: usize,
     history_file_path: []const u8,
     structured_history: ?StructuredHistory,
     history_expander: HistoryExpansion,
@@ -425,6 +424,9 @@ pub const Shell = struct {
     call_stack_depth: usize,
     // Loadable builtins (dynamically loaded shared libraries)
     loadable_builtins: LoadableBuiltins,
+    // Background update check notification tracking (interactive sessions only)
+    update_notified: bool = false,
+    seen_update_gen: u64 = 0,
 
     const MultilineMode = enum {
         none,
@@ -655,6 +657,11 @@ pub const Shell = struct {
         // REPL in `Shell.run()`, so non-interactive `-c` and script invocations
         // retain default OS SIGINT/SIGTERM termination behavior.
 
+        const effective_history_max = @max(@as(usize, 1), @min(@as(usize, config.history.max_entries), HISTORY_HARD_LIMIT));
+        const history_buf = try allocator.alloc(?[]const u8, effective_history_max);
+        @memset(history_buf, null);
+        errdefer allocator.free(history_buf);
+
         var shell = Shell{
             .allocator = allocator,
             .running = false,
@@ -665,9 +672,9 @@ pub const Shell = struct {
             .suffix_aliases = std.StringHashMap([]const u8).init(allocator),
             .last_exit_code = 0,
             .job_manager = JobManager.init(allocator),
-            .history = @splat(null),
+            .history = history_buf,
             .history_count = 0,
-            .history_max = @min(config.history.max_entries, HISTORY_HARD_LIMIT),
+            .history_max = effective_history_max,
             .history_file_path = history_path_owned,
             .structured_history = null,
             .history_expander = HistoryExpansion.init(allocator),
@@ -934,6 +941,7 @@ pub const Shell = struct {
         // Drop completion's borrow of the buffer before the entries are freed.
         shell_mod.clearHistorySource();
         History.deinit(self.allocator, self.history[0..self.history_max], self.history_file_path);
+        self.allocator.free(self.history);
         if (self.structured_history) |*sh| {
             sh.deinit();
         }
@@ -997,7 +1005,7 @@ pub const Shell = struct {
         if (self.auto_suggest == null) {
             self.auto_suggest = AutoSuggestPlugin.init(
                 self.allocator,
-                &self.history,
+                self.history,
                 &self.history_count,
                 &self.environment,
             );
@@ -1045,6 +1053,65 @@ pub const Shell = struct {
         return try self.allocator.alloc([]const u8, 0);
     }
 
+    fn checkAndPromptForUpdate(self: *Shell, allow_interactive_prompt: bool) void {
+        if (!self.is_interactive or self.update_notified) return;
+        if (!self.config.updates.check or upgrade.isUpdateCheckDisabled()) return;
+        if (!ansi.isTerminal()) return;
+
+        const latest = upgrade.checkCachedUpdate(
+            self.allocator,
+            build_options.version,
+            self.config.updates.interval_hours,
+        ) orelse return;
+        defer self.allocator.free(latest);
+
+        self.update_notified = true;
+
+        const stdin_is_tty = if (comptime builtin.os.tag == .windows)
+            true
+        else
+            (std.Io.File{ .handle = std.posix.STDIN_FILENO, .flags = .{ .nonblocking = false } }).isTty(std.Options.debug_io) catch false;
+
+        if (allow_interactive_prompt and self.config.updates.prompt and stdin_is_tty) {
+            IO.print(
+                "\x1b[33mA new version of Den is available:\x1b[0m v{s} -> \x1b[32mv{s}\x1b[0m\nUpgrade now? [Y/n/skip] ",
+                .{ build_options.version, latest },
+            ) catch return;
+
+            const answer_opt = IO.readLine(self.allocator) catch null;
+            defer if (answer_opt) |a| self.allocator.free(a);
+
+            const trimmed = if (answer_opt) |a|
+                std.mem.trim(u8, a, &std.ascii.whitespace)
+            else
+                "n";
+
+            if (trimmed.len == 0 or
+                std.ascii.eqlIgnoreCase(trimmed, "y") or
+                std.ascii.eqlIgnoreCase(trimmed, "yes"))
+            {
+                upgrade.run(self.allocator, &.{}, build_options.version) catch |err| {
+                    IO.eprint("den: upgrade failed: {}\n", .{err}) catch {};
+                    upgrade.markPrompted(self.allocator, latest, false);
+                };
+            } else if (std.ascii.eqlIgnoreCase(trimmed, "s") or
+                std.ascii.eqlIgnoreCase(trimmed, "skip"))
+            {
+                upgrade.markPrompted(self.allocator, latest, true);
+                IO.print("Skipped Den v{s}. Run 'den upgrade' anytime to update.\n", .{latest}) catch {};
+            } else {
+                upgrade.markPrompted(self.allocator, latest, false);
+                IO.print("Run 'den upgrade' anytime to update.\n", .{}) catch {};
+            }
+        } else {
+            IO.print(
+                "\x1b[33mUpdate available:\x1b[0m Den v{s} -> \x1b[32mv{s}\x1b[0m (run 'den upgrade')\n",
+                .{ build_options.version, latest },
+            ) catch {};
+            upgrade.markPrompted(self.allocator, latest, false);
+        }
+    }
+
     pub fn run(self: *Shell) !void {
         self.running = true;
         if (self.is_interactive) {
@@ -1065,7 +1132,24 @@ pub const Shell = struct {
             try IO.print("Type 'exit' to quit or Ctrl+D to exit.\n\n", .{});
         }
 
+        // Check cached update notice instantly (<0.1ms) and kick off a non-blocking
+        // background release check if the cache is missing or stale.
+        if (self.is_interactive and self.config.updates.check and !upgrade.isUpdateCheckDisabled()) {
+            self.seen_update_gen = upgrade.getCacheGeneration();
+            self.checkAndPromptForUpdate(true);
+            upgrade.startBackgroundCheck(self.config.updates.interval_hours);
+        }
+
         while (self.running) {
+            // Surface an asynchronous update check result before the next prompt.
+            if (self.is_interactive and !self.update_notified and self.config.updates.check) {
+                const cur_gen = upgrade.getCacheGeneration();
+                if (cur_gen != self.seen_update_gen) {
+                    self.seen_update_gen = cur_gen;
+                    self.checkAndPromptForUpdate(false);
+                }
+            }
+
             // Check for config hot-reload
             self.checkConfigHotReload();
 
@@ -1129,10 +1213,10 @@ pub const Shell = struct {
                         }
                         editor.keymaps = &self.keymaps;
                         editor.user_widget_fn = userWidgetCallback;
-                        editor.setHistory(&self.history, &self.history_count);
+                        editor.setHistory(self.history, &self.history_count);
                         // Same buffer the inline suggestion reads, so Tab and
                         // ghost text agree on what "recently used" means.
-                        shell_mod.setHistorySource(&self.history, &self.history_count);
+                        shell_mod.setHistorySource(self.history, &self.history_count);
                         editor.setCompletionFn(shell_mod.tabCompletionFn);
                         editor.setPromptRefreshFn(refreshPromptCallback);
                         editor.user_data = @ptrCast(self);
@@ -1177,6 +1261,9 @@ pub const Shell = struct {
                         if (err == error.Interrupted) {
                             try IO.print("\n", .{});
                             continue;
+                        }
+                        if (err == error.EndOfStream) {
+                            break :blk null;
                         }
                         return err;
                     };
@@ -1243,7 +1330,7 @@ pub const Shell = struct {
             // Pasted text is literal input and is left alone: a `!` in a
             // pasted command is part of the command, not a history reference.
             const was_pasted = if (self.line_editor) |*editor| self.is_interactive and editor.pasted else false;
-            const history_source: []const ?[]const u8 = if (was_pasted) &.{} else &self.history;
+            const history_source: []const ?[]const u8 = if (was_pasted) &.{} else self.history;
             const maybe_expanded = self.history_expander.expand(trimmed, history_source, if (was_pasted) 0 else self.history_count) catch |err| {
                 IO.eprint("History expansion error: {}\n", .{err}) catch {};
                 // On error, continue with original command
@@ -2632,6 +2719,53 @@ pub const Shell = struct {
             break :blk stripped_owned.?;
         } else raw_body;
 
+        // If opener has `;`-separated commands before the heredoc command (e.g.
+        // `x=$HOME; cat <<EOF`), execute the prefix commands BEFORE expanding
+        // the heredoc body so variable assignments take effect in the body.
+        var before_redir = std.mem.trimEnd(u8, opener[0..redir_start], " \t");
+        {
+            const trimmed_before = std.mem.trimStart(u8, before_redir, " \t");
+            const starts_compound = std.mem.startsWith(u8, trimmed_before, "if ") or
+                std.mem.startsWith(u8, trimmed_before, "for ") or
+                std.mem.startsWith(u8, trimmed_before, "while ") or
+                std.mem.startsWith(u8, trimmed_before, "until ") or
+                std.mem.startsWith(u8, trimmed_before, "case ");
+            if (!starts_compound) {
+                var last_semi: ?usize = null;
+                var sq = false;
+                var dq = false;
+                var esc = false;
+                var paren_depth: usize = 0;
+                var brace_depth: usize = 0;
+                for (before_redir, 0..) |ch, bi| {
+                    if (esc) {
+                        esc = false;
+                        continue;
+                    }
+                    if (ch == '\\' and !sq) {
+                        esc = true;
+                        continue;
+                    }
+                    if (ch == '\'' and !dq) {
+                        sq = !sq;
+                    } else if (ch == '"' and !sq) {
+                        dq = !dq;
+                    } else if (!sq and !dq) {
+                        if (ch == '(') paren_depth += 1 else if (ch == ')' and paren_depth > 0) paren_depth -= 1 else if (ch == '{') brace_depth += 1 else if (ch == '}' and brace_depth > 0) brace_depth -= 1 else if (ch == ';' and paren_depth == 0 and brace_depth == 0) {
+                            last_semi = bi;
+                        }
+                    }
+                }
+                if (last_semi) |semi_idx| {
+                    const prefix_cmd = std.mem.trim(u8, before_redir[0..semi_idx], " \t");
+                    if (prefix_cmd.len > 0) {
+                        self.executeCommand(prefix_cmd) catch {};
+                    }
+                    before_redir = std.mem.trim(u8, before_redir[semi_idx + 1 ..], " \t");
+                }
+            }
+        }
+
         // Expand body in-memory when delimiter was unquoted; never rewrite to shell syntax
         var expanded_owned: ?[]u8 = null;
         defer if (expanded_owned) |b| self.allocator.free(b);
@@ -2643,7 +2777,6 @@ pub const Shell = struct {
         };
 
         // Reconstruct opener command preserving anything after <<DELIM (e.g. `| grep x`, `> out`)
-        const before_redir = std.mem.trimEnd(u8, opener[0..redir_start], " \t");
         const after_delim_on_line = std.mem.trimStart(u8, opener[after_op..], " \t");
         const cmd_line = if (after_delim_on_line.len > 0)
             std.fmt.allocPrint(self.allocator, "{s} {s}", .{ before_redir, after_delim_on_line }) catch return null
@@ -3352,7 +3485,7 @@ pub const Shell = struct {
                 var status: c_int = 0;
                 while (true) {
                     const waited = std.c.waitpid(ps.pid, &status, flags);
-                    if (waited < 0 and std.c._errno().* == @intFromEnum(std.posix.E.INTR)) continue;
+                    if (waited < 0 and std.c._errno().* == @backingInt(std.posix.E.INTR)) continue;
                     break;
                 }
             }

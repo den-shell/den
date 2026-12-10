@@ -18,6 +18,17 @@ pub const DenConfig = struct {
     line_editor: LineEditorConfig = .{},
     zsh: ZshCompatConfig = .{},
     ai: AiConfig = .{},
+    updates: UpdateConfig = .{},
+};
+
+/// Automatic update check and startup prompt configuration
+pub const UpdateConfig = struct {
+    /// Automatically check GitHub Releases in the background in interactive sessions
+    check: bool = true,
+    /// Hours between remote release checks (cached in ~/.cache/den/update-check.json)
+    interval_hours: u32 = 24,
+    /// Prompt interactively on startup to upgrade immediately; when false, prints a one-line notice
+    prompt: bool = true,
 };
 
 /// Interactive line-editor configuration (syntax highlighting, autosuggestions)

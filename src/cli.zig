@@ -293,7 +293,7 @@ pub fn execute(cli_args: CliArgs) !u8 {
         .uninstall => try uninstall(cli_args.allocator),
         .upgrade => try upgrade.run(cli_args.allocator, cli_args.args, VERSION),
         .import_zsh => try import_zsh.run(cli_args.allocator, cli_args.args),
-        .version => try showVersion(),
+        .version => try showVersion(cli_args.allocator),
         .help => try showHelp(),
         .script => return runScript(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
         .command_string => return runCommandString(cli_args.allocator, cli_args.args, effective_config_path, cli_args.json_output, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
@@ -456,6 +456,8 @@ fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_pa
     else
         try shell.Shell.initWithConfig(allocator, config_path);
     defer den_shell.deinit();
+    den_shell.is_interactive = mode.interactive;
+    den_shell.job_manager.interactive = mode.interactive;
     if (restricted) den_shell.option_restricted = true;
 
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
@@ -493,14 +495,15 @@ fn getCompletions(allocator: std.mem.Allocator, args: []const []const u8) !void 
         allocator.free(completions);
     }
 
-    // Simple heuristic: if input contains '/' or starts with '.', complete files
-    // Otherwise, complete commands
-    if (std.mem.indexOf(u8, input, "/") != null or std.mem.startsWith(u8, input, ".")) {
-        completions = comp.completeFile(input) catch &[_][]const u8{};
+    // Extract the word being completed (after the last space, if any).
+    const last_space = std.mem.lastIndexOfScalar(u8, input, ' ');
+    const word_to_complete = if (last_space) |idx| input[idx + 1 ..] else input;
+
+    // If completing a path argument (contains '/' or starts with '.') or any
+    // non-first word, complete files; otherwise complete commands.
+    if (std.mem.indexOf(u8, word_to_complete, "/") != null or std.mem.startsWith(u8, word_to_complete, ".") or last_space != null) {
+        completions = comp.completeFile(word_to_complete) catch &[_][]const u8{};
     } else {
-        // Get the last word to complete
-        const last_space = std.mem.lastIndexOfScalar(u8, input, ' ');
-        const word_to_complete = if (last_space) |idx| input[idx + 1 ..] else input;
         completions = comp.completeCommand(word_to_complete) catch &[_][]const u8{};
     }
 
@@ -727,9 +730,24 @@ fn uninstall(_: std.mem.Allocator) !void {
     std.debug.print("  chsh -s /bin/bash  # or your preferred shell\n", .{});
 }
 
-/// Show version
-fn showVersion() !void {
+/// Show version (stdout remains exact `Den Shell vX.Y.Z` for scripts and
+/// `den upgrade` binary validation; an update hint is printed to stderr only
+/// when stderr is an interactive TTY and the local cache has a newer release).
+fn showVersion(allocator: std.mem.Allocator) !void {
     IO.print("Den Shell v{s}\n", .{VERSION}) catch {};
+    const stderr_is_tty = if (comptime builtin.os.tag == .windows)
+        false
+    else
+        (std.Io.File{ .handle = std.posix.STDERR_FILENO, .flags = .{ .nonblocking = false } }).isTty(std.Options.debug_io) catch false;
+    if (stderr_is_tty) {
+        if (upgrade.checkCachedUpdateNotice(allocator, VERSION)) |latest| {
+            defer allocator.free(latest);
+            IO.eprint(
+                "\x1b[33mUpdate available:\x1b[0m v{s} -> \x1b[32mv{s}\x1b[0m (run 'den upgrade')\n",
+                .{ VERSION, latest },
+            ) catch {};
+        }
+    }
 }
 
 /// Show help
@@ -747,7 +765,7 @@ fn showHelp() !void {
         \\  den setup                 Install wrapper script
         \\  den set-shell             Set as default shell
         \\  den uninstall             Remove wrapper
-        \\  den upgrade               Install the latest GitHub release
+        \\  den upgrade [--check]     Check for or install the latest GitHub release
         \\  den version               Show version
         \\  den help                  Show this help
         \\  den <script>              Execute script file
@@ -795,6 +813,8 @@ fn runScript(allocator: std.mem.Allocator, args: []const []const u8, config_path
     else
         try shell.Shell.initWithConfig(allocator, config_path);
     defer den_shell.deinit();
+    den_shell.is_interactive = mode.interactive;
+    den_shell.job_manager.interactive = mode.interactive;
     if (restricted) den_shell.option_restricted = true;
 
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
@@ -858,6 +878,8 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
     else
         try shell.Shell.initWithConfig(allocator, config_path);
     defer den_shell.deinit();
+    den_shell.is_interactive = mode.interactive;
+    den_shell.job_manager.interactive = mode.interactive;
     if (restricted) den_shell.option_restricted = true;
 
     if (args.len > 1) try den_shell.setPositionalArguments(args[1], args[2..]);
