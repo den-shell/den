@@ -507,6 +507,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_utils.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const test_utils_tests = b.addTest(.{
@@ -572,6 +573,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_integration.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const integration_e2e_tests = b.addTest(.{
@@ -588,6 +590,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_e2e.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const e2e_tests = b.addTest(.{
@@ -604,6 +607,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_repl.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const repl_tests = b.addTest(.{
@@ -620,6 +624,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_shell_integration.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const shell_integration_tests = b.addTest(.{
@@ -636,6 +641,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_operators.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const operators_tests = b.addTest(.{
@@ -652,6 +658,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_shell_options.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const shell_options_tests = b.addTest(.{
@@ -668,6 +675,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_parser_regression.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const parser_regression_tests = b.addTest(.{
@@ -684,6 +692,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_fuzzing.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const fuzzing_tests = b.addTest(.{
@@ -808,6 +817,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_builtins.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const builtin_tests = b.addTest(.{
@@ -824,6 +834,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_history.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const history_tests = b.addTest(.{
@@ -855,6 +866,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_alias.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const alias_tests = b.addTest(.{
@@ -871,6 +883,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_suffix_alias.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const suffix_alias_tests = b.addTest(.{
@@ -887,6 +900,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_job_control.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const job_control_tests = b.addTest(.{
@@ -903,6 +917,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_completion.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const completion_tests = b.addTest(.{
@@ -918,6 +933,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_pipeline.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const pipeline_tests = b.addTest(.{
@@ -934,6 +950,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_chaining.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const chaining_tests = b.addTest(.{
@@ -951,6 +968,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_compound_commands.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const compound_tests = b.addTest(.{
@@ -967,6 +985,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_scripting.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const scripting_tests = b.addTest(.{
@@ -993,6 +1012,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_cli.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
     cli_test_module.addImport("cli", cli_module);
 
@@ -1009,6 +1029,7 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("tests/test_performance.zig"),
         .target = target,
         .optimize = optimize,
+        .link_libc = true,
     });
 
     const performance_tests = b.addTest(.{
