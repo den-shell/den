@@ -3,12 +3,7 @@
 const std = @import("std");
 
 // Re-export from specialized modules for convenience
-pub const leak_detector = @import("leak_detector.zig");
 pub const pool = @import("pool.zig");
-
-pub const LeakDetector = leak_detector.LeakDetector;
-pub const LeakReport = leak_detector.LeakReport;
-pub const DebugAllocator = leak_detector.DebugAllocator;
 
 pub const ObjectPool = pool.ObjectPool;
 pub const StringPool = pool.StringPool;

@@ -11,7 +11,6 @@ const signals = @import("../utils/signals.zig");
 const TypoCorrection = @import("../utils/typo_correction.zig").TypoCorrection;
 const env_utils = @import("../utils/env.zig");
 const networking = @import("networking.zig");
-const memory_pool = @import("memory_pool.zig");
 const redirection = @import("redirection.zig");
 const builtins = @import("builtins/mod.zig");
 const utilities = builtins.utilities;
@@ -101,7 +100,6 @@ pub const Executor = struct {
     allocator: std.mem.Allocator,
     environment: *std.StringHashMap([]const u8),
     shell: ?*Shell, // Optional reference to shell for options
-    command_pool: memory_pool.CommandMemoryPool, // Memory pool for command execution
 
     fn setCEnv(self: *Executor, name: []const u8, value: []const u8) void {
         if (comptime builtin.os.tag == .windows) return;
@@ -126,7 +124,6 @@ pub const Executor = struct {
             .allocator = allocator,
             .environment = environment,
             .shell = null,
-            .command_pool = memory_pool.CommandMemoryPool.init(allocator),
         };
     }
 
@@ -137,31 +134,15 @@ pub const Executor = struct {
             .allocator = allocator,
             .environment = environment,
             .shell = shell,
-            .command_pool = memory_pool.CommandMemoryPool.init(allocator),
         };
     }
 
     /// Cleanup resources
-    pub fn deinit(self: *Executor) void {
-        self.command_pool.deinit();
-    }
-
-    /// Get the memory pool allocator for temporary command allocations
-    pub fn poolAllocator(self: *Executor) std.mem.Allocator {
-        return self.command_pool.allocator();
-    }
-
-    /// Reset the memory pool after command execution
-    pub fn resetPool(self: *Executor) void {
-        self.command_pool.reset();
-    }
+    pub fn deinit(_: *Executor) void {}
 
     /// Execute a command chain, handling operators like && and ||.
     /// Returns the exit code of the last executed command.
     pub fn executeChain(self: *Executor, chain: *types.CommandChain) !i32 {
-        // Reset the memory pool at the start of each command chain
-        defer self.resetPool();
-
         if (chain.commands.len == 0) return 0;
 
         // Determine if this chain contains && or || operators (AND-OR list).
@@ -552,13 +533,13 @@ pub const Executor = struct {
             const pid: std.posix.pid_t = @intCast(fork_ret);
 
             if (pid == 0) {
-                // Child process: restore default signal handlers and join pipeline process group
-                signals.resetHandlers() catch {};
+                // Child process: join pipeline process group BEFORE resetting SIGTTOU/handlers
                 if (is_interactive) {
                     const target_pgid = if (i == 0) std.c.getpid() else pipeline_pgid;
                     _ = std.c.setpgid(0, target_pgid);
                     if (i == 0) signals.setForegroundPgrp(target_pgid);
                 }
+                signals.resetHandlers() catch {};
 
                 // Child process — dup2 failures must terminate immediately;
                 // returning an error would continue with unredirected fds.
@@ -2058,13 +2039,13 @@ pub const Executor = struct {
         const pid: std.posix.pid_t = @intCast(fork_ret);
 
         if (pid == 0) {
-            // Child process: reset signal handlers and place in own process group when interactive
-            signals.resetHandlers() catch {};
+            // Child process: place in own process group BEFORE resetting SIGTTOU/handlers
             if (is_interactive) {
                 const self_pid = std.c.getpid();
                 _ = std.c.setpgid(0, self_pid);
                 signals.setForegroundPgrp(self_pid);
             }
+            signals.resetHandlers() catch {};
 
             // Apply redirections before exec
             self.applyRedirections(command.redirections) catch {
