@@ -110,15 +110,10 @@ pub fn watchCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
     }
 
     const watch_path = path.?;
+    const cmd_argv = command.args[cmd_start.?..];
 
-    // Build the shell command string by joining remaining args
-    const shell_cmd = buildShellCommand(allocator, command.args[cmd_start.?..]) catch {
-        try IO.eprint("den: watch: out of memory\n", .{});
-        return 1;
-    };
-    defer allocator.free(shell_cmd);
-
-    // Install SIGINT handler for graceful shutdown
+    // Install SIGINT handler for graceful shutdown and always restore via defer
+    // (including across the polling fallback).
     watch_interrupted.store(false, .release);
     var old_action: if (builtin.os.tag == .windows) u0 else std.posix.Sigaction = if (builtin.os.tag == .windows) 0 else undefined;
     if (builtin.os.tag != .windows) {
@@ -129,26 +124,24 @@ pub fn watchCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
         };
         std.posix.sigaction(std.posix.SIG.INT, &new_action, &old_action);
     }
+    defer if (builtin.os.tag != .windows) {
+        std.posix.sigaction(std.posix.SIG.INT, &old_action, null);
+    };
 
     const has_kqueue = builtin.os.tag == .macos or builtin.os.tag == .freebsd or builtin.os.tag == .openbsd or builtin.os.tag == .netbsd;
 
     // Attempt kqueue-based watching on supported platforms, fall back to polling otherwise
     const result = if (has_kqueue)
-        watchWithKqueue(allocator, watch_path, shell_cmd, interval_ms)
+        watchWithKqueue(allocator, watch_path, cmd_argv, interval_ms)
     else
-        watchWithPolling(allocator, watch_path, shell_cmd, interval_ms);
-
-    // Restore original SIGINT handler
-    if (builtin.os.tag != .windows) {
-        std.posix.sigaction(std.posix.SIG.INT, &old_action, null);
-    }
+        watchWithPolling(allocator, watch_path, cmd_argv, interval_ms);
 
     if (result) |exit_code| {
         return exit_code;
     } else |err| {
-        // If kqueue failed, try polling as fallback
+        // If kqueue failed, try polling as fallback (SIGINT handler remains active)
         if (has_kqueue) {
-            const poll_result = watchWithPolling(allocator, watch_path, shell_cmd, interval_ms);
+            const poll_result = watchWithPolling(allocator, watch_path, cmd_argv, interval_ms);
             if (poll_result) |exit_code| {
                 return exit_code;
             } else |poll_err| {
@@ -161,8 +154,8 @@ pub fn watchCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i3
     }
 }
 
-/// Watch a path using macOS kqueue for efficient file system event notification.
-fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_cmd: []const u8, interval_ms: u64) !i32 {
+/// Watch a path using macOS/BSD kqueue for efficient file system event notification.
+fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, cmd_argv: []const []const u8, interval_ms: u64) !i32 {
     // Create null-terminated path for C open()
     const path_z = try allocator.dupeSentinel(u8, watch_path, 0);
     defer allocator.free(path_z);
@@ -173,7 +166,6 @@ fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_c
         try IO.eprint("den: watch: cannot open '{s}' for watching\n", .{watch_path});
         return 1;
     }
-    // watch_fd is already a valid fd (c_int). std.c.close accepts c_int directly.
     defer _ = std.c.close(watch_fd);
 
     // Create a kqueue file descriptor
@@ -197,7 +189,6 @@ fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_c
         },
     };
 
-    // Register the event (pass changelist for registration, empty eventlist)
     var empty_eventlist: [1]Kevent = undefined;
     const reg_result = c_kqueue.kevent(kq, &changelist, 1, &empty_eventlist, 0, null);
     if (reg_result < 0) {
@@ -205,24 +196,15 @@ fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_c
         return error.KqueueRegisterFailed;
     }
 
-    // Create null-terminated shell command for exec
-    const cmd_z = try allocator.dupeSentinel(u8, shell_cmd, 0);
-    defer allocator.free(cmd_z);
-
     try IO.print("Watching '{s}' for changes (Ctrl+C to stop)...\n", .{watch_path});
 
-    // Convert interval to nanoseconds for debounce
-    const debounce_ns: u64 = interval_ms * 1_000_000;
+    // Convert interval to nanoseconds safely (no overflow panic)
+    const debounce_ns: u64 = std.math.mul(u64, interval_ms, 1_000_000) catch std.math.maxInt(u64);
     var last_event_time: u64 = 0;
 
     // Main event loop
     while (!watch_interrupted.load(.acquire)) {
         var eventlist: [1]Kevent = undefined;
-
-        // Use a short timeout so we can check the interrupt flag periodically.
-        // This timeout is deliberately independent of interval_ms — interval_ms
-        // controls the debounce between firing the command, not the event-wait
-        // interval. A 1-second wake-up keeps Ctrl+C responsive.
         const timeout = std.posix.timespec{
             .sec = 1,
             .nsec = 0,
@@ -231,20 +213,11 @@ fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_c
         const nevents = c_kqueue.kevent(kq, &changelist, 0, &eventlist, 1, &timeout);
 
         if (watch_interrupted.load(.acquire)) break;
-
-        if (nevents < 0) {
-            // EINTR is expected when a signal is received
-            continue;
-        }
-
-        if (nevents == 0) {
-            // Timeout with no events, loop and recheck interrupt flag
-            continue;
-        }
+        if (nevents <= 0) continue;
 
         // Event received - apply debounce
         const now = getCurrentTimeNs();
-        if (now > 0 and last_event_time > 0 and (now - last_event_time) < debounce_ns) {
+        if (now > 0 and last_event_time > 0 and (now -| last_event_time) < debounce_ns) {
             continue;
         }
         last_event_time = now;
@@ -254,8 +227,8 @@ fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_c
         const change_type = describeChange(fflags);
         try IO.print("\x1b[1;33mchanged:\x1b[0m {s} ({s})\n", .{ watch_path, change_type });
 
-        // Execute the command
-        const exit_code = executeShellCommand(cmd_z);
+        // Execute the command directly without `/bin/sh -c`
+        const exit_code = executeWatchedCommand(allocator, cmd_argv);
         if (exit_code != 0) {
             try IO.eprint("\x1b[1;31mcommand exited with code {d}\x1b[0m\n", .{exit_code});
         }
@@ -266,38 +239,30 @@ fn watchWithKqueue(allocator: std.mem.Allocator, watch_path: []const u8, shell_c
 }
 
 /// Fallback: watch a path using stat()-based polling with a configurable interval.
-fn watchWithPolling(allocator: std.mem.Allocator, watch_path: []const u8, shell_cmd: []const u8, interval_ms: u64) !i32 {
-    // Get initial file stats
+fn watchWithPolling(allocator: std.mem.Allocator, watch_path: []const u8, cmd_argv: []const []const u8, interval_ms: u64) !i32 {
     var last_mtime = getFileMtime(watch_path) catch |err| {
         try IO.eprint("den: watch: cannot stat '{s}': {}\n", .{ watch_path, err });
         return 1;
     };
     var last_size = getFileSize(watch_path) catch 0;
 
-    // Create null-terminated shell command for exec
-    const cmd_z = try allocator.dupeSentinel(u8, shell_cmd, 0);
-    defer allocator.free(cmd_z);
-
     try IO.print("Watching '{s}' for changes (polling every {d}ms, Ctrl+C to stop)...\n", .{ watch_path, interval_ms });
 
-    const sleep_ns: u64 = interval_ms * 1_000_000;
+    const sleep_ns: u64 = std.math.mul(u64, interval_ms, 1_000_000) catch (60 * 1_000_000_000);
 
     // Main polling loop
     while (!watch_interrupted.load(.acquire)) {
-        // Sleep for the polling interval
         std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(sleep_ns), .awake) catch {};
 
         if (watch_interrupted.load(.acquire)) break;
 
         // Check for changes
         const current_mtime = getFileMtime(watch_path) catch {
-            // File may have been deleted
             try IO.print("\x1b[1;33mchanged:\x1b[0m {s} (deleted or inaccessible)\n", .{watch_path});
-            const exit_code = executeShellCommand(cmd_z);
+            const exit_code = executeWatchedCommand(allocator, cmd_argv);
             if (exit_code != 0) {
                 try IO.eprint("\x1b[1;31mcommand exited with code {d}\x1b[0m\n", .{exit_code});
             }
-            // Wait for the file to reappear
             while (!watch_interrupted.load(.acquire)) {
                 std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(sleep_ns), .awake) catch {};
                 last_mtime = getFileMtime(watch_path) catch continue;
@@ -314,8 +279,7 @@ fn watchWithPolling(allocator: std.mem.Allocator, watch_path: []const u8, shell_
             last_mtime = current_mtime;
             last_size = current_size;
 
-            // Execute the command
-            const exit_code = executeShellCommand(cmd_z);
+            const exit_code = executeWatchedCommand(allocator, cmd_argv);
             if (exit_code != 0) {
                 try IO.eprint("\x1b[1;31mcommand exited with code {d}\x1b[0m\n", .{exit_code});
             }
@@ -326,38 +290,11 @@ fn watchWithPolling(allocator: std.mem.Allocator, watch_path: []const u8, shell_
     return 0;
 }
 
-/// Execute a shell command via fork/exec of /bin/sh -c "<command>".
-/// The cmd_z parameter must be a null-terminated command string.
-/// Returns the exit code of the child process.
-fn executeShellCommand(cmd_z: [*:0]const u8) i32 {
-    const spawn = common.spawn;
-    const cmd_slice = std.mem.span(cmd_z);
-    return spawn.shellExec(std.heap.page_allocator, cmd_slice) catch return 127;
-}
-
-/// Build a single shell command string from argument slices.
-fn buildShellCommand(allocator: std.mem.Allocator, args: [][]const u8) ![]u8 {
-    if (args.len == 0) return error.EmptyCommand;
-
-    // Calculate total length needed
-    var total_len: usize = 0;
-    for (args, 0..) |arg, idx| {
-        if (idx > 0) total_len += 1; // space separator
-        total_len += arg.len;
-    }
-
-    const buf = try allocator.alloc(u8, total_len);
-    var pos: usize = 0;
-    for (args, 0..) |arg, idx| {
-        if (idx > 0) {
-            buf[pos] = ' ';
-            pos += 1;
-        }
-        @memcpy(buf[pos..][0..arg.len], arg);
-        pos += arg.len;
-    }
-
-    return buf;
+/// Execute the watched command directly via fork/execvp without `/bin/sh -c`
+/// so argument boundaries are preserved and metacharacters cannot inject commands.
+fn executeWatchedCommand(allocator: std.mem.Allocator, argv: []const []const u8) i32 {
+    if (argv.len == 0) return 127;
+    return common.spawn.spawnAndWait(allocator, .{ .argv = argv }) catch return 127;
 }
 
 /// Get file modification time as a nanosecond timestamp.

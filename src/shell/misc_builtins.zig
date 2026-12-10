@@ -472,25 +472,6 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
         return;
     }
 
-    // Join remaining arguments to form command
-    var cmd_buf: [4096]u8 = undefined;
-    var cmd_len: usize = 0;
-
-    for (cmd.args[arg_start..], 0..) |arg, i| {
-        if (i > 0 and cmd_len < cmd_buf.len) {
-            cmd_buf[cmd_len] = ' ';
-            cmd_len += 1;
-        }
-
-        const copy_len = @min(arg.len, cmd_buf.len - cmd_len);
-        @memcpy(cmd_buf[cmd_len .. cmd_len + copy_len], arg[0..copy_len]);
-        cmd_len += copy_len;
-
-        if (cmd_len >= cmd_buf.len) break;
-    }
-
-    const command_str = cmd_buf[0..cmd_len];
-
     // Get start time
     const start_time = compat.Instant.now() catch {
         try IO.eprint("den: time: cannot get time\n", .{});
@@ -498,27 +479,24 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
         return;
     };
 
-    // Execute command
-    var tokenizer = parser_mod.Tokenizer.init(self.allocator, command_str);
-    const tokens = tokenizer.tokenize() catch |err| {
-        try IO.eprint("den: time: parse error: {}\n", .{err});
-        self.last_exit_code = 1;
-        return;
+    // Execute directly from already-parsed args without re-joining/re-tokenizing
+    // (eliminates double-expansion, command injection, and 4 KB truncation),
+    // passing `*Shell` so shell-state builtins work properly.
+    var inner_cmds = [_]types.ParsedCommand{
+        .{
+            .name = cmd.args[arg_start],
+            .args = cmd.args[arg_start + 1 ..],
+            .redirections = &[_]types.Redirection{},
+            .expanded = true,
+        },
     };
-    defer self.allocator.free(tokens);
-
-    var parser = parser_mod.Parser.init(self.allocator, tokens);
-    var chain = parser.parse() catch |err| {
-        try IO.eprint("den: time: {s}\n", .{formatParseError(err)});
-        self.last_exit_code = 2;
-        return;
+    var chain = types.CommandChain{
+        .commands = &inner_cmds,
+        .operators = &[_]types.Operator{},
     };
-    defer chain.deinit(self.allocator);
 
-    try self.expandCommandChain(&chain);
-    try self.expandAliases(&chain);
-
-    var executor = executor_mod.Executor.init(self.allocator, &self.environment);
+    var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
+    defer executor.deinit();
     const exit_code = executor.executeChain(&chain) catch |err| {
         try IO.eprint("den: time: execution error: {}\n", .{err});
         self.last_exit_code = 1;
@@ -534,15 +512,18 @@ pub fn builtinTime(self: *Shell, cmd: *types.ParsedCommand) !void {
     const elapsed_s = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000_000.0;
     const elapsed_ms = @as(f64, @floatFromInt(elapsed_ns)) / 1_000_000.0;
 
+    // Verbose format with more details
     if (posix_format) {
         // POSIX format: "real %f\nuser %f\nsys %f\n"
         try IO.eprint("real {d:.2}\n", .{elapsed_s});
         try IO.eprint("user 0.00\n", .{});
         try IO.eprint("sys 0.00\n", .{});
     } else if (verbose) {
-        // Verbose format with more details
+        try IO.eprint("\n        Command:", .{});
+        for (cmd.args[arg_start..]) |a| {
+            try IO.eprint(" {s}", .{a});
+        }
         try IO.eprint("\n", .{});
-        try IO.eprint("        Command: {s}\n", .{command_str});
         try IO.eprint("    Exit status: {d}\n", .{exit_code});
         if (elapsed_s >= 1.0) {
             try IO.eprint("      Real time: {d:.3}s\n", .{elapsed_s});

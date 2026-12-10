@@ -615,7 +615,7 @@ pub fn envCmd(ctx: *BuiltinContext, command: *types.ParsedCommand) !i32 {
     }
 
     // If no command specified, just print modified environment
-    if (cmd_start == null) {
+    if (cmd_start == null or cmd_start.? >= command.args.len) {
         if (ignore_env) {
             // Only print overrides
             for (env_overrides.items) |override| {
@@ -655,91 +655,112 @@ pub fn envCmd(ctx: *BuiltinContext, command: *types.ParsedCommand) !i32 {
         return 0;
     }
 
-    // Execute command with modified environment
-    // Save original OS env values to restore later
-    var saved_os_env = std.StringHashMap(?[]const u8).init(ctx.allocator);
-    defer {
-        // Free any allocated values
-        var iter = saved_os_env.iterator();
+    // Enforce restricted shell rules on PATH/SHELL/ENV/BASH_ENV
+    if (ctx.hasShell()) {
+        if (ctx.getShell()) |shell_ref| {
+            if (shell_ref.option_restricted) {
+                for (env_overrides.items) |ov| {
+                    if (isRestrictedEnvVar(ov.key)) {
+                        try IO.eprint("den: env: {s}: restricted\n", .{ov.key});
+                        return 1;
+                    }
+                }
+                for (unset_vars.items) |uv| {
+                    if (isRestrictedEnvVar(uv)) {
+                        try IO.eprint("den: env: {s}: restricted\n", .{uv});
+                        return 1;
+                    }
+                }
+                if (ignore_env) {
+                    try IO.eprint("den: env: -i: restricted\n", .{});
+                    return 1;
+                }
+            }
+        } else |_| {}
+    }
+
+    // Build an explicit child envp without mutating the shell's global environ
+    // and without concatenating arguments into a shell command string (which
+    // caused command injection and leaked parent env under `env -i`).
+    const start = cmd_start.?;
+    var env_map = std.StringHashMap([]const u8).init(ctx.allocator);
+    defer env_map.deinit();
+
+    if (!ignore_env) {
+        var iter = ctx.environment.iterator();
         while (iter.next()) |entry| {
-            if (entry.value_ptr.*) |v| {
-                ctx.allocator.free(v);
+            var is_unset = false;
+            for (unset_vars.items) |uv| {
+                if (std.mem.eql(u8, entry.key_ptr.*, uv)) {
+                    is_unset = true;
+                    break;
+                }
+            }
+            if (!is_unset) {
+                try env_map.put(entry.key_ptr.*, entry.value_ptr.*);
             }
         }
-        saved_os_env.deinit();
+    }
+    for (env_overrides.items) |ov| {
+        try env_map.put(ov.key, ov.value);
     }
 
-    // Apply unsets to OS environment
-    for (unset_vars.items) |unset_var| {
-        // Save original OS env value
-        const original = getenvFromSlice(unset_var);
-        if (original) |orig| {
-            const saved = try ctx.allocator.dupe(u8, orig);
-            errdefer ctx.allocator.free(saved);
-            try saved_os_env.put(unset_var, saved);
-        } else {
-            try saved_os_env.put(unset_var, null);
-        }
-        // Unset in OS environment
-        if (builtin.os.tag != .windows) {
-            const unset_var_z = try ctx.allocator.dupeSentinel(u8, unset_var, 0);
-            defer ctx.allocator.free(unset_var_z);
-            _ = libc_env.unsetenv(unset_var_z.ptr);
-        }
+    var env_strings: std.ArrayListUnmanaged([:0]u8) = .empty;
+    defer {
+        for (env_strings.items) |s| ctx.allocator.free(s);
+        env_strings.deinit(ctx.allocator);
     }
+    var env_ptrs: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
+    defer env_ptrs.deinit(ctx.allocator);
 
-    // Apply overrides to OS environment
-    for (env_overrides.items) |override| {
-        // Save original OS env value
-        if (!saved_os_env.contains(override.key)) {
-            const original = getenvFromSlice(override.key);
-            if (original) |orig| {
-                const saved = try ctx.allocator.dupe(u8, orig);
-                errdefer ctx.allocator.free(saved);
-                try saved_os_env.put(override.key, saved);
-            } else {
-                try saved_os_env.put(override.key, null);
+    var map_iter = env_map.iterator();
+    while (map_iter.next()) |entry| {
+        const kv = try std.fmt.allocPrintSentinel(ctx.allocator, "{s}={s}", .{ entry.key_ptr.*, entry.value_ptr.* }, 0);
+        errdefer ctx.allocator.free(kv);
+        try env_strings.append(ctx.allocator, kv);
+        try env_ptrs.append(ctx.allocator, kv.ptr);
+    }
+    try env_ptrs.append(ctx.allocator, null);
+
+    // Resolve command using caller's PATH if `env -i` cleared PATH and cmd has no '/'
+    const cmd_argv_src = command.args[start..];
+    var resolved_cmd: ?[:0]u8 = null;
+    defer if (resolved_cmd) |p| ctx.allocator.free(p);
+    var argv_storage = try ctx.allocator.alloc([]const u8, cmd_argv_src.len);
+    defer ctx.allocator.free(argv_storage);
+    @memcpy(argv_storage, cmd_argv_src);
+
+    if (builtin.os.tag != .windows and std.mem.indexOfScalar(u8, argv_storage[0], '/') == null and !env_map.contains("PATH")) {
+        if (ctx.environment.get("PATH")) |caller_path| {
+            var path_iter = std.mem.splitScalar(u8, caller_path, ':');
+            while (path_iter.next()) |dir| {
+                if (dir.len == 0) continue;
+                const cand = std.fmt.allocPrintSentinel(ctx.allocator, "{s}/{s}", .{ dir, argv_storage[0] }, 0) catch continue;
+                if (std.c.access(cand.ptr, std.c.X_OK) == 0) {
+                    resolved_cmd = cand;
+                    argv_storage[0] = cand[0..cand.len];
+                    break;
+                }
+                ctx.allocator.free(cand);
             }
         }
-        // Set in OS environment
-        if (builtin.os.tag != .windows) {
-            const key_z = try ctx.allocator.dupeSentinel(u8, override.key, 0);
-            defer ctx.allocator.free(key_z);
-            const value_z = try ctx.allocator.dupeSentinel(u8, override.value, 0);
-            defer ctx.allocator.free(value_z);
-            _ = libc_env.setenv(key_z.ptr, value_z.ptr, 1);
-        }
     }
 
-    // Build new command from remaining args
-    const start = cmd_start.?; // We know it's set if we got here
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(env_ptrs.items.ptr);
+    return common.spawn.spawnAndWait(ctx.allocator, .{
+        .argv = argv_storage,
+        .env = envp,
+    }) catch |err| {
+        try IO.eprint("den: env: '{s}': {}\n", .{ argv_storage[0], err });
+        return 127;
+    };
+}
 
-    // Reconstruct the full command string
-    var cmd_buf: std.ArrayList(u8) = .empty;
-    defer cmd_buf.deinit(ctx.allocator);
-
-    for (command.args[start..]) |arg| {
-        if (cmd_buf.items.len > 0) {
-            try cmd_buf.append(ctx.allocator, ' ');
-        }
-        // Quote args with spaces
-        if (std.mem.indexOfScalar(u8, arg, ' ') != null) {
-            try cmd_buf.append(ctx.allocator, '"');
-            try cmd_buf.appendSlice(ctx.allocator, arg);
-            try cmd_buf.append(ctx.allocator, '"');
-        } else {
-            try cmd_buf.appendSlice(ctx.allocator, arg);
-        }
-    }
-
-    // Execute the command using shell's executeCommand
-    ctx.executeShellCommand(cmd_buf.items);
-    const result = ctx.getShellExitCode();
-
-    // Restore OS environment
-    restoreOsEnv(ctx.allocator, &saved_os_env);
-
-    return result;
+fn isRestrictedEnvVar(name: []const u8) bool {
+    return std.mem.eql(u8, name, "PATH") or
+        std.mem.eql(u8, name, "SHELL") or
+        std.mem.eql(u8, name, "ENV") or
+        std.mem.eql(u8, name, "BASH_ENV");
 }
 
 // ============================================================================
@@ -776,24 +797,4 @@ test "env builtin returns zero" {
     var ctx = BuiltinContext.init(std.testing.allocator, &environment, null);
     const result = try env(&ctx);
     try std.testing.expectEqual(@as(i32, 0), result);
-}
-
-fn restoreOsEnv(allocator: std.mem.Allocator, saved_os_env: *std.StringHashMap(?[]const u8)) void {
-    if (builtin.os.tag == .windows) return;
-    var iter = saved_os_env.iterator();
-    while (iter.next()) |entry| {
-        const key = entry.key_ptr.*;
-        const key_z = allocator.dupeSentinel(u8, key, 0) catch continue;
-        defer allocator.free(key_z);
-
-        if (entry.value_ptr.*) |original_value| {
-            // Restore original value
-            const value_z = allocator.dupeSentinel(u8, original_value, 0) catch continue;
-            defer allocator.free(value_z);
-            _ = libc_env.setenv(key_z.ptr, value_z.ptr, 1);
-        } else {
-            // Was not set originally, unset it
-            _ = libc_env.unsetenv(key_z.ptr);
-        }
-    }
 }

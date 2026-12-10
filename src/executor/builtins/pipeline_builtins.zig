@@ -895,68 +895,73 @@ pub fn generateCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) 
         return 1;
     };
 
-    // Build the expression from remaining args
-    var expr_buf: [2048]u8 = undefined;
-    var expr_len: usize = 0;
+    // Build the expression dynamically (no fixed stack truncation)
+    var expr_list: std.ArrayListUnmanaged(u8) = .empty;
+    defer expr_list.deinit(allocator);
     for (command.args[2..], 0..) |arg, idx| {
-        if (idx > 0) {
-            if (expr_len >= expr_buf.len) break;
-            expr_buf[expr_len] = ' ';
-            expr_len += 1;
-        }
-        if (expr_len + arg.len > expr_buf.len) break;
-        @memcpy(expr_buf[expr_len..][0..arg.len], arg);
-        expr_len += arg.len;
+        if (idx > 0) try expr_list.append(allocator, ' ');
+        try expr_list.appendSlice(allocator, arg);
     }
-    const expr_template = expr_buf[0..expr_len];
+    const expr_template = expr_list.items;
 
-    var prev_buf: [256]u8 = undefined;
-    @memcpy(prev_buf[0..initial.len], initial);
-    var prev_len: usize = initial.len;
+    // Heap-allocate `prev` (fixes fixed 256-byte stack overflow on long initial/output values)
+    var prev = try allocator.dupe(u8, initial);
+    defer allocator.free(prev);
+
+    const spawn = common.spawn;
 
     for (0..count) |i| {
         // Output current value
-        try IO.print("{s}\n", .{prev_buf[0..prev_len]});
+        try IO.print("{s}\n", .{prev});
 
         if (i + 1 >= count) break;
 
-        // Substitute $prev and $index in expression
-        var sub_buf: [2048]u8 = undefined;
-        var sub_len: usize = 0;
-        var j: usize = 0;
-        while (j < expr_template.len) {
-            if (j + 5 <= expr_template.len and std.mem.eql(u8, expr_template[j .. j + 5], "$prev")) {
-                if (sub_len + prev_len > sub_buf.len) break;
-                @memcpy(sub_buf[sub_len..][0..prev_len], prev_buf[0..prev_len]);
-                sub_len += prev_len;
-                j += 5;
-            } else if (j + 6 <= expr_template.len and std.mem.eql(u8, expr_template[j .. j + 6], "$index")) {
-                const idx_str = std.fmt.bufPrint(sub_buf[sub_len..], "{d}", .{i}) catch break;
-                sub_len += idx_str.len;
-                j += 6;
-            } else {
-                if (sub_len >= sub_buf.len) break;
-                sub_buf[sub_len] = expr_template[j];
-                sub_len += 1;
-                j += 1;
+        // Pass `prev` and `index` via the child's environment rather than textual
+        // splicing so untrusted output in `prev` can never inject shell syntax.
+        var env_strings: std.ArrayListUnmanaged([:0]u8) = .empty;
+        defer {
+            for (env_strings.items) |s| allocator.free(s);
+            env_strings.deinit(allocator);
+        }
+        var env_ptrs: std.ArrayListUnmanaged(?[*:0]const u8) = .empty;
+        defer env_ptrs.deinit(allocator);
+
+        if (comptime @import("builtin").os.tag != .windows) {
+            const c_environ = @extern(*[*:null]?[*:0]u8, .{ .name = "environ" });
+            var ei: usize = 0;
+            while (c_environ.*[ei]) |entry_ptr| : (ei += 1) {
+                const entry = std.mem.span(entry_ptr);
+                if (std.mem.startsWith(u8, entry, "prev=") or std.mem.startsWith(u8, entry, "index=")) continue;
+                try env_ptrs.append(allocator, entry_ptr);
             }
         }
+        const prev_kv = try std.fmt.allocPrintSentinel(allocator, "prev={s}", .{prev}, 0);
+        try env_strings.append(allocator, prev_kv);
+        try env_ptrs.append(allocator, prev_kv.ptr);
 
-        // Execute via shell capture to get next value
-        const spawn = common.spawn;
-        const capture_result = spawn.shellCapture(allocator, sub_buf[0..sub_len]) catch continue;
+        const idx_kv = try std.fmt.allocPrintSentinel(allocator, "index={d}", .{i}, 0);
+        try env_strings.append(allocator, idx_kv);
+        try env_ptrs.append(allocator, idx_kv.ptr);
+        try env_ptrs.append(allocator, null);
+
+        const envp: [*:null]const ?[*:0]const u8 = @ptrCast(env_ptrs.items.ptr);
+        const capture_result = spawn.captureOutput(allocator, .{
+            .argv = &.{ spawn.getDefaultShell(), spawn.getShellFlag(), expr_template },
+            .env = envp,
+        }) catch continue;
         defer capture_result.deinit(allocator);
 
         const trimmed = std.mem.trimEnd(u8, capture_result.stdout, "\n\r");
-        @memcpy(prev_buf[0..trimmed.len], trimmed);
-        prev_len = trimmed.len;
+        const next_prev = try allocator.dupe(u8, trimmed);
+        allocator.free(prev);
+        prev = next_prev;
     }
     return 0;
 }
 
-/// par-each - Execute a command for each input line in parallel.
+/// par-each - Execute a command for each input line in parallel (bounded concurrency).
 /// Usage: <input> | par-each <command...>
-/// Use {} as a placeholder for the input line, or it gets appended.
+/// Use {} as a placeholder for the input line, or it gets appended as a separate argv element.
 pub fn parEachCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
     if (command.args.len == 0) {
         try IO.eprint("Usage: par-each <command...>\n", .{});
@@ -971,68 +976,109 @@ pub fn parEachCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !
     };
     defer allocator.free(input);
 
-    // Collect lines
+    // Collect non-empty lines
     var lines = std.ArrayList([]const u8).empty;
     defer lines.deinit(allocator);
     var line_iter = std.mem.splitScalar(u8, input, '\n');
     while (line_iter.next()) |line| {
-        if (line.len > 0) try lines.append(allocator, line);
+        const clean = std.mem.trimEnd(u8, line, "\r");
+        if (clean.len > 0) try lines.append(allocator, clean);
     }
     if (lines.items.len == 0) return 0;
 
-    // Build command template
-    var cmd_buf: [2048]u8 = undefined;
-    var cmd_len: usize = 0;
-    for (command.args, 0..) |arg, idx| {
-        if (idx > 0) {
-            if (cmd_len >= cmd_buf.len) break;
-            cmd_buf[cmd_len] = ' ';
-            cmd_len += 1;
+    // Check whether any template arg contains `{}`
+    var has_placeholder = false;
+    for (command.args) |arg| {
+        if (std.mem.indexOf(u8, arg, "{}") != null) {
+            has_placeholder = true;
+            break;
         }
-        if (cmd_len + arg.len > cmd_buf.len) break;
-        @memcpy(cmd_buf[cmd_len..][0..arg.len], arg);
-        cmd_len += arg.len;
     }
-    const cmd_template = cmd_buf[0..cmd_len];
+
+    const spawn = common.spawn;
+    const max_workers: usize = 4;
+    var active_pids: [max_workers]std.posix.pid_t = undefined;
+    var active_count: usize = 0;
+    var last_err_code: i32 = 0;
+
+    const is_windows = @import("builtin").os.tag == .windows;
 
     for (lines.items) |line| {
-        var full_cmd: [4096]u8 = undefined;
-        var full_len: usize = 0;
-
-        if (std.mem.indexOf(u8, cmd_template, "{}")) |_| {
-            var k: usize = 0;
-            while (k < cmd_template.len) {
-                if (k + 1 < cmd_template.len and cmd_template[k] == '{' and cmd_template[k + 1] == '}') {
-                    if (full_len + line.len > full_cmd.len) break;
-                    @memcpy(full_cmd[full_len..][0..line.len], line);
-                    full_len += line.len;
-                    k += 2;
-                } else {
-                    if (full_len >= full_cmd.len) break;
-                    full_cmd[full_len] = cmd_template[k];
-                    full_len += 1;
-                    k += 1;
-                }
-            }
-        } else {
-            @memcpy(full_cmd[0..cmd_template.len], cmd_template);
-            full_len = cmd_template.len;
-            if (full_len < full_cmd.len) {
-                full_cmd[full_len] = ' ';
-                full_len += 1;
-            }
-            if (full_len + line.len <= full_cmd.len) {
-                @memcpy(full_cmd[full_len..][0..line.len], line);
-                full_len += line.len;
-            }
+        // Build direct argv without `/bin/sh -c` so lines with `;`, `|`, `$(...)`
+        // can never cause command injection.
+        var argv_owned: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (argv_owned.items) |s| allocator.free(s);
+            argv_owned.deinit(allocator);
         }
 
-        const spawn = common.spawn;
-        // Run each command (sequentially for simplicity)
-        _ = spawn.shellExec(allocator, full_cmd[0..full_len]) catch continue;
+        for (command.args) |arg| {
+            if (has_placeholder and std.mem.indexOf(u8, arg, "{}") != null) {
+                var replaced: std.ArrayListUnmanaged(u8) = .empty;
+                errdefer replaced.deinit(allocator);
+                var k: usize = 0;
+                while (k < arg.len) {
+                    if (k + 1 < arg.len and arg[k] == '{' and arg[k + 1] == '}') {
+                        try replaced.appendSlice(allocator, line);
+                        k += 2;
+                    } else {
+                        try replaced.append(allocator, arg[k]);
+                        k += 1;
+                    }
+                }
+                const owned = try replaced.toOwnedSlice(allocator);
+                errdefer allocator.free(owned);
+                try argv_owned.append(allocator, owned);
+            } else {
+                const owned = try allocator.dupe(u8, arg);
+                errdefer allocator.free(owned);
+                try argv_owned.append(allocator, owned);
+            }
+        }
+        if (!has_placeholder) {
+            const owned = try allocator.dupe(u8, line);
+            errdefer allocator.free(owned);
+            try argv_owned.append(allocator, owned);
+        }
+
+        if (is_windows) {
+            const code = spawn.spawnAndWait(allocator, .{ .argv = argv_owned.items }) catch 1;
+            if (code != 0) last_err_code = code;
+        } else {
+            // Bounded parallelism: wait for one slot when at max_workers
+            if (active_count >= max_workers) {
+                var st: c_int = 0;
+                _ = std.c.waitpid(active_pids[0], &st, 0);
+                const status_u32: u32 = @bitCast(st);
+                if (std.c.W.IFEXITED(status_u32)) {
+                    const ec: i32 = @intCast(std.c.W.EXITSTATUS(status_u32));
+                    if (ec != 0) last_err_code = ec;
+                }
+                for (1..active_count) |idx| active_pids[idx - 1] = active_pids[idx];
+                active_count -= 1;
+            }
+            if (spawn.spawnBackground(allocator, .{ .argv = argv_owned.items })) |pid| {
+                active_pids[active_count] = pid;
+                active_count += 1;
+            } else |_| {
+                last_err_code = 1;
+            }
+        }
     }
 
-    return 0;
+    if (!is_windows) {
+        for (active_pids[0..active_count]) |pid| {
+            var st: c_int = 0;
+            _ = std.c.waitpid(pid, &st, 0);
+            const status_u32: u32 = @bitCast(st);
+            if (std.c.W.IFEXITED(status_u32)) {
+                const ec: i32 = @intCast(std.c.W.EXITSTATUS(status_u32));
+                if (ec != 0) last_err_code = ec;
+            }
+        }
+    }
+
+    return last_err_code;
 }
 
 // ============================================================================
