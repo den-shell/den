@@ -1,5 +1,10 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const IO = @import("utils/io.zig").IO;
+
+fn eprint(comptime fmt: []const u8, args: anytype) void {
+    IO.eprint(fmt, args) catch {};
+}
 
 const repository = "den-shell/den";
 const latest_release_url = "https://api.github.com/repos/" ++ repository ++ "/releases/latest";
@@ -47,7 +52,7 @@ pub fn parseOptions(args: []const []const u8) !Options {
 
 pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_version_text: []const u8) !void {
     const options = parseOptions(args) catch {
-        std.debug.print("Usage: den upgrade [--check] [--force]\n", .{});
+        eprint("Usage: den upgrade [--check] [--force]\n", .{});
         return error.InvalidUpgradeOption;
     };
 
@@ -61,7 +66,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
     defer threaded_io.deinit();
     const runtime_io = threaded_io.io();
 
-    std.debug.print("Checking GitHub Releases for updates...\n", .{});
+    eprint("Checking GitHub Releases for updates...\n", .{});
 
     var client: std.http.Client = .{
         .allocator = allocator,
@@ -90,18 +95,18 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
     recordCheckResult(allocator, release_version_text, order != .lt);
 
     if (order == .gt and !options.force) {
-        std.debug.print(
+        eprint(
             "Installed Den v{s} is newer than the latest release (v{s}).\n",
             .{ current_version_text, release_version_text },
         );
         return;
     }
     if (order == .eq and !options.force) {
-        std.debug.print("Den v{s} is already up to date.\n", .{current_version_text});
+        eprint("Den v{s} is already up to date.\n", .{current_version_text});
         return;
     }
     if (options.check_only) {
-        std.debug.print(
+        eprint(
             "Den v{s} is available (installed: v{s}).\n",
             .{ release_version_text, current_version_text },
         );
@@ -121,7 +126,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
         return error.UntrustedReleaseUrl;
     }
 
-    std.debug.print("Downloading {s}...\n", .{archive_name});
+    eprint("Downloading {s}...\n", .{archive_name});
     const archive = try fetchAlloc(allocator, &client, archive_asset.browser_download_url, max_archive_bytes);
     defer allocator.free(archive);
     const checksums = try fetchAlloc(allocator, &client, checksums_asset.browser_download_url, max_checksums_bytes);
@@ -140,7 +145,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
             const sig_bytes = try fetchAlloc(allocator, &client, sig_asset.browser_download_url, 4096);
             defer allocator.free(sig_bytes);
             try verifyEd25519Signature(checksums, sig_bytes, pubkey_hex);
-            std.debug.print("Verified Ed25519 release signature.\n", .{});
+            eprint("Verified Ed25519 release signature.\n", .{});
         }
     }
 
@@ -150,7 +155,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
     const expected_checksum = checksumForAsset(checksums, archive_name) orelse
         return error.ReleaseChecksumNotFound;
     try verifyChecksum(archive, expected_checksum);
-    std.debug.print("Verified SHA-256 checksum.\n", .{});
+    eprint("Verified SHA-256 checksum.\n", .{});
 
     const executable_path = try std.process.executablePathAlloc(runtime_io, allocator);
     defer allocator.free(executable_path);
@@ -167,7 +172,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
     defer allocator.free(staging_name);
     parent_dir.createDir(runtime_io, staging_name, .default_dir) catch |err| {
         if (err == error.AccessDenied) {
-            std.debug.print(
+            eprint(
                 "Permission denied writing to {s}. If Den was installed via a package manager (Homebrew, Pantry, etc.), upgrade it there or adjust permissions.\n",
                 .{parent_path},
             );
@@ -204,7 +209,7 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
     // atomic replacement and leaves the running process's inode intact.
     parent_dir.rename(replacement_name, parent_dir, executable_name, runtime_io) catch |err| {
         if (err == error.AccessDenied) {
-            std.debug.print(
+            eprint(
                 "Permission denied replacing {s}. If Den was installed via a package manager, upgrade it there.\n",
                 .{executable_path},
             );
@@ -212,8 +217,8 @@ pub fn run(allocator: std.mem.Allocator, args: []const []const u8, current_versi
         return err;
     };
     recordCheckResult(allocator, release_version_text, true);
-    std.debug.print("Updated Den from v{s} to v{s}.\n", .{ current_version_text, release_version_text });
-    std.debug.print("Restart your shell or run 'exec den' to start using v{s}.\n", .{release_version_text});
+    eprint("Updated Den from v{s} to v{s}.\n", .{ current_version_text, release_version_text });
+    eprint("Restart your shell or run 'exec den' to start using v{s}.\n", .{release_version_text});
 }
 
 // ============================================================================
@@ -832,7 +837,7 @@ fn extractArchive(
     defer allocator.free(list_result.stdout);
     defer allocator.free(list_result.stderr);
     if (!termExitedZero(list_result.term)) {
-        if (list_result.stderr.len > 0) std.debug.print("{s}", .{list_result.stderr});
+        if (list_result.stderr.len > 0) eprint("{s}", .{list_result.stderr});
         return error.ReleaseExtractionFailed;
     }
     var members = std.mem.splitScalar(u8, list_result.stdout, '\n');
@@ -855,7 +860,7 @@ fn extractArchive(
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
     if (!termExitedZero(result.term)) {
-        if (result.stderr.len > 0) std.debug.print("{s}", .{result.stderr});
+        if (result.stderr.len > 0) eprint("{s}", .{result.stderr});
         return error.ReleaseExtractionFailed;
     }
 }

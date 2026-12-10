@@ -395,10 +395,22 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
     glob.qualifiers_enabled = self.config.zsh.enabled and self.config.zsh.glob_qualifiers;
     var brace = BraceExpander.init(self.allocator);
 
-    // Get current working directory for glob expansion
+    // Fetch CWD lazily only when arguments may require globbing, avoiding a
+    // getcwd() syscall + 4 KB stack buffer on every simple command like `/usr/bin/true`.
     var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const cwd_result = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.Unexpected;
-    const cwd = std.mem.sliceTo(@as([*:0]u8, @ptrCast(cwd_result)), 0);
+    var cwd_slice: ?[]const u8 = null;
+    const needs_cwd = blk_cwd: {
+        if (cmd.args.len == 0 or self.option_noglob or std.mem.eql(u8, cmd.name, "[[")) break :blk_cwd false;
+        for (cmd.args) |arg| {
+            if (std.mem.indexOfAny(u8, arg, "*?[$`{") != null) break :blk_cwd true;
+        }
+        break :blk_cwd false;
+    };
+    if (needs_cwd) {
+        const cwd_result = std.c.getcwd(&cwd_buf, cwd_buf.len) orelse return error.Unexpected;
+        cwd_slice = std.mem.sliceTo(@as([*:0]u8, @ptrCast(cwd_result)), 0);
+    }
+    const cwd = cwd_slice orelse ".";
 
     // Expand this single command. The body is wrapped in a block so its
     // per-statement `defer`/`errdefer` cleanups run on scope exit, matching the
