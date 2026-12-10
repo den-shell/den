@@ -185,6 +185,55 @@ fn applyInputOutput(allocator: std.mem.Allocator, redir: types.Redirection) !voi
     }
 }
 
+/// Create a private, immediately-unlinked temporary file containing `content`,
+/// rewound to offset 0 and ready to be `dup2`'d onto stdin (or another fd).
+///
+/// Using an unlinked regular file instead of `pipe() + fork() + waitpid()`
+/// eliminates both the extra fork and the deterministic deadlock whenever a
+/// heredoc or herestring exceeds the OS pipe buffer (~16 KB macOS / 64 KB Linux).
+pub fn createUnlinkedContentFd(content: []const u8) !std.posix.fd_t {
+    if (comptime builtin.os.tag == .windows) return error.Unexpected;
+
+    const pid = std.c.getpid();
+    var attempt: usize = 0;
+    while (attempt < 64) : (attempt += 1) {
+        var rand_bytes: [8]u8 = undefined;
+        std.Options.debug_io.random(&rand_bytes);
+        var path_buf: [128]u8 = undefined;
+        const path_slice = std.fmt.bufPrint(
+            path_buf[0 .. path_buf.len - 1],
+            "/tmp/den-hd-{d}-{x:0>16}",
+            .{ pid, std.mem.readInt(u64, &rand_bytes, .little) },
+        ) catch return error.Unexpected;
+        path_buf[path_slice.len] = 0;
+        const path_z: [*:0]const u8 = path_buf[0..path_slice.len :0];
+
+        const fd = std.c.open(
+            path_z,
+            .{ .ACCMODE = .RDWR, .CREAT = true, .EXCL = true, .CLOEXEC = true },
+            @as(std.c.mode_t, 0o600),
+        );
+        if (fd < 0) continue;
+
+        // Unlink immediately so the file disappears even on crash or SIGKILL.
+        _ = std.c.unlink(path_z);
+
+        if (content.len > 0) {
+            const file = std.Io.File{ .handle = fd, .flags = .{ .nonblocking = false } };
+            file.writeStreamingAll(std.Options.debug_io, content) catch {
+                _ = std.c.close(fd);
+                return error.Unexpected;
+            };
+            if (std.c.lseek(fd, 0, std.c.SEEK.SET) < 0) {
+                _ = std.c.close(fd);
+                return error.Unexpected;
+            }
+        }
+        return fd;
+    }
+    return error.Unexpected;
+}
+
 fn applyHeredocOrHerestring(
     allocator: std.mem.Allocator,
     redir: types.Redirection,
@@ -192,62 +241,30 @@ fn applyHeredocOrHerestring(
     _: ?ExpansionContext,
 ) !void {
     if (comptime builtin.os.tag == .windows) return; // Redirections handled by executor on Windows
-    // Create a pipe for the content
-    var pipe_fds: [2]std.posix.fd_t = undefined;
-    if (std.c.pipe(&pipe_fds) != 0) return error.Unexpected;
-    const read_fd = pipe_fds[0];
-    const write_fd = pipe_fds[1];
 
-    // Write content to pipe
     const content = blk: {
         if (redir.kind == .herestring) {
             // Herestring content is already expanded by command_expansion.zig.
-            // Just add a trailing newline (bash behavior).
+            // Append a trailing newline (bash/zsh behavior).
             const result = try allocator.alloc(u8, redir.target.len + 1);
             @memcpy(result[0..redir.target.len], redir.target);
             result[redir.target.len] = '\n';
             break :blk result;
         } else {
-            // For heredoc, use the target as-is (it contains the content)
-            // Note: Full heredoc support requires parser changes
-            // This provides basic support for single-line heredocs
             break :blk try allocator.dupe(u8, redir.target);
         }
     };
     defer allocator.free(content);
 
-    // Fork to write content (avoid blocking)
-    const fork_ret = std.c.fork();
-    if (fork_ret < 0) {
-        _ = std.c.close(read_fd);
-        _ = std.c.close(write_fd);
-        return error.Unexpected;
+    const content_fd = try createUnlinkedContentFd(content);
+    const target_fd: std.posix.fd_t = @intCast(redir.fd);
+    if (content_fd != target_fd) {
+        if (std.c.dup2(content_fd, target_fd) < 0) {
+            _ = std.c.close(content_fd);
+            return error.Unexpected;
+        }
+        _ = std.c.close(content_fd);
     }
-    const writer_pid: std.posix.pid_t = @intCast(fork_ret);
-    if (writer_pid == 0) {
-        // Child: write content and exit
-        _ = std.c.close(read_fd);
-        (std.Io.File{ .handle = write_fd, .flags = .{ .nonblocking = false } }).writeStreamingAll(std.Options.debug_io, content) catch {};
-        _ = std.c.close(write_fd);
-        std.c._exit(0);
-    }
-
-    // Parent: close write end first so writer gets SIGPIPE if reader closes early
-    _ = std.c.close(write_fd);
-
-    // Wait for writer to finish before dup'ing stdin — ensures all data is written.
-    // Retry on EINTR so a stray signal doesn't abandon the writer.
-    {
-        var wait_status: c_int = 0;
-        _ = process_util.waitpidIntr(writer_pid, &wait_status, 0);
-    }
-
-    // Now dup read end to stdin
-    if (std.c.dup2(read_fd, std.posix.STDIN_FILENO) < 0) {
-        _ = std.c.close(read_fd);
-        return error.Unexpected;
-    }
-    _ = std.c.close(read_fd);
 }
 
 fn applyFdDuplicate(redir: types.Redirection) !void {

@@ -2517,91 +2517,314 @@ pub const Shell = struct {
         shell_mod.executeExitTrap(self);
     }
 
-    /// Preprocess heredoc: convert multi-line heredoc to herestring.
-    /// Input like "cat <<EOF\nhello\nworld\nEOF" becomes "cat <<< 'hello\nworld'"
-    /// Returns null if no heredoc found or processing fails.
+    /// Expand an unquoted heredoc body using POSIX heredoc rules:
+    /// parameter expansion (`$...`), arithmetic (`$((...))`), command substitution
+    /// (`$(...)`, `` `...` ``), and backslash escapes only before `$`, `` ` ``, `\`,
+    /// or `\n`. Quotes (`"`, `'`), `<(`, `>(`, and `~` are preserved literally and
+    /// the body is never re-parsed as shell source.
+    fn expandHeredocBody(self: *Shell, body: []const u8) ![]u8 {
+        if (std.mem.indexOfAny(u8, body, "$`\\") == null) {
+            return self.allocator.dupe(u8, body);
+        }
+
+        var storage: shell_mod.command_expansion.ExpanderStorage = .{};
+        var expander = shell_mod.command_expansion.makeExpander(self, &storage);
+        expander.skip_tilde = true;
+
+        var out: std.ArrayListUnmanaged(u8) = .empty;
+        errdefer out.deinit(self.allocator);
+
+        var i: usize = 0;
+        while (i < body.len) {
+            const c = body[i];
+            if (c == '\\' and i + 1 < body.len) {
+                const next = body[i + 1];
+                if (next == '$' or next == '`' or next == '\\') {
+                    try out.append(self.allocator, next);
+                    i += 2;
+                    continue;
+                } else if (next == '\n') {
+                    i += 2;
+                    continue;
+                }
+                try out.append(self.allocator, c);
+                i += 1;
+            } else if (c == '$') {
+                // Delegate this single `$` expansion unit to `expander`.
+                // Find the end of the `$...` expression so quotes/spaces elsewhere
+                // in the heredoc never interfere and no 16 KB buffer limit applies
+                // to the surrounding literal text.
+                const unit_end = findDollarUnitEnd(body, i);
+                if (unit_end == i + 1) {
+                    try out.append(self.allocator, '$');
+                    i += 1;
+                } else {
+                    const expanded = try expander.expand(body[i..unit_end]);
+                    defer self.allocator.free(expanded);
+                    try out.appendSlice(self.allocator, expanded);
+                    i = unit_end;
+                }
+            } else if (c == '`') {
+                // Find matching unescaped closing backtick.
+                var j = i + 1;
+                while (j < body.len) : (j += 1) {
+                    if (body[j] == '\\' and j + 1 < body.len) {
+                        j += 1;
+                        continue;
+                    }
+                    if (body[j] == '`') break;
+                }
+                if (j < body.len) {
+                    const expanded = try expander.expand(body[i .. j + 1]);
+                    defer self.allocator.free(expanded);
+                    try out.appendSlice(self.allocator, expanded);
+                    i = j + 1;
+                } else {
+                    try out.append(self.allocator, '`');
+                    i += 1;
+                }
+            } else {
+                try out.append(self.allocator, c);
+                i += 1;
+            }
+        }
+        return out.toOwnedSlice(self.allocator);
+    }
+
+    fn findDollarUnitEnd(s: []const u8, start: usize) usize {
+        if (start + 1 >= s.len) return start + 1;
+        const next = s[start + 1];
+        if (next == '{') {
+            var depth: usize = 1;
+            var j = start + 2;
+            var in_sq = false;
+            var in_dq = false;
+            while (j < s.len and depth > 0) : (j += 1) {
+                const ch = s[j];
+                if (in_sq) {
+                    if (ch == '\'') in_sq = false;
+                } else if (in_dq) {
+                    if (ch == '\\' and j + 1 < s.len) {
+                        j += 1;
+                    } else if (ch == '"') {
+                        in_dq = false;
+                    }
+                } else {
+                    if (ch == '\\' and j + 1 < s.len) {
+                        j += 1;
+                    } else if (ch == '\'') {
+                        in_sq = true;
+                    } else if (ch == '"') {
+                        in_dq = true;
+                    } else if (ch == '{') {
+                        depth += 1;
+                    } else if (ch == '}') {
+                        depth -= 1;
+                    }
+                }
+            }
+            return j;
+        }
+        if (next == '(') {
+            const is_arith = start + 2 < s.len and s[start + 2] == '(';
+            var depth: usize = if (is_arith) 2 else 1;
+            var j = start + (if (is_arith) @as(usize, 3) else @as(usize, 2));
+            var in_sq = false;
+            var in_dq = false;
+            while (j < s.len and depth > 0) : (j += 1) {
+                const ch = s[j];
+                if (in_sq) {
+                    if (ch == '\'') in_sq = false;
+                } else if (in_dq) {
+                    if (ch == '\\' and j + 1 < s.len) {
+                        j += 1;
+                    } else if (ch == '"') {
+                        in_dq = false;
+                    }
+                } else {
+                    if (ch == '\\' and j + 1 < s.len) {
+                        j += 1;
+                    } else if (ch == '\'') {
+                        in_sq = true;
+                    } else if (ch == '"') {
+                        in_dq = true;
+                    } else if (ch == '(') {
+                        depth += 1;
+                    } else if (ch == ')') {
+                        depth -= 1;
+                    }
+                }
+            }
+            return j;
+        }
+        // Special single-char parameters: $?, $$, $!, $#, $@, $*, $-, $0..$9
+        if (next == '?' or next == '$' or next == '!' or next == '#' or
+            next == '@' or next == '*' or next == '-' or std.ascii.isDigit(next))
+        {
+            return start + 2;
+        }
+        // Standard identifier: [A-Za-z_][A-Za-z0-9_]*
+        if (std.ascii.isAlphabetic(next) or next == '_') {
+            var j = start + 2;
+            while (j < s.len and (std.ascii.isAlphanumeric(s[j]) or s[j] == '_')) : (j += 1) {}
+            return j;
+        }
+        return start + 1;
+    }
+
+    /// Preprocess and execute heredocs directly via an unlinked content FD so
+    /// heredoc bodies are never rewritten into shell syntax (no injection) and
+    /// large bodies never deadlock on OS pipe buffers.
+    /// Returns an empty owned slice when handled, or null if `input` does not
+    /// contain a top-level heredoc.
     pub fn preprocessHeredoc(self: *Shell, input: []const u8) ?[]const u8 {
-        // Find << that's not <<< (herestring)
-        var search_pos: usize = 0;
-        const heredoc_pos = while (search_pos < input.len) {
-            const pos = std.mem.indexOf(u8, input[search_pos..], "<<") orelse break null;
-            const abs_pos = search_pos + pos;
-            // Skip <<< (herestring)
-            if (abs_pos + 2 < input.len and input[abs_pos + 2] == '<') {
-                search_pos = abs_pos + 3;
+        const first_nl = std.mem.indexOfScalar(u8, input, '\n') orelse return null;
+        const opener = input[0..first_nl];
+
+        // Scan opener line with quote & arithmetic awareness for unquoted `<<` (not `<<<`).
+        var in_sq = false;
+        var in_dq = false;
+        var arith_depth: usize = 0;
+        var heredoc_pos: ?usize = null;
+        var idx: usize = 0;
+        while (idx < opener.len) : (idx += 1) {
+            const c = opener[idx];
+            if (in_sq) {
+                if (c == '\'') in_sq = false;
                 continue;
             }
-            break abs_pos;
-        } else null;
+            if (in_dq) {
+                if (c == '\\' and idx + 1 < opener.len) {
+                    idx += 1;
+                } else if (c == '"') {
+                    in_dq = false;
+                }
+                continue;
+            }
+            if (c == '\\' and idx + 1 < opener.len) {
+                idx += 1;
+                continue;
+            }
+            if (c == '#') {
+                // Unquoted comment starts only at word boundary
+                if (idx == 0 or opener[idx - 1] == ' ' or opener[idx - 1] == '\t' or opener[idx - 1] == ';') break;
+            }
+            if (c == '\'') {
+                in_sq = true;
+                continue;
+            }
+            if (c == '"') {
+                in_dq = true;
+                continue;
+            }
+            if (c == '(' and idx + 1 < opener.len and opener[idx + 1] == '(') {
+                arith_depth += 1;
+                idx += 1;
+                continue;
+            }
+            if (c == ')' and arith_depth > 0 and idx + 1 < opener.len and opener[idx + 1] == ')') {
+                arith_depth -= 1;
+                idx += 1;
+                continue;
+            }
+            if (arith_depth == 0 and c == '<' and idx + 1 < opener.len and opener[idx + 1] == '<') {
+                if (idx + 2 < opener.len and opener[idx + 2] == '<') {
+                    idx += 2; // Skip <<< herestring
+                    continue;
+                }
+                heredoc_pos = idx;
+                break;
+            }
+        }
 
         const hd_pos = heredoc_pos orelse return null;
+
+        // Check for optional numeric FD directly preceding `<<` (e.g. `3<<EOF`)
+        var redir_start = hd_pos;
+        var target_fd: std.posix.fd_t = std.posix.STDIN_FILENO;
+        if (hd_pos > 0 and std.ascii.isDigit(opener[hd_pos - 1])) {
+            var dstart = hd_pos;
+            while (dstart > 0 and std.ascii.isDigit(opener[dstart - 1])) : (dstart -= 1) {}
+            if (dstart == 0 or opener[dstart - 1] == ' ' or opener[dstart - 1] == '\t' or opener[dstart - 1] == ';' or opener[dstart - 1] == '|' or opener[dstart - 1] == '&') {
+                if (std.fmt.parseInt(u32, opener[dstart..hd_pos], 10)) |fd_num| {
+                    if (fd_num <= 255) {
+                        target_fd = @intCast(fd_num);
+                        redir_start = dstart;
+                    }
+                } else |_| {}
+            }
+        }
 
         // Check for <<- (strip tabs variant)
         var after_op = hd_pos + 2;
         var strip_tabs = false;
-        if (after_op < input.len and input[after_op] == '-') {
+        if (after_op < opener.len and opener[after_op] == '-') {
             strip_tabs = true;
             after_op += 1;
         }
 
-        // Skip whitespace after <<
-        while (after_op < input.len and (input[after_op] == ' ' or input[after_op] == '\t')) {
+        // Skip whitespace after << / <<-
+        while (after_op < opener.len and (opener[after_op] == ' ' or opener[after_op] == '\t')) {
             after_op += 1;
         }
+        if (after_op >= opener.len) return null;
 
-        if (after_op >= input.len) return null;
-
-        // Extract delimiter (handle quoted: 'EOF', "EOF", \EOF, or plain EOF)
-        var delim_start = after_op;
-        var delim_end = after_op;
+        // Parse delimiter with full POSIX quoting ('EOF', "EOF", \EOF, or mixed)
+        var delim_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer delim_buf.deinit(self.allocator);
         var quoted = false;
-
-        if (input[delim_start] == '\'' or input[delim_start] == '"') {
-            const quote_char = input[delim_start];
-            delim_start += 1;
-            delim_end = delim_start;
-            while (delim_end < input.len and input[delim_end] != quote_char) {
-                delim_end += 1;
+        while (after_op < opener.len) {
+            const ch = opener[after_op];
+            if (ch == ' ' or ch == '\t' or ch == ';' or ch == '|' or ch == '&' or ch == '>' or ch == '<' or ch == ')') break;
+            if (ch == '\'') {
+                quoted = true;
+                after_op += 1;
+                while (after_op < opener.len and opener[after_op] != '\'') : (after_op += 1) {
+                    delim_buf.append(self.allocator, opener[after_op]) catch return null;
+                }
+                if (after_op < opener.len) after_op += 1;
+            } else if (ch == '"') {
+                quoted = true;
+                after_op += 1;
+                while (after_op < opener.len and opener[after_op] != '"') : (after_op += 1) {
+                    if (opener[after_op] == '\\' and after_op + 1 < opener.len) {
+                        after_op += 1;
+                    }
+                    delim_buf.append(self.allocator, opener[after_op]) catch return null;
+                }
+                if (after_op < opener.len) after_op += 1;
+            } else if (ch == '\\' and after_op + 1 < opener.len) {
+                quoted = true;
+                after_op += 1;
+                delim_buf.append(self.allocator, opener[after_op]) catch return null;
+                after_op += 1;
+            } else {
+                delim_buf.append(self.allocator, ch) catch return null;
+                after_op += 1;
             }
-            quoted = true;
-            after_op = if (delim_end < input.len) delim_end + 1 else delim_end;
-        } else {
-            while (delim_end < input.len and input[delim_end] != '\n' and
-                input[delim_end] != ' ' and input[delim_end] != '\t')
-            {
-                delim_end += 1;
-            }
-            after_op = delim_end;
         }
-
-        const delimiter = input[delim_start..delim_end];
+        const delimiter = delim_buf.items;
         if (delimiter.len == 0) return null;
 
-        // Find the first newline after the heredoc operator (start of content)
-        const first_nl = std.mem.indexOfScalarPos(u8, input, after_op, '\n') orelse return null;
         const content_start = first_nl + 1;
 
-        // Find the delimiter line in the remaining content
+        // Find the closing delimiter line
         var line_start = content_start;
         var content_end = content_start;
         var found_delim = false;
-        var after_delim_pos: usize = input.len; // position after the delimiter line
+        var after_delim_pos: usize = input.len;
 
         while (line_start < input.len) {
             const line_end = std.mem.indexOfScalarPos(u8, input, line_start, '\n') orelse input.len;
             var line = input[line_start..line_end];
 
-            // Strip leading tabs if <<-
             if (strip_tabs) {
                 while (line.len > 0 and line[0] == '\t') {
                     line = line[1..];
                 }
             }
 
-            // For normal heredocs (<<), the delimiter must match the line exactly.
-            // For strip-tabs heredocs (<<-), leading tabs were already stripped above.
-            // In both cases, trim only trailing whitespace (e.g. trailing \r) but never leading.
-            const trimmed_line = std.mem.trimEnd(u8, line, &std.ascii.whitespace);
+            const trimmed_line = std.mem.trimEnd(u8, line, "\r");
             if (std.mem.eql(u8, trimmed_line, delimiter)) {
                 content_end = line_start;
                 found_delim = true;
@@ -2610,132 +2833,90 @@ pub const Shell = struct {
             }
             line_start = if (line_end < input.len) line_end + 1 else input.len;
         }
-
         if (!found_delim) return null;
 
-        // Build the heredoc content (everything between command and delimiter)
-        var heredoc_content = input[content_start..content_end];
-        // Remove trailing newline if present
-        if (heredoc_content.len > 0 and heredoc_content[heredoc_content.len - 1] == '\n') {
-            heredoc_content = heredoc_content[0 .. heredoc_content.len - 1];
+        // Raw body preserves original newlines (empty heredoc => 0 bytes; non-empty ends with '\n')
+        const raw_body = input[content_start..content_end];
+
+        // Dynamically strip leading tabs per line for <<- (no 8 KB cap)
+        var stripped_owned: ?[]u8 = null;
+        defer if (stripped_owned) |b| self.allocator.free(b);
+        const body_after_tabs: []const u8 = if (strip_tabs and raw_body.len > 0) blk: {
+            var out: std.ArrayListUnmanaged(u8) = .empty;
+            errdefer out.deinit(self.allocator);
+            var pos: usize = 0;
+            while (pos < raw_body.len) {
+                const nl = std.mem.indexOfScalarPos(u8, raw_body, pos, '\n') orelse raw_body.len;
+                var ls = pos;
+                while (ls < nl and raw_body[ls] == '\t') : (ls += 1) {}
+                out.appendSlice(self.allocator, raw_body[ls..nl]) catch return null;
+                if (nl < raw_body.len) {
+                    out.append(self.allocator, '\n') catch return null;
+                    pos = nl + 1;
+                } else {
+                    break;
+                }
+            }
+            stripped_owned = out.toOwnedSlice(self.allocator) catch return null;
+            break :blk stripped_owned.?;
+        } else raw_body;
+
+        // Expand body in-memory when delimiter was unquoted; never rewrite to shell syntax
+        var expanded_owned: ?[]u8 = null;
+        defer if (expanded_owned) |b| self.allocator.free(b);
+        const final_body: []const u8 = if (quoted)
+            body_after_tabs
+        else blk: {
+            expanded_owned = self.expandHeredocBody(body_after_tabs) catch return null;
+            break :blk expanded_owned.?;
+        };
+
+        // Reconstruct opener command preserving anything after <<DELIM (e.g. `| grep x`, `> out`)
+        const before_redir = std.mem.trimEnd(u8, opener[0..redir_start], " \t");
+        const after_delim_on_line = std.mem.trimStart(u8, opener[after_op..], " \t");
+        const cmd_line = if (after_delim_on_line.len > 0)
+            std.fmt.allocPrint(self.allocator, "{s} {s}", .{ before_redir, after_delim_on_line }) catch return null
+        else
+            self.allocator.dupe(u8, before_redir) catch return null;
+        defer self.allocator.free(cmd_line);
+
+        if (comptime builtin.os.tag == .windows) {
+            return null;
         }
 
-        // For <<- (strip tabs), strip leading tabs from each line of content
-        var stripped_buf: [8192]u8 = undefined;
-        if (strip_tabs and heredoc_content.len > 0) {
-            var spos: usize = 0;
-            var cstart: usize = 0;
-            while (cstart <= heredoc_content.len) {
-                const cend = if (cstart < heredoc_content.len)
-                    (std.mem.indexOfScalarPos(u8, heredoc_content, cstart, '\n') orelse heredoc_content.len)
-                else
-                    heredoc_content.len;
-                // Add newline between lines
-                if (cstart > 0 and spos < stripped_buf.len) {
-                    stripped_buf[spos] = '\n';
-                    spos += 1;
-                }
-                // Skip leading tabs
-                var lstart = cstart;
-                while (lstart < cend and heredoc_content[lstart] == '\t') lstart += 1;
-                // Copy content after tabs
-                const line_len = cend - lstart;
-                const copy_len = @min(line_len, stripped_buf.len - spos);
-                if (copy_len > 0) {
-                    @memcpy(stripped_buf[spos .. spos + copy_len], heredoc_content[lstart .. lstart + copy_len]);
-                    spos += copy_len;
-                }
-                if (cend >= heredoc_content.len) break;
-                cstart = cend + 1;
+        // Write heredoc body to an unlinked temp file (immune to pipe-buffer deadlocks)
+        const content_fd = redirection.createUnlinkedContentFd(final_body) catch return null;
+
+        // Save target_fd above the user FD range (>= 10, CLOEXEC) so user redirections can't collide
+        const saved_fd = std.c.fcntl(target_fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 10));
+        if (content_fd != target_fd) {
+            if (std.c.dup2(content_fd, target_fd) < 0) {
+                _ = std.c.close(content_fd);
+                if (saved_fd >= 0) _ = std.c.close(saved_fd);
+                return null;
             }
-            heredoc_content = stripped_buf[0..spos];
+            _ = std.c.close(content_fd);
         }
 
-        // Build the command part (everything before <<)
-        const cmd_part = std.mem.trim(u8, input[0..hd_pos], &std.ascii.whitespace);
+        // Execute the command line with target_fd bound to the heredoc content
+        self.executeCommand(cmd_line) catch {};
 
-        if (quoted) {
-            // Quoted heredoc: no expansion. Directly pipe the content.
-            if (comptime builtin.os.tag == .windows) {
-                // Windows: use spawn module for heredoc piping
-                // For now, convert to herestring as a fallback
-                const result = std.fmt.allocPrint(self.allocator, "{s} <<< \"{s}\"", .{
-                    cmd_part, heredoc_content,
-                }) catch return null;
-                return result;
-            } else {
-                // POSIX: Create pipe, fork writer, redirect stdin, then execute command.
-                var pipe_fds: [2]std.posix.fd_t = undefined;
-                if (std.c.pipe(&pipe_fds) != 0) return null;
-                const read_fd = pipe_fds[0];
-                const write_fd = pipe_fds[1];
-
-                const fork_ret = std.c.fork();
-                if (fork_ret < 0) {
-                    _ = std.c.close(read_fd);
-                    _ = std.c.close(write_fd);
-                    return null;
-                }
-                if (fork_ret == 0) {
-                    // Child: write content and exit
-                    _ = std.c.close(read_fd);
-                    const content_with_nl = std.fmt.allocPrint(self.allocator, "{s}\n", .{heredoc_content}) catch {
-                        std.c._exit(1);
-                        unreachable;
-                    };
-                    (std.Io.File{ .handle = write_fd, .flags = .{ .nonblocking = false } }).writeStreamingAll(std.Options.debug_io, content_with_nl) catch {};
-                    _ = std.c.close(write_fd);
-                    std.c._exit(0);
-                    unreachable;
-                }
-
-                // Parent: redirect stdin to read end of pipe
-                _ = std.c.close(write_fd);
-                const saved_stdin = std.c.dup(std.posix.STDIN_FILENO);
-                if (std.c.dup2(read_fd, std.posix.STDIN_FILENO) < 0) {
-                    _ = std.c.close(read_fd);
-                    if (saved_stdin >= 0) _ = std.c.close(saved_stdin);
-                    return null;
-                }
-                _ = std.c.close(read_fd);
-
-                // Wait for writer to finish (retry on EINTR)
-                var wait_status_heredoc: c_int = 0;
-                _ = process_util.waitpidIntr(@intCast(fork_ret), &wait_status_heredoc, 0);
-
-                // Execute the command with stdin redirected
-                self.executeCommand(cmd_part) catch {};
-
-                // Restore stdin
-                if (saved_stdin >= 0) {
-                    _ = std.c.dup2(saved_stdin, std.posix.STDIN_FILENO);
-                    _ = std.c.close(saved_stdin);
-                }
-
-                // Execute any trailing content after the delimiter line
-                const trailing_q = std.mem.trim(u8, input[after_delim_pos..], &std.ascii.whitespace);
-                if (trailing_q.len > 0) {
-                    self.executeCommand(trailing_q) catch {};
-                }
-
-                // Return empty string to signal we handled it (caller will free and return)
-                return self.allocator.dupe(u8, "") catch null;
-            }
+        // Restore original target_fd
+        if (saved_fd >= 0) {
+            _ = std.c.dup2(saved_fd, target_fd);
+            _ = std.c.close(saved_fd);
         } else {
-            // Unquoted heredoc: allow expansion via herestring with double quotes
-            // Also include any trailing content after the delimiter line (e.g., closing braces, more commands)
-            const trailing = std.mem.trim(u8, input[after_delim_pos..], &std.ascii.whitespace);
-            if (trailing.len > 0) {
-                const result = std.fmt.allocPrint(self.allocator, "{s} <<< \"{s}\"\n{s}", .{
-                    cmd_part, heredoc_content, trailing,
-                }) catch return null;
-                return result;
-            }
-            const result = std.fmt.allocPrint(self.allocator, "{s} <<< \"{s}\"", .{
-                cmd_part, heredoc_content,
-            }) catch return null;
-            return result;
+            _ = std.c.close(target_fd);
         }
+
+        // Execute any trailing commands after the delimiter line
+        const trailing = std.mem.trim(u8, input[after_delim_pos..], &std.ascii.whitespace);
+        if (trailing.len > 0) {
+            self.executeCommand(trailing) catch {};
+        }
+
+        // Return empty string to signal we handled it (caller will free and return)
+        return self.allocator.dupe(u8, "") catch null;
     }
 
     /// Execute a let or mut variable binding.
