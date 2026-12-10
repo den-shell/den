@@ -2041,55 +2041,44 @@ pub const Shell = struct {
                             // In double quotes, process backslash escape sequences:
                             // \\ -> \, \" -> ", \$ -> $, \` -> `, \newline -> (removed)
                             // Other \X sequences preserve the backslash literally.
-                            var dq_escape_buf: [4096]u8 = undefined;
-                            const stripped_final = if (was_double_quoted) blk: {
-                                var oi: usize = 0;
+                            var dq_escaped_owned: ?[]u8 = null;
+                            defer if (dq_escaped_owned) |buf| self.allocator.free(buf);
+                            const stripped_final = if (was_double_quoted and std.mem.indexOfScalar(u8, stripped, '\\') != null) blk: {
+                                var out = try std.ArrayListUnmanaged(u8).initCapacity(self.allocator, stripped.len);
+                                errdefer out.deinit(self.allocator);
                                 var si: usize = 0;
                                 while (si < stripped.len) : (si += 1) {
                                     if (stripped[si] == '\\' and si + 1 < stripped.len) {
                                         const nc = stripped[si + 1];
                                         if (nc == '\\' or nc == '"' or nc == '$' or nc == '`') {
-                                            if (oi < dq_escape_buf.len) {
-                                                dq_escape_buf[oi] = nc;
-                                                oi += 1;
-                                            }
+                                            try out.append(self.allocator, nc);
                                             si += 1; // skip the next char (consumed)
                                         } else if (nc == '\n') {
                                             si += 1; // skip both backslash and newline
                                         } else {
                                             // Preserve the backslash literally
-                                            if (oi + 1 < dq_escape_buf.len) {
-                                                dq_escape_buf[oi] = '\\';
-                                                oi += 1;
-                                                dq_escape_buf[oi] = nc;
-                                                oi += 1;
-                                            }
+                                            try out.append(self.allocator, '\\');
+                                            try out.append(self.allocator, nc);
                                             si += 1;
                                         }
                                     } else {
-                                        if (oi < dq_escape_buf.len) {
-                                            dq_escape_buf[oi] = stripped[si];
-                                            oi += 1;
-                                        }
+                                        try out.append(self.allocator, stripped[si]);
                                     }
                                 }
-                                break :blk dq_escape_buf[0..oi];
+                                dq_escaped_owned = try out.toOwnedSlice(self.allocator);
+                                break :blk dq_escaped_owned.?;
                             } else stripped;
                             // Tilde expansion for unquoted values (bash: x=~ sets x to home dir)
-                            var tilde_buf: [4096]u8 = undefined;
+                            var tilde_owned: ?[]u8 = null;
+                            defer if (tilde_owned) |buf| self.allocator.free(buf);
                             const value_to_use = if (!was_quoted and stripped_final.len > 0 and stripped_final[0] == '~') blk: {
                                 const home = self.environment.get("HOME") orelse break :blk stripped_final;
                                 // ~ alone or ~/path
                                 if (stripped_final.len == 1) {
                                     break :blk home;
                                 } else if (stripped_final[1] == '/') {
-                                    const total = home.len + stripped_final.len - 1;
-                                    if (total <= tilde_buf.len) {
-                                        @memcpy(tilde_buf[0..home.len], home);
-                                        @memcpy(tilde_buf[home.len..total], stripped_final[1..]);
-                                        break :blk tilde_buf[0..total];
-                                    }
-                                    break :blk stripped_final;
+                                    tilde_owned = try std.fmt.allocPrint(self.allocator, "{s}{s}", .{ home, stripped_final[1..] });
+                                    break :blk tilde_owned.?;
                                 } else {
                                     break :blk stripped_final;
                                 }

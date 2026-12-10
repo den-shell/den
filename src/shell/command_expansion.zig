@@ -462,7 +462,6 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
                             try expanded_args.append(self.allocator, duped);
                         }
                     }
-                    self.allocator.free(arg);
                     continue;
                 }
             }
@@ -477,8 +476,8 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
                     defer expander.skip_tilde = false;
                     break :blk try expander.expand(arg);
                 };
+                errdefer self.allocator.free(var_expanded);
                 try expanded_args.append(self.allocator, var_expanded);
-                self.allocator.free(arg);
                 continue;
             }
 
@@ -494,16 +493,18 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
                 if (arg_was_quoted) .double_pre_escaped else .none,
                 &expanded_args,
             );
-            self.allocator.free(arg);
         }
 
-        // Replace args with expanded version
+        // Replace args with expanded version only after every argument succeeded,
+        // so an error mid-loop never leaves freed pointers inside `cmd.args`.
+        const new_args = try expanded_args.toOwnedSlice(self.allocator);
+        for (cmd.args) |old_arg| self.allocator.free(old_arg);
         self.allocator.free(cmd.args);
         if (cmd.quoted_args) |qa| {
             self.allocator.free(qa);
             cmd.quoted_args = null;
         }
-        cmd.args = try expanded_args.toOwnedSlice(self.allocator);
+        cmd.args = new_args;
 
         // Expand redirection targets (variables only, no globs)
         for (cmd.redirections, 0..) |*redir, i| {
@@ -514,24 +515,18 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
                 if (std.mem.indexOf(u8, redir.target, "\\$") != null) {
                     // Replace \$ with $ (literal) — no variable expansion
                     const target = redir.target;
-                    var buf: [4096]u8 = undefined;
-                    var buf_len: usize = 0;
+                    var out = try std.ArrayListUnmanaged(u8).initCapacity(self.allocator, target.len);
+                    errdefer out.deinit(self.allocator);
                     var j: usize = 0;
                     while (j < target.len) : (j += 1) {
                         if (j + 1 < target.len and target[j] == '\\' and target[j + 1] == '$') {
-                            if (buf_len < buf.len) {
-                                buf[buf_len] = '$';
-                                buf_len += 1;
-                            }
+                            try out.append(self.allocator, '$');
                             j += 1; // skip the $
                         } else {
-                            if (buf_len < buf.len) {
-                                buf[buf_len] = target[j];
-                                buf_len += 1;
-                            }
+                            try out.append(self.allocator, target[j]);
                         }
                     }
-                    const literal = try self.allocator.dupe(u8, buf[0..buf_len]);
+                    const literal = try out.toOwnedSlice(self.allocator);
                     self.allocator.free(cmd.redirections[i].target);
                     cmd.redirections[i].target = literal;
                     continue;
@@ -549,8 +544,11 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
 /// Strip backslash escapes before glob metacharacters (*, ?, [)
 /// These are added by the tokenizer for quoted glob chars to prevent expansion
 pub fn stripGlobEscapes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var len: usize = 0;
+    if (std.mem.indexOfScalar(u8, input, '\\') == null) {
+        return allocator.dupe(u8, input);
+    }
+    var out = try std.ArrayListUnmanaged(u8).initCapacity(allocator, input.len);
+    errdefer out.deinit(allocator);
     var i: usize = 0;
     while (i < input.len) : (i += 1) {
         if (input[i] == '\\' and i + 1 < input.len and
@@ -558,18 +556,12 @@ pub fn stripGlobEscapes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         {
             // Skip the backslash, keep the metacharacter as literal
             i += 1;
-            if (len < buf.len) {
-                buf[len] = input[i];
-                len += 1;
-            }
+            try out.append(allocator, input[i]);
         } else {
-            if (len < buf.len) {
-                buf[len] = input[i];
-                len += 1;
-            }
+            try out.append(allocator, input[i]);
         }
     }
-    return allocator.dupe(u8, buf[0..len]);
+    return out.toOwnedSlice(allocator);
 }
 
 /// Expand aliases in a command chain with circular reference detection
@@ -641,30 +633,113 @@ pub fn expandAliases(self: *Shell, chain: *types.CommandChain) !void {
                 if (first_space) |pos| {
                     const extra_args_str = std.mem.trim(u8, trimmed[pos + 1 ..], &std.ascii.whitespace);
                     if (extra_args_str.len > 0) {
-                        // Split extra args by spaces (simple split for now)
-                        var extra_count: usize = 0;
-                        var count_iter = std.mem.splitScalar(u8, extra_args_str, ' ');
-                        while (count_iter.next()) |part| {
-                            if (part.len > 0) extra_count += 1;
+                        var extra_list: std.ArrayListUnmanaged([]const u8) = .empty;
+                        var extra_quoted: std.ArrayListUnmanaged(bool) = .empty;
+                        errdefer {
+                            for (extra_list.items) |a| self.allocator.free(a);
+                            extra_list.deinit(self.allocator);
+                            extra_quoted.deinit(self.allocator);
                         }
 
-                        if (extra_count > 0) {
-                            const new_args = try self.allocator.alloc([]const u8, extra_count + cmd.args.len);
-                            errdefer self.allocator.free(new_args);
-                            var idx: usize = 0;
-                            errdefer for (new_args[0..idx]) |a| self.allocator.free(a);
-                            var split_iter = std.mem.splitScalar(u8, extra_args_str, ' ');
-                            while (split_iter.next()) |part| {
-                                if (part.len > 0) {
-                                    new_args[idx] = try self.allocator.dupe(u8, part);
-                                    idx += 1;
+                        // Quote-aware split of alias extra arguments
+                        var cur: std.ArrayListUnmanaged(u8) = .empty;
+                        defer cur.deinit(self.allocator);
+                        var in_single = false;
+                        var in_double = false;
+                        var saw_quote = false;
+                        var has_word = false;
+                        var si: usize = 0;
+                        while (si < extra_args_str.len) : (si += 1) {
+                            const ch = extra_args_str[si];
+                            if (in_single) {
+                                if (ch == '\'') {
+                                    in_single = false;
+                                } else {
+                                    try cur.append(self.allocator, ch);
                                 }
+                            } else if (in_double) {
+                                if (ch == '"') {
+                                    in_double = false;
+                                } else if (ch == '\\' and si + 1 < extra_args_str.len) {
+                                    const nc = extra_args_str[si + 1];
+                                    if (nc == '"' or nc == '\\' or nc == '$' or nc == '`') {
+                                        try cur.append(self.allocator, nc);
+                                        si += 1;
+                                    } else {
+                                        try cur.append(self.allocator, ch);
+                                    }
+                                } else {
+                                    try cur.append(self.allocator, ch);
+                                }
+                            } else if (ch == '\'') {
+                                in_single = true;
+                                saw_quote = true;
+                                has_word = true;
+                            } else if (ch == '"') {
+                                in_double = true;
+                                saw_quote = true;
+                                has_word = true;
+                            } else if (ch == '\\' and si + 1 < extra_args_str.len) {
+                                si += 1;
+                                try cur.append(self.allocator, extra_args_str[si]);
+                                saw_quote = true;
+                                has_word = true;
+                            } else if (ch == ' ' or ch == '\t') {
+                                if (has_word) {
+                                    const w = try cur.toOwnedSlice(self.allocator);
+                                    errdefer self.allocator.free(w);
+                                    try extra_list.append(self.allocator, w);
+                                    try extra_quoted.append(self.allocator, saw_quote);
+                                    saw_quote = false;
+                                    has_word = false;
+                                }
+                            } else {
+                                try cur.append(self.allocator, ch);
+                                has_word = true;
                             }
-                            // Copy existing args after the alias args
-                            @memcpy(new_args[idx..], cmd.args);
-                            // Free old args array (but not individual strings - they're moved)
+                        }
+                        if (has_word) {
+                            const w = try cur.toOwnedSlice(self.allocator);
+                            errdefer self.allocator.free(w);
+                            try extra_list.append(self.allocator, w);
+                            try extra_quoted.append(self.allocator, saw_quote);
+                        }
+
+                        const extra_count = extra_list.items.len;
+                        if (extra_count > 0) {
+                            const total_len = extra_count + cmd.args.len;
+                            const new_args = try self.allocator.alloc([]const u8, total_len);
+                            errdefer self.allocator.free(new_args);
+
+                            const new_quoted = if (cmd.quoted_args != null or std.mem.indexOfScalar(bool, extra_quoted.items, true) != null) blk: {
+                                const qa = try self.allocator.alloc(bool, total_len);
+                                @memcpy(qa[0..extra_count], extra_quoted.items);
+                                if (cmd.quoted_args) |old_qa| {
+                                    const copy_len = @min(old_qa.len, cmd.args.len);
+                                    @memcpy(qa[extra_count .. extra_count + copy_len], old_qa[0..copy_len]);
+                                    if (copy_len < cmd.args.len) {
+                                        @memset(qa[extra_count + copy_len ..], false);
+                                    }
+                                } else {
+                                    @memset(qa[extra_count..], false);
+                                }
+                                break :blk qa;
+                            } else null;
+                            errdefer if (new_quoted) |qa| self.allocator.free(qa);
+
+                            @memcpy(new_args[0..extra_count], extra_list.items);
+                            @memcpy(new_args[extra_count..], cmd.args);
+                            // Ownership of extra_list elements moved to new_args
+                            extra_list.deinit(self.allocator);
+                            extra_quoted.deinit(self.allocator);
+
                             self.allocator.free(cmd.args);
                             cmd.args = new_args;
+                            if (cmd.quoted_args) |old_qa| self.allocator.free(old_qa);
+                            cmd.quoted_args = new_quoted;
+                        } else {
+                            extra_list.deinit(self.allocator);
+                            extra_quoted.deinit(self.allocator);
                         }
                     }
                 }
