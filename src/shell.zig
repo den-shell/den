@@ -1417,143 +1417,43 @@ pub const Shell = struct {
         }
 
         // Check for arithmetic command: (( expression ))
+        // Delegate directly to the canonical `utils/arithmetic.zig` evaluator
+        // with local_vars, arrays, and positional_params wired up (eliminating
+        // duplicate ad-hoc parsing, unchecked overflows, and missing local_vars).
         if (fn_trimmed.len > 4 and std.mem.startsWith(u8, fn_trimmed, "((") and std.mem.endsWith(u8, fn_trimmed, "))")) {
             const expr = std.mem.trim(u8, fn_trimmed[2 .. fn_trimmed.len - 2], &std.ascii.whitespace);
             if (expr.len > 0) {
-                // Handle post-increment: (( x++ ))
-                if (std.mem.endsWith(u8, expr, "++")) {
-                    const var_name = std.mem.trim(u8, expr[0 .. expr.len - 2], &std.ascii.whitespace);
-                    if (isValidVarName(var_name)) {
-                        const current = shell_mod.getVariableValue(self, var_name) orelse "0";
-                        const num = std.fmt.parseInt(i64, current, 10) catch 0;
-                        var buf: [32]u8 = undefined;
-                        const new_val = std.fmt.bufPrint(&buf, "{d}", .{num + 1}) catch "0";
-                        shell_mod.setArithVariable(self, var_name, new_val);
-                        self.last_exit_code = if (num != 0) @as(i32, 0) else @as(i32, 1);
-                        return;
+                var arith = @import("utils/arithmetic.zig").Arithmetic.initWithVariables(self.allocator, &self.environment);
+                arith.arrays = &self.arrays;
+                var pos_buf: [64][]const u8 = undefined;
+                var pos_count: usize = 0;
+                if (self.function_manager.currentFrame()) |frame| {
+                    arith.local_vars = &frame.local_vars;
+                    for (frame.positional_params[0..frame.positional_params_count]) |maybe_p| {
+                        if (maybe_p) |p| {
+                            pos_buf[pos_count] = p;
+                            pos_count += 1;
+                        }
                     }
-                }
-                // Handle post-decrement: (( x-- ))
-                else if (std.mem.endsWith(u8, expr, "--")) {
-                    const var_name = std.mem.trim(u8, expr[0 .. expr.len - 2], &std.ascii.whitespace);
-                    if (isValidVarName(var_name)) {
-                        const current = shell_mod.getVariableValue(self, var_name) orelse "0";
-                        const num = std.fmt.parseInt(i64, current, 10) catch 0;
-                        var buf: [32]u8 = undefined;
-                        const new_val = std.fmt.bufPrint(&buf, "{d}", .{num - 1}) catch "0";
-                        shell_mod.setArithVariable(self, var_name, new_val);
-                        self.last_exit_code = if (num != 0) @as(i32, 0) else @as(i32, 1);
-                        return;
-                    }
-                }
-                // Handle pre-increment: (( ++x ))
-                if (std.mem.startsWith(u8, expr, "++")) {
-                    const var_name = std.mem.trim(u8, expr[2..], &std.ascii.whitespace);
-                    if (isValidVarName(var_name)) {
-                        const current = shell_mod.getVariableValue(self, var_name) orelse "0";
-                        const num = std.fmt.parseInt(i64, current, 10) catch 0;
-                        const new_num = num + 1;
-                        var buf: [32]u8 = undefined;
-                        const new_val = std.fmt.bufPrint(&buf, "{d}", .{new_num}) catch "0";
-                        shell_mod.setArithVariable(self, var_name, new_val);
-                        self.last_exit_code = if (new_num != 0) @as(i32, 0) else @as(i32, 1);
-                        return;
-                    }
-                }
-                // Handle pre-decrement: (( --x ))
-                else if (std.mem.startsWith(u8, expr, "--")) {
-                    const var_name = std.mem.trim(u8, expr[2..], &std.ascii.whitespace);
-                    if (isValidVarName(var_name)) {
-                        const current = shell_mod.getVariableValue(self, var_name) orelse "0";
-                        const num = std.fmt.parseInt(i64, current, 10) catch 0;
-                        const new_num = num - 1;
-                        var buf: [32]u8 = undefined;
-                        const new_val = std.fmt.bufPrint(&buf, "{d}", .{new_num}) catch "0";
-                        shell_mod.setArithVariable(self, var_name, new_val);
-                        self.last_exit_code = if (new_num != 0) @as(i32, 0) else @as(i32, 1);
-                        return;
-                    }
-                }
-                // Handle compound assignment operators: (( x += expr )), (( x -= expr )), etc.
-                // "**=" must precede "*=" so the longer power-assign operator matches
-                // first — otherwise indexOf("*=") would split on the second '*'.
-                const compound_ops = [_][]const u8{ "**=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^=" };
-                var handled_compound = false;
-                inline for (compound_ops) |cop| {
-                    if (!handled_compound) {
-                        if (std.mem.indexOf(u8, expr, cop)) |op_idx| {
-                            const var_name_c = std.mem.trim(u8, expr[0..op_idx], &std.ascii.whitespace);
-                            const value_expr_c = std.mem.trim(u8, expr[op_idx + cop.len ..], &std.ascii.whitespace);
-                            if (var_name_c.len > 0 and value_expr_c.len > 0) {
-                                // Get current value
-                                const current = shell_mod.getVariableValue(self, var_name_c) orelse "0";
-                                const cur_val = std.fmt.parseInt(i64, current, 10) catch 0;
-                                // Evaluate right side
-                                var arith_c = @import("utils/arithmetic.zig").Arithmetic.initWithVariables(self.allocator, &self.environment);
-                                arith_c.arrays = &self.arrays;
-                                const rhs = arith_c.eval(value_expr_c) catch 0;
-                                // Apply operator
-                                const new_val_i: i64 = if (std.mem.eql(u8, cop, "**="))
-                                    (std.math.powi(i64, cur_val, rhs) catch 0)
-                                else if (std.mem.eql(u8, cop, "+="))
-                                    cur_val +| rhs
-                                else if (std.mem.eql(u8, cop, "-="))
-                                    cur_val -| rhs
-                                else if (std.mem.eql(u8, cop, "*="))
-                                    cur_val *| rhs
-                                else if (std.mem.eql(u8, cop, "/="))
-                                    if (rhs != 0) @divTrunc(cur_val, rhs) else 0
-                                else if (std.mem.eql(u8, cop, "%="))
-                                    if (rhs != 0) @rem(cur_val, rhs) else 0
-                                else if (std.mem.eql(u8, cop, "&="))
-                                    cur_val & rhs
-                                else if (std.mem.eql(u8, cop, "|="))
-                                    cur_val | rhs
-                                else if (std.mem.eql(u8, cop, "^="))
-                                    cur_val ^ rhs
-                                else if (std.mem.eql(u8, cop, "<<="))
-                                    std.math.shl(i64, cur_val, @as(u6, @intCast(@min(@max(rhs, 0), 63))))
-                                else if (std.mem.eql(u8, cop, ">>="))
-                                    std.math.shr(i64, cur_val, @as(u6, @intCast(@min(@max(rhs, 0), 63))))
-                                else
-                                    cur_val;
-                                var buf_c: [32]u8 = undefined;
-                                const val_str_c = std.fmt.bufPrint(&buf_c, "{d}", .{new_val_i}) catch "0";
-                                shell_mod.setArithVariable(self, var_name_c, val_str_c);
-                                self.last_exit_code = 0;
-                                handled_compound = true;
-                            }
+                } else {
+                    for (self.positional_params[0..self.positional_params_count]) |maybe_p| {
+                        if (maybe_p) |p| {
+                            pos_buf[pos_count] = p;
+                            pos_count += 1;
                         }
                     }
                 }
-                if (handled_compound) return;
-
-                // Handle assignment: (( x = expr ))
-                if (std.mem.indexOf(u8, expr, "=")) |eq_idx| {
-                    // Make sure it's not == or != or <= or >=
-                    const is_comparison = (eq_idx > 0 and (expr[eq_idx - 1] == '!' or expr[eq_idx - 1] == '<' or expr[eq_idx - 1] == '>' or expr[eq_idx - 1] == '+' or expr[eq_idx - 1] == '-' or expr[eq_idx - 1] == '*' or expr[eq_idx - 1] == '/' or expr[eq_idx - 1] == '%' or expr[eq_idx - 1] == '&' or expr[eq_idx - 1] == '|' or expr[eq_idx - 1] == '^')) or
-                        (eq_idx + 1 < expr.len and expr[eq_idx + 1] == '=');
-                    if (!is_comparison) {
-                        const var_name = std.mem.trim(u8, expr[0..eq_idx], &std.ascii.whitespace);
-                        const value_expr = std.mem.trim(u8, expr[eq_idx + 1 ..], &std.ascii.whitespace);
-                        // Evaluate the right side
-                        var arith = @import("utils/arithmetic.zig").Arithmetic.initWithVariables(self.allocator, &self.environment);
-                        arith.arrays = &self.arrays;
-                        const result = arith.eval(value_expr) catch 0;
-                        var buf: [32]u8 = undefined;
-                        const val_str = std.fmt.bufPrint(&buf, "{d}", .{result}) catch "0";
-                        shell_mod.setArithVariable(self, var_name, val_str);
-                        self.last_exit_code = 0;
-                        return;
-                    }
-                }
-                // Non-assignment: evaluate and set exit code based on result
-                var arith = @import("utils/arithmetic.zig").Arithmetic.initWithVariables(self.allocator, &self.environment);
-                arith.arrays = &self.arrays;
-                const result = arith.eval(expr) catch 0;
+                arith.positional_params = pos_buf[0..pos_count];
+                const result = arith.eval(expr) catch |err| {
+                    IO.eprint("den: arithmetic error: {}\n", .{err}) catch {};
+                    self.last_exit_code = 1;
+                    return;
+                };
                 self.last_exit_code = if (result != 0) @as(i32, 0) else @as(i32, 1);
                 return;
             }
+            self.last_exit_code = 1;
+            return;
         }
 
         // Handle (( expr )) followed by && or || by evaluating and reconstructing

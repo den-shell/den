@@ -198,6 +198,10 @@ pub const Arithmetic = struct {
         };
 
         const result = try parser.parseExpression();
+        parser.skipWhitespace();
+        if (parser.pos < parser.input.len) {
+            return error.UnexpectedToken;
+        }
 
         // Cache the result if no variables
         if (!has_variables) {
@@ -237,14 +241,18 @@ const ArithmeticError = error{
     DivisionByZero,
     NegativeExponent,
     UnexpectedEnd,
+    UnexpectedToken,
     MissingClosingParen,
     MissingColonInTernary,
     InvalidNumber,
     InvalidVariable,
     IntegerOverflow,
+    RecursionLimitExceeded,
 };
 
 const Parser = struct {
+    const MAX_DEPTH: u32 = 256;
+
     input: []const u8,
     pos: usize,
     allocator: std.mem.Allocator,
@@ -252,9 +260,15 @@ const Parser = struct {
     local_vars: ?*std.StringHashMap([]const u8) = null,
     arrays: ?*std.StringHashMap(types.IndexedArray) = null,
     positional_params: []const []const u8 = &.{},
+    eval_enabled: bool = true,
+    depth: u32 = 0,
 
     // Entry point - lowest precedence (assignment and compound assignment)
     fn parseExpression(self: *Parser) ArithmeticError!i64 {
+        if (self.depth >= MAX_DEPTH) return error.RecursionLimitExceeded;
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipWhitespace();
         // Check for assignment or compound assignment: identifier OP= expr
         const save_pos = self.pos;
@@ -333,6 +347,7 @@ const Parser = struct {
             if (compound_op != .none) {
                 self.pos = op_pos + op_len;
                 const rhs = try self.parseExpression();
+                if (!self.eval_enabled) return 0;
                 if (compound_op == .assign) {
                     self.storeVariable(var_name, rhs);
                     return rhs;
@@ -380,8 +395,9 @@ const Parser = struct {
         if (self.pos < self.input.len and self.input[self.pos] == '?') {
             self.pos += 1;
 
+            const saved_eval = self.eval_enabled;
             if (condition != 0) {
-                // Condition is true: evaluate true branch, discard false branch
+                // Condition is true: evaluate true branch, skip evaluating false branch
                 const true_val = try self.parseTernary();
 
                 self.skipWhitespace();
@@ -389,18 +405,24 @@ const Parser = struct {
                     return error.MissingColonInTernary;
                 }
                 self.pos += 1;
-                _ = try self.parseTernary(); // consume false branch but discard
+                self.eval_enabled = false;
+                defer self.eval_enabled = saved_eval;
+                _ = try self.parseTernary();
                 return true_val;
             } else {
-                // Condition is false: discard true branch, evaluate false branch
-                _ = try self.parseTernary(); // consume true branch but discard
+                // Condition is false: skip evaluating true branch, evaluate false branch
+                {
+                    self.eval_enabled = false;
+                    defer self.eval_enabled = saved_eval;
+                    _ = try self.parseTernary();
+                }
 
                 self.skipWhitespace();
                 if (self.pos >= self.input.len or self.input[self.pos] != ':') {
                     return error.MissingColonInTernary;
                 }
                 self.pos += 1;
-                return try self.parseTernary(); // evaluate false branch
+                return try self.parseTernary();
             }
         }
 
@@ -418,10 +440,13 @@ const Parser = struct {
                 self.input[self.pos + 1] == '|')
             {
                 self.pos += 2;
-                if (left != 0) {
-                    // Short circuit: still parse right side to advance position, but result is 1
+                if (left != 0 or !self.eval_enabled) {
+                    // Short circuit: parse right side syntactically without side effects or errors
+                    const saved_eval = self.eval_enabled;
+                    self.eval_enabled = false;
+                    defer self.eval_enabled = saved_eval;
                     _ = try self.parseLogicalAnd();
-                    left = 1;
+                    if (saved_eval) left = 1;
                 } else {
                     const right = try self.parseLogicalAnd();
                     left = if (right != 0) @as(i64, 1) else @as(i64, 0);
@@ -445,10 +470,13 @@ const Parser = struct {
                 self.input[self.pos + 1] == '&')
             {
                 self.pos += 2;
-                if (left == 0) {
-                    // Short circuit: still parse right side to advance position, but result is 0
+                if (left == 0 or !self.eval_enabled) {
+                    // Short circuit: parse right side syntactically without side effects or errors
+                    const saved_eval = self.eval_enabled;
+                    self.eval_enabled = false;
+                    defer self.eval_enabled = saved_eval;
                     _ = try self.parseBitwiseOr();
-                    // left stays 0
+                    left = 0;
                 } else {
                     const right = try self.parseBitwiseOr();
                     left = if (right != 0) @as(i64, 1) else @as(i64, 0);
@@ -640,6 +668,10 @@ const Parser = struct {
                 if (self.pos + 1 < self.input.len and self.input[self.pos + 1] == op) break;
                 self.pos += 1;
                 const right = try self.parseMulDiv();
+                if (!self.eval_enabled) {
+                    left = 0;
+                    continue;
+                }
                 if (op == '+') {
                     left = try checkedAdd(left, right);
                 } else {
@@ -669,12 +701,20 @@ const Parser = struct {
                 }
                 self.pos += 1;
                 const right = try self.parsePower();
+                if (!self.eval_enabled) {
+                    left = 0;
+                    continue;
+                }
                 left = try checkedMul(left, right);
             } else if (op == '/') {
                 // Don't consume /= (compound assignment)
                 if (self.pos + 1 < self.input.len and self.input[self.pos + 1] == '=') break;
                 self.pos += 1;
                 const right = try self.parsePower();
+                if (!self.eval_enabled) {
+                    left = 0;
+                    continue;
+                }
                 if (right == 0) return error.DivisionByZero;
                 // Division can overflow in the case of MIN_INT / -1
                 if (left == std.math.minInt(i64) and right == -1) {
@@ -686,10 +726,17 @@ const Parser = struct {
                 if (self.pos + 1 < self.input.len and self.input[self.pos + 1] == '=') break;
                 self.pos += 1;
                 const right = try self.parsePower();
+                if (!self.eval_enabled) {
+                    left = 0;
+                    continue;
+                }
                 if (right == 0) return error.DivisionByZero;
-                // MIN_INT % -1 overflows (same as MIN_INT / -1)
-                if (left == std.math.minInt(i64) and right == -1) return 0;
-                left = @rem(left, right);
+                // MIN_INT % -1 is 0; continue parsing any trailing * / % ops.
+                if (left == std.math.minInt(i64) and right == -1) {
+                    left = 0;
+                } else {
+                    left = @rem(left, right);
+                }
             } else {
                 break;
             }
@@ -711,6 +758,7 @@ const Parser = struct {
             {
                 self.pos += 2;
                 const right = try self.parsePower(); // recurse for right-associativity
+                if (!self.eval_enabled) return 0;
                 return try self.power(left, right);
             }
         }
@@ -742,8 +790,10 @@ const Parser = struct {
         "PATH", "IFS", "HOME", "SHELL", "ENV", "BASH_ENV", "LD_PRELOAD", "LD_LIBRARY_PATH",
     };
 
-    // Store a value into a variable
+    // Store a value into a variable (updating local_vars if the variable is
+    // declared local in the current function frame, and avoiding OOM leaks/UB).
     fn storeVariable(self: *Parser, var_name: []const u8, value: i64) void {
+        if (!self.eval_enabled) return;
         // Reject writes to sensitive environment variables to prevent
         // arithmetic expressions from modifying security-critical state.
         for (sensitive_vars) |sensitive| {
@@ -752,22 +802,44 @@ const Parser = struct {
                 return;
             }
         }
-        if (self.variables) |vars| {
-            var buf: [32]u8 = undefined;
-            const val_str = std.fmt.bufPrint(&buf, "{d}", .{value}) catch return;
-            const duped_val = self.allocator.dupe(u8, val_str) catch return;
-            const gop = vars.getOrPut(var_name) catch return;
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-            } else {
-                gop.key_ptr.* = self.allocator.dupe(u8, var_name) catch return;
+
+        var buf: [32]u8 = undefined;
+        const val_str = std.fmt.bufPrint(&buf, "{d}", .{value}) catch return;
+
+        // If `var_name` exists in the active function's `local_vars`, update it there!
+        if (self.local_vars) |locals| {
+            if (locals.getPtr(var_name)) |existing_val| {
+                const duped_val = self.allocator.dupe(u8, val_str) catch return;
+                self.allocator.free(existing_val.*);
+                existing_val.* = duped_val;
+                return;
             }
-            gop.value_ptr.* = duped_val;
+        }
+
+        if (self.variables) |vars| {
+            const duped_val = self.allocator.dupe(u8, val_str) catch return;
+            if (vars.getPtr(var_name)) |existing_val| {
+                self.allocator.free(existing_val.*);
+                existing_val.* = duped_val;
+                return;
+            }
+            const duped_key = self.allocator.dupe(u8, var_name) catch {
+                self.allocator.free(duped_val);
+                return;
+            };
+            vars.put(duped_key, duped_val) catch {
+                self.allocator.free(duped_key);
+                self.allocator.free(duped_val);
+            };
         }
     }
 
     // Unary: + - ! ~ ++x --x
     fn parseUnary(self: *Parser) ArithmeticError!i64 {
+        if (self.depth >= MAX_DEPTH) return error.RecursionLimitExceeded;
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipWhitespace();
 
         if (self.pos < self.input.len) {
@@ -782,6 +854,7 @@ const Parser = struct {
                     self.pos += 1;
                 }
                 if (self.pos > save) {
+                    if (!self.eval_enabled) return 0;
                     const vname = self.input[save..self.pos];
                     const cur = self.getVariableValue(vname);
                     const new_val = checkedAdd(cur, 1) catch return error.IntegerOverflow;
@@ -799,6 +872,7 @@ const Parser = struct {
                     self.pos += 1;
                 }
                 if (self.pos > save) {
+                    if (!self.eval_enabled) return 0;
                     const vname = self.input[save..self.pos];
                     const cur = self.getVariableValue(vname);
                     const new_val = checkedSub(cur, 1) catch return error.IntegerOverflow;
@@ -810,6 +884,7 @@ const Parser = struct {
             if (ch == '-') {
                 self.pos += 1;
                 const value = try self.parseUnary();
+                if (!self.eval_enabled) return 0;
                 // Negating MIN_INT overflows since |MIN_INT| > MAX_INT
                 if (value == std.math.minInt(i64)) return error.IntegerOverflow;
                 return -value;
@@ -893,12 +968,14 @@ const Parser = struct {
         // Check for post-increment x++ / post-decrement x--
         if (self.pos + 1 < self.input.len and self.input[self.pos] == '+' and self.input[self.pos + 1] == '+') {
             self.pos += 2;
+            if (!self.eval_enabled) return 0;
             const cur = self.getVariableValue(var_name);
             self.storeVariable(var_name, checkedAdd(cur, 1) catch return error.IntegerOverflow);
             return cur; // post-increment returns old value
         }
         if (self.pos + 1 < self.input.len and self.input[self.pos] == '-' and self.input[self.pos + 1] == '-') {
             self.pos += 2;
+            if (!self.eval_enabled) return 0;
             const cur = self.getVariableValue(var_name);
             self.storeVariable(var_name, checkedSub(cur, 1) catch return error.IntegerOverflow);
             return cur; // post-decrement returns old value
@@ -983,11 +1060,14 @@ const Parser = struct {
                 if (bin_start == self.pos) return error.InvalidNumber;
                 return std.fmt.parseInt(i64, self.input[bin_start..self.pos], 2) catch error.InvalidNumber;
             } else if (std.ascii.isDigit(self.input[self.pos + 1])) {
-                // Octal
+                // Octal — reject invalid octal digits like 8 or 9 (e.g. 078)
                 self.pos += 1;
                 const oct_start = self.pos;
                 while (self.pos < self.input.len and self.input[self.pos] >= '0' and self.input[self.pos] <= '7') {
                     self.pos += 1;
+                }
+                if (self.pos < self.input.len and std.ascii.isDigit(self.input[self.pos])) {
+                    return error.InvalidNumber;
                 }
                 if (oct_start == self.pos) return error.InvalidNumber;
                 return std.fmt.parseInt(i64, self.input[oct_start..self.pos], 8) catch error.InvalidNumber;
@@ -1003,7 +1083,7 @@ const Parser = struct {
             return error.InvalidNumber;
         }
 
-        // Check for base#value syntax (e.g., 16#ff, 2#1010, 8#77)
+        // Check for base#value syntax (e.g., 16#ff, 2#1010, 64#A, 64#@, 64#_)
         if (self.pos < self.input.len and self.input[self.pos] == '#') {
             const base = std.fmt.parseInt(u8, self.input[start..self.pos], 10) catch return error.InvalidNumber;
             if (base < 2 or base > 64) return error.InvalidNumber;
@@ -1013,11 +1093,39 @@ const Parser = struct {
                 self.pos += 1;
             }
             if (val_start == self.pos) return error.InvalidNumber;
-            return std.fmt.parseInt(i64, self.input[val_start..self.pos], base) catch error.InvalidNumber;
+            return parseBashBase(self.input[val_start..self.pos], base);
         }
 
         const num_str = self.input[start..self.pos];
         return std.fmt.parseInt(i64, num_str, 10) catch error.InvalidNumber;
+    }
+
+    /// Parse a Bash `base#digits` literal supporting bases 2..64:
+    ///   '0'..'9' -> 0..9
+    ///   'a'..'z' -> 10..35
+    ///   'A'..'Z' -> 36..61 when base > 36, else 10..35 (case-insensitive for base <= 36)
+    ///   '@' -> 62, '_' -> 63
+    fn parseBashBase(digits: []const u8, base: u8) ArithmeticError!i64 {
+        var acc: i64 = 0;
+        const base64: i64 = base;
+        for (digits) |c| {
+            const digit: u8 = if (c >= '0' and c <= '9')
+                c - '0'
+            else if (c >= 'a' and c <= 'z')
+                10 + (c - 'a')
+            else if (c >= 'A' and c <= 'Z')
+                (if (base > 36) 36 + (c - 'A') else 10 + (c - 'A'))
+            else if (c == '@')
+                62
+            else if (c == '_')
+                63
+            else
+                return error.InvalidNumber;
+
+            if (digit >= base) return error.InvalidNumber;
+            acc = checkedAdd(try checkedMul(acc, base64), @as(i64, digit)) catch return error.IntegerOverflow;
+        }
+        return acc;
     }
 
     fn skipWhitespace(self: *Parser) void {
@@ -1452,4 +1560,66 @@ test "ExpressionCache clear" {
     cache.clear();
     try std.testing.expectEqual(@as(usize, 0), cache.count());
     try std.testing.expectEqual(@as(?i64, null), cache.get("a"));
+}
+
+test "arithmetic short-circuiting skips division by zero and side effects" {
+    const allocator = std.testing.allocator;
+    var vars = std.StringHashMap([]const u8).init(allocator);
+    defer {
+        var it = vars.iterator();
+        while (it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            allocator.free(e.value_ptr.*);
+        }
+        vars.deinit();
+    }
+    try vars.put(try allocator.dupe(u8, "x"), try allocator.dupe(u8, "0"));
+
+    var arith = Arithmetic.initWithVariables(allocator, &vars);
+    try std.testing.expectEqual(@as(i64, 0), try arith.eval("0 && (1 / 0)"));
+    try std.testing.expectEqual(@as(i64, 1), try arith.eval("1 || (1 / 0)"));
+    try std.testing.expectEqual(@as(i64, 42), try arith.eval("1 ? 42 : (1 / 0)"));
+    try std.testing.expectEqual(@as(i64, 7), try arith.eval("0 ? (1 / 0) : 7"));
+    try std.testing.expectEqual(@as(i64, 0), try arith.eval("0 && ++x"));
+    try std.testing.expectEqualStrings("0", vars.get("x").?);
+}
+
+test "arithmetic storeVariable updates local_vars when present" {
+    const allocator = std.testing.allocator;
+    var globals = std.StringHashMap([]const u8).init(allocator);
+    defer globals.deinit();
+    var locals = std.StringHashMap([]const u8).init(allocator);
+    defer {
+        var it = locals.iterator();
+        while (it.next()) |e| {
+            allocator.free(e.key_ptr.*);
+            allocator.free(e.value_ptr.*);
+        }
+        locals.deinit();
+    }
+    try locals.put(try allocator.dupe(u8, "i"), try allocator.dupe(u8, "0"));
+
+    var arith = Arithmetic.initWithVariables(allocator, &globals);
+    arith.local_vars = &locals;
+    try std.testing.expectEqual(@as(i64, 0), try arith.eval("i++"));
+    try std.testing.expectEqualStrings("1", locals.get("i").?);
+    try std.testing.expect(globals.get("i") == null);
+}
+
+test "arithmetic rejects trailing garbage, invalid octal, deep nesting, and parses base 37-64" {
+    const allocator = std.testing.allocator;
+    var arith = Arithmetic.init(allocator);
+
+    try std.testing.expectError(error.UnexpectedToken, arith.eval("1 + 2 foo"));
+    try std.testing.expectError(error.InvalidNumber, arith.eval("078"));
+    try std.testing.expectEqual(@as(i64, 36), try arith.eval("64#A"));
+    try std.testing.expectEqual(@as(i64, 62), try arith.eval("64#@"));
+    try std.testing.expectEqual(@as(i64, 63), try arith.eval("64#_"));
+
+    // Deep nesting beyond MAX_DEPTH returns RecursionLimitExceeded cleanly
+    var deep: [601]u8 = undefined;
+    @memset(deep[0..300], '(');
+    deep[300] = '1';
+    @memset(deep[301..601], ')');
+    try std.testing.expectError(error.RecursionLimitExceeded, arith.eval(&deep));
 }
