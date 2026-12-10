@@ -768,12 +768,17 @@ pub fn builtinUmask(self: *Shell, cmd: *types.ParsedCommand) !void {
 
         _ = std.c.umask(new_mask);
     } else {
-        // Octal mode
+        // Octal mode — validate <= 0o777 before @intCast to mode_t (u16 on macOS)
         const new_mask = std.fmt.parseInt(u32, mask_str, 8) catch {
             try IO.eprint("den: umask: {s}: invalid octal number\n", .{mask_str});
             self.last_exit_code = 1;
             return;
         };
+        if (new_mask > 0o777) {
+            try IO.eprint("den: umask: {s}: octal number out of range (0000-0777)\n", .{mask_str});
+            self.last_exit_code = 1;
+            return;
+        }
         _ = std.c.umask(@intCast(new_mask));
     }
 

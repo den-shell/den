@@ -167,12 +167,23 @@ pub fn bookmark(ctx: *BuiltinContext, command: *types.ParsedCommand) !i32 {
         return 0;
     }
 
-    // No flag - cd to bookmark
+    // No flag - cd to bookmark (blocked in restricted mode, SEC-7)
+    if (ctx.shell) |s| {
+        if (s.option_restricted) {
+            try IO.eprint("den: bookmark: restricted\n", .{});
+            return 1;
+        }
+    }
+
     const name = first_arg;
 
     if (ctx.getNamedDir(name)) |path| {
         {
             var chdir_buf: [std.fs.max_path_bytes]u8 = undefined;
+            if (path.len >= chdir_buf.len) {
+                try IO.eprint("den: bookmark: {s}: path too long\n", .{path});
+                return 1;
+            }
             @memcpy(chdir_buf[0..path.len], path);
             chdir_buf[path.len] = 0;
             if (std.c.chdir(chdir_buf[0..path.len :0]) != 0) {

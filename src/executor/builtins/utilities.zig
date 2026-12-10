@@ -344,6 +344,10 @@ pub fn sleep(command: *types.ParsedCommand) !i32 {
             try IO.eprint("den: sleep: invalid time interval '{s}'\n", .{seconds_str});
             return 1;
         };
+        if (!std.math.isFinite(whole) or whole < 0.0 or whole > 1e9) {
+            try IO.eprint("den: sleep: invalid time interval '{s}'\n", .{seconds_str});
+            return 1;
+        }
         duration_ns = @intFromFloat(whole * std.time.ns_per_s);
     } else {
         // Integer format
@@ -351,10 +355,13 @@ pub fn sleep(command: *types.ParsedCommand) !i32 {
             try IO.eprint("den: sleep: invalid time interval '{s}'\n", .{seconds_str});
             return 1;
         };
-        duration_ns = seconds * std.time.ns_per_s;
+        duration_ns = std.math.mul(u64, seconds, std.time.ns_per_s) catch {
+            try IO.eprint("den: sleep: time interval out of range '{s}'\n", .{seconds_str});
+            return 1;
+        };
     }
 
-    std.time.sleep(duration_ns);
+    std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(duration_ns), .awake) catch {};
     return 0;
 }
 

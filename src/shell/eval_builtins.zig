@@ -137,11 +137,12 @@ pub fn builtinRead(self: *Shell, cmd: *types.ParsedCommand) !void {
     }
 
     // Read from stdin: handle -n (nchars) and -d (delimiter)
+    var saw_eof = false;
     const line = if (nchars) |n| blk: {
-        // Read exactly N characters
-        const buf = try self.allocator.alloc(u8, n);
-        var count: usize = 0;
-        while (count < n) {
+        // Grow lazily up to `n` bytes so `read -n 9999999999` never pre-allocates huge RAM
+        var dyn_buf: std.ArrayList(u8) = .empty;
+        defer dyn_buf.deinit(self.allocator);
+        while (dyn_buf.items.len < n) {
             var byte: [1]u8 = undefined;
             const bytes_read: isize = if (comptime builtin.os.tag == .windows) win_blk: {
                 const handle = @import("windows_compat").GetStdHandle(@import("windows_compat").STD_INPUT_HANDLE) orelse break :win_blk @as(isize, -1);
@@ -149,20 +150,22 @@ pub fn builtinRead(self: *Shell, cmd: *types.ParsedCommand) !void {
                 const ok = @import("windows_compat").ReadFile(handle, &byte, 1, &br, null);
                 break :win_blk if (ok != 0) @as(isize, @intCast(br)) else @as(isize, -1);
             } else std.c.read(std.posix.STDIN_FILENO, &byte, 1);
-            if (bytes_read <= 0) break;
-            buf[count] = byte[0];
-            count += 1;
+            if (bytes_read <= 0) {
+                saw_eof = true;
+                break;
+            }
+            try dyn_buf.append(self.allocator, byte[0]);
         }
-        if (count == 0) {
-            self.allocator.free(buf);
+        if (dyn_buf.items.len == 0 and n > 0) {
             break :blk @as(?[]u8, null);
         }
-        defer self.allocator.free(buf);
-        break :blk @as(?[]u8, try self.allocator.dupe(u8, buf[0..count]));
+        break :blk @as(?[]u8, try self.allocator.dupe(u8, dyn_buf.items));
     } else if (delimiter) |d| blk: {
-        // Read until delimiter character (dynamic buffer)
+        // Read until delimiter character (track delimiter vs EOF separately so
+        // empty delimited records like `printf '\0' | read -d '' x` succeed with exit 0)
         var dyn_buf: std.ArrayList(u8) = .empty;
         defer dyn_buf.deinit(self.allocator);
+        var got_delim = false;
         while (true) {
             var byte: [1]u8 = undefined;
             const bytes_read: isize = if (comptime builtin.os.tag == .windows) win_blk: {
@@ -171,18 +174,24 @@ pub fn builtinRead(self: *Shell, cmd: *types.ParsedCommand) !void {
                 const ok = @import("windows_compat").ReadFile(handle, &byte, 1, &br, null);
                 break :win_blk if (ok != 0) @as(isize, @intCast(br)) else @as(isize, -1);
             } else std.c.read(std.posix.STDIN_FILENO, &byte, 1);
-            if (bytes_read <= 0) break;
-            if (byte[0] == d) break;
-            dyn_buf.append(self.allocator, byte[0]) catch break;
+            if (bytes_read <= 0) {
+                saw_eof = true;
+                break;
+            }
+            if (byte[0] == d) {
+                got_delim = true;
+                break;
+            }
+            try dyn_buf.append(self.allocator, byte[0]);
         }
-        if (dyn_buf.items.len == 0) {
+        if (!got_delim and dyn_buf.items.len == 0) {
             break :blk @as(?[]u8, null);
         }
         break :blk @as(?[]u8, try self.allocator.dupe(u8, dyn_buf.items));
     } else try IO.readLine(self.allocator);
     if (line) |raw_value| {
         defer self.allocator.free(raw_value);
-        self.last_exit_code = 0;
+        self.last_exit_code = if (saw_eof) 1 else 0;
 
         // Process backslash escapes unless -r (raw mode) is set
         var proc_buf: std.ArrayList(u8) = .empty;
@@ -284,15 +293,13 @@ pub fn builtinRead(self: *Shell, cmd: *types.ParsedCommand) !void {
                 if (!is_ifs_ws) break;
                 strip_end -= 1;
             }
-            const value_copy = try self.allocator.dupe(u8, value[strip_start..strip_end]);
-            const gop = try self.environment.getOrPut(target);
-            if (gop.found_existing) {
-                self.allocator.free(gop.value_ptr.*);
-                gop.value_ptr.* = value_copy;
-            } else {
-                gop.key_ptr.* = try self.allocator.dupe(u8, target);
-                gop.value_ptr.* = value_copy;
-            }
+            self.setVariableValue(target, value[strip_start..strip_end]) catch |err| {
+                if (err == error.ReadonlyVariable) {
+                    self.last_exit_code = 1;
+                    return;
+                }
+                return err;
+            };
         } else {
             // Multiple variables: split by IFS
             var var_idx: usize = 0;
@@ -381,15 +388,13 @@ pub fn builtinRead(self: *Shell, cmd: *types.ParsedCommand) !void {
                     }
                 }
 
-                const val_copy = try self.allocator.dupe(u8, word_value);
-                const gop = try self.environment.getOrPut(varname);
-                if (gop.found_existing) {
-                    self.allocator.free(gop.value_ptr.*);
-                    gop.value_ptr.* = val_copy;
-                } else {
-                    gop.key_ptr.* = try self.allocator.dupe(u8, varname);
-                    gop.value_ptr.* = val_copy;
-                }
+                self.setVariableValue(varname, word_value) catch |err| {
+                    if (err == error.ReadonlyVariable) {
+                        self.last_exit_code = 1;
+                        return;
+                    }
+                    return err;
+                };
             }
         }
     } else {
@@ -540,6 +545,7 @@ pub fn builtinCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
                 } else {
                     // Check if file exists and is executable
                     var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                    if (full_path.len >= path_buf.len) continue;
                     @memcpy(path_buf[0..full_path.len], full_path);
                     path_buf[full_path.len] = 0;
                     const c_path: [*:0]const u8 = path_buf[0..full_path.len :0];
@@ -640,9 +646,19 @@ pub fn builtinEval(self: *Shell, cmd: *types.ParsedCommand) !void {
 
 /// Builtin: shift - shift positional parameters
 pub fn builtinShift(self: *Shell, cmd: *types.ParsedCommand) !void {
-    // Parse shift count (default 1)
-    const n: usize = if (cmd.args.len > 0)
-        std.fmt.parseInt(usize, cmd.args[0], 10) catch 1
+    if (cmd.args.len > 1) {
+        try IO.eprint("den: shift: too many arguments\n", .{});
+        self.last_exit_code = 1;
+        return;
+    }
+
+    // Parse shift count (default 1); reject invalid / negative counts (SH-14)
+    const n: usize = if (cmd.args.len == 1)
+        std.fmt.parseInt(usize, cmd.args[0], 10) catch {
+            try IO.eprint("den: shift: {s}: numeric argument required\n", .{cmd.args[0]});
+            self.last_exit_code = 1;
+            return;
+        }
     else
         1;
 
@@ -711,32 +727,38 @@ pub fn builtinShift(self: *Shell, cmd: *types.ParsedCommand) !void {
 }
 
 /// Builtin: builtin - execute builtin command
-pub fn builtinBuiltin(self: *Shell, cmd: *types.ParsedCommand) !void {
+pub fn builtinBuiltin(self: *Shell, cmd: *types.ParsedCommand) anyerror!void {
     if (cmd.args.len == 0) {
-        try IO.eprint("den: builtin: usage: builtin [shell-builtin [arg ...]]\n", .{});
+        self.last_exit_code = 0;
+        return;
+    }
+
+    // Verify the requested name is actually a shell builtin before executing (BLT-1)
+    const builtin_dispatch = @import("builtin_dispatch.zig");
+    const builtin_name = cmd.args[0];
+    const is_shell_blt = builtin_dispatch.isShellBuiltin(builtin_name);
+    const is_exec_blt = executor_mod.Executor.isBuiltinName(builtin_name);
+    if (!is_shell_blt and !is_exec_blt) {
+        try IO.eprint("den: builtin: {s}: not a shell builtin\n", .{builtin_name});
         self.last_exit_code = 1;
         return;
     }
 
-    // Execute the specified builtin, bypassing any functions with the same name
-    const builtin_name = cmd.args[0];
-    const new_cmd = types.ParsedCommand{
+    var new_cmd = types.ParsedCommand{
         .name = builtin_name,
         .args = if (cmd.args.len > 1) cmd.args[1..] else &[_][]const u8{},
-        .redirections = &[_]types.Redirection{},
+        .redirections = cmd.redirections,
     };
 
-    // Create a simple chain with just this command
-    const cmds = [_]types.ParsedCommand{new_cmd};
-    const ops = [_]types.Operator{};
-    var chain = types.CommandChain{
-        .commands = @constCast(&cmds),
-        .operators = @constCast(&ops),
-    };
+    // Dispatch shell-level builtins directly so `builtin printf`, `builtin read`, etc. work
+    if (is_shell_blt) {
+        const res = try builtin_dispatch.dispatchBuiltin(self, &new_cmd);
+        if (res == .handled) return;
+    }
 
-    // Execute using executor (builtins will be dispatched there)
-    var executor = executor_mod.Executor.init(self.allocator, &self.environment);
+    // Execute executor-level builtin with full shell context (bypassing functions)
+    var executor = executor_mod.Executor.initWithShell(self.allocator, &self.environment, self);
     defer executor.deinit();
-    const exit_code = try executor.executeChain(&chain);
+    const exit_code = try executor.executeBuiltin(&new_cmd);
     self.last_exit_code = exit_code;
 }

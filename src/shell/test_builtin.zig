@@ -193,8 +193,9 @@ pub fn builtinTest(shell: *Shell, cmd: *types.ParsedCommand) !void {
         var op_idx: usize = 1;
         while (op_idx < args.len) : (op_idx += 1) {
             if (std.mem.eql(u8, args[op_idx], "-o")) {
-                // OR: evaluate left side first
+                // OR: evaluate left side first (use "test" name since trailing ']' was already stripped)
                 var left_cmd = cmd.*;
+                left_cmd.name = "test";
                 left_cmd.args = args[0..op_idx];
                 builtinTest(shell, &left_cmd) catch {};
                 const left_result = shell.last_exit_code;
@@ -203,6 +204,7 @@ pub fn builtinTest(shell: *Shell, cmd: *types.ParsedCommand) !void {
                     return;
                 }
                 var right_cmd = cmd.*;
+                right_cmd.name = "test";
                 right_cmd.args = args[op_idx + 1 ..];
                 builtinTest(shell, &right_cmd) catch {};
                 return;
@@ -211,8 +213,9 @@ pub fn builtinTest(shell: *Shell, cmd: *types.ParsedCommand) !void {
         op_idx = 1;
         while (op_idx < args.len) : (op_idx += 1) {
             if (std.mem.eql(u8, args[op_idx], "-a")) {
-                // AND: evaluate both sides
+                // AND: evaluate both sides (use "test" name since trailing ']' was already stripped)
                 var left_cmd = cmd.*;
+                left_cmd.name = "test";
                 left_cmd.args = args[0..op_idx];
                 builtinTest(shell, &left_cmd) catch {};
                 const left_result = shell.last_exit_code;
@@ -221,6 +224,7 @@ pub fn builtinTest(shell: *Shell, cmd: *types.ParsedCommand) !void {
                     return;
                 }
                 var right_cmd = cmd.*;
+                right_cmd.name = "test";
                 right_cmd.args = args[op_idx + 1 ..];
                 builtinTest(shell, &right_cmd) catch {};
                 return;

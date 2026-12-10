@@ -192,27 +192,30 @@ pub fn parseIPv6(host: []const u8) ?[16]u8 {
     var digit_count: usize = 0;
     var i: usize = 0;
 
-    // Handle leading ::
-    if (host.len >= 2 and host[0] == ':' and host[1] == ':') {
+    // Handle leading :: (single leading ':' is invalid IPv6)
+    if (host[0] == ':') {
+        if (host.len < 2 or host[1] != ':') return null;
         double_colon_pos = 0;
         i = 2;
         if (i >= host.len) {
             // Just "::" - all zeros
             return result;
         }
+        if (host[i] == ':') return null; // ":::" is invalid
     }
 
+    var ended_with_single_colon = false;
     while (i < host.len) {
         const c = host[i];
         if (c == ':') {
             if (digit_count == 0) {
-                // Double colon
+                // Only valid immediately after a single ':' (forming "::")
                 if (double_colon_pos != null) return null; // Only one :: allowed
+                if (!ended_with_single_colon) return null; // e.g. ":::"
                 double_colon_pos = group_count;
+                ended_with_single_colon = false;
                 i += 1;
-                if (i < host.len and host[i] == ':') {
-                    i += 1; // Skip second colon of ::
-                }
+                if (i < host.len and host[i] == ':') return null; // ":::"
                 continue;
             }
             if (group_count >= 8) return null;
@@ -220,6 +223,7 @@ pub fn parseIPv6(host: []const u8) ?[16]u8 {
             group_count += 1;
             current_group = 0;
             digit_count = 0;
+            ended_with_single_colon = true;
             i += 1;
         } else if ((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f') or (c >= 'A' and c <= 'F')) {
             const val: u16 = if (c >= '0' and c <= '9')
@@ -231,11 +235,15 @@ pub fn parseIPv6(host: []const u8) ?[16]u8 {
             current_group = current_group * 16 + val;
             digit_count += 1;
             if (digit_count > 4) return null;
+            ended_with_single_colon = false;
             i += 1;
         } else {
             return null;
         }
     }
+
+    // Trailing single ':' (e.g. "1:2:") is invalid IPv6
+    if (ended_with_single_colon) return null;
 
     // Handle last group
     if (digit_count > 0) {
@@ -244,23 +252,22 @@ pub fn parseIPv6(host: []const u8) ?[16]u8 {
         group_count += 1;
     }
 
-    // Expand :: (double colon)
+    // Expand :: (double colon) — must compress at least one 16-bit group
     if (double_colon_pos) |pos| {
-        if (group_count > 8) return null;
+        if (group_count >= 8) return null;
         const zeros_needed = 8 - group_count;
         // Shift groups after :: to the right position
-        var j: usize = 7;
+        var j: usize = 8;
         var src: usize = group_count;
         while (src > pos) {
             src -= 1;
-            groups[j] = groups[src];
             j -= 1;
+            groups[j] = groups[src];
         }
         // Fill zeros
         var k: usize = pos;
-        while (k < pos + zeros_needed) {
+        while (k < pos + zeros_needed) : (k += 1) {
             groups[k] = 0;
-            k += 1;
         }
     } else {
         if (group_count != 8) return null;

@@ -301,7 +301,7 @@ fn printHighlightedLine(line: []const u8, pattern: []const u8, case_insensitive:
 }
 
 pub fn find(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
-    const start_path = if (command.args.len > 0 and command.args[0][0] != '-') command.args[0] else ".";
+    const start_path = if (command.args.len > 0 and command.args[0].len > 0 and command.args[0][0] != '-') command.args[0] else ".";
 
     var name_pattern: ?[]const u8 = null;
     var type_filter: ?u8 = null;
@@ -429,7 +429,7 @@ pub fn ft(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
             try IO.print("  ft .zig -t f  Find .zig files only\n", .{});
             try IO.print("  ft src -t d   Find directories matching 'src'\n", .{});
             return 0;
-        } else if (arg[0] != '-') {
+        } else if (arg.len > 0 and arg[0] != '-') {
             pattern = arg;
         }
     }

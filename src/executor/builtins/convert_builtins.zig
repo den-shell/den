@@ -49,7 +49,7 @@ fn intoInt(input: []const u8) !i32 {
     } else |_| {}
     // Try float -> int
     if (std.fmt.parseFloat(f64, input)) |f| {
-        if (std.math.isNan(f) or std.math.isInf(f) or f > @as(f64, @floatFromInt(std.math.maxInt(i64))) or f < @as(f64, @floatFromInt(std.math.minInt(i64)))) {
+        if (!std.math.isFinite(f) or f >= 9223372036854775808.0 or f < -9223372036854775808.0) {
             try IO.eprint("Error: cannot convert '{s}' to int (out of range)\n", .{input});
             return 1;
         }

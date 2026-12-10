@@ -24,7 +24,12 @@ pub fn applyRedirections(
 ) !void {
     if (comptime builtin.os.tag == .windows) return; // Redirections handled by executor on Windows
     const noclobber = if (expansion_context) |ctx| ctx.option_noclobber else false;
+    const restricted = if (expansion_context) |ctx| ctx.option_restricted else false;
     for (redirections) |redir| {
+        if (restricted and (std.mem.startsWith(u8, redir.target, "/dev/tcp/") or std.mem.startsWith(u8, redir.target, "/dev/udp/"))) {
+            try IO.eprint("den: {s}: restricted: network redirection disabled\n", .{redir.target});
+            return error.RestrictedMode;
+        }
         switch (redir.kind) {
             .output_truncate => try applyOutputTruncate(allocator, redir, noclobber),
             .output_clobber => try applyOutputTruncate(allocator, redir, false),
@@ -42,6 +47,7 @@ pub fn applyRedirections(
 pub const ExpansionContext = struct {
     option_nounset: bool,
     option_noclobber: bool = false,
+    option_restricted: bool = false,
     var_attributes: *std.StringHashMap(types.VarAttributes),
     arrays: *std.StringHashMap(types.IndexedArray),
     assoc_arrays: *std.StringHashMap(std.StringHashMap([]const u8)),

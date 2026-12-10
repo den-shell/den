@@ -68,47 +68,48 @@ pub fn builtinKill(self: *Shell, cmd: *types.ParsedCommand) !void {
     if (cmd.args.len >= 1) {
         const first_arg = cmd.args[0];
         if (std.mem.eql(u8, first_arg, "-l") or std.mem.eql(u8, first_arg, "-L")) {
-            // List all signals
-            const signal_table = [_]struct { num: u6, name: []const u8 }{
-                .{ .num = 1, .name = "HUP" },
-                .{ .num = 2, .name = "INT" },
-                .{ .num = 3, .name = "QUIT" },
-                .{ .num = 4, .name = "ILL" },
-                .{ .num = 5, .name = "TRAP" },
-                .{ .num = 6, .name = "ABRT" },
-                .{ .num = 7, .name = "BUS" },
-                .{ .num = 8, .name = "FPE" },
-                .{ .num = 9, .name = "KILL" },
-                .{ .num = 10, .name = "USR1" },
-                .{ .num = 11, .name = "SEGV" },
-                .{ .num = 12, .name = "USR2" },
-                .{ .num = 13, .name = "PIPE" },
-                .{ .num = 14, .name = "ALRM" },
-                .{ .num = 15, .name = "TERM" },
-                .{ .num = 17, .name = "CHLD" },
-                .{ .num = 18, .name = "CONT" },
-                .{ .num = 19, .name = "STOP" },
-                .{ .num = 20, .name = "TSTP" },
-                .{ .num = 21, .name = "TTIN" },
-                .{ .num = 22, .name = "TTOU" },
-                .{ .num = 23, .name = "URG" },
-                .{ .num = 24, .name = "XCPU" },
-                .{ .num = 25, .name = "XFSZ" },
-                .{ .num = 26, .name = "VTALRM" },
-                .{ .num = 27, .name = "PROF" },
-                .{ .num = 28, .name = "WINCH" },
-                .{ .num = 29, .name = "IO" },
-                .{ .num = 30, .name = "PWR" },
-                .{ .num = 31, .name = "SYS" },
+            // Platform-accurate signal table derived from std.posix.SIG.*
+            const SIG = std.posix.SIG;
+            const signal_table = [_]struct { num: u8, name: []const u8 }{
+                .{ .num = @intCast(@backingInt(SIG.HUP)), .name = "HUP" },
+                .{ .num = @intCast(@backingInt(SIG.INT)), .name = "INT" },
+                .{ .num = @intCast(@backingInt(SIG.QUIT)), .name = "QUIT" },
+                .{ .num = @intCast(@backingInt(SIG.ILL)), .name = "ILL" },
+                .{ .num = @intCast(@backingInt(SIG.TRAP)), .name = "TRAP" },
+                .{ .num = @intCast(@backingInt(SIG.ABRT)), .name = "ABRT" },
+                .{ .num = @intCast(@backingInt(SIG.BUS)), .name = "BUS" },
+                .{ .num = @intCast(@backingInt(SIG.FPE)), .name = "FPE" },
+                .{ .num = @intCast(@backingInt(SIG.KILL)), .name = "KILL" },
+                .{ .num = @intCast(@backingInt(SIG.USR1)), .name = "USR1" },
+                .{ .num = @intCast(@backingInt(SIG.SEGV)), .name = "SEGV" },
+                .{ .num = @intCast(@backingInt(SIG.USR2)), .name = "USR2" },
+                .{ .num = @intCast(@backingInt(SIG.PIPE)), .name = "PIPE" },
+                .{ .num = @intCast(@backingInt(SIG.ALRM)), .name = "ALRM" },
+                .{ .num = @intCast(@backingInt(SIG.TERM)), .name = "TERM" },
+                .{ .num = @intCast(@backingInt(SIG.CHLD)), .name = "CHLD" },
+                .{ .num = @intCast(@backingInt(SIG.CONT)), .name = "CONT" },
+                .{ .num = @intCast(@backingInt(SIG.STOP)), .name = "STOP" },
+                .{ .num = @intCast(@backingInt(SIG.TSTP)), .name = "TSTP" },
+                .{ .num = @intCast(@backingInt(SIG.TTIN)), .name = "TTIN" },
+                .{ .num = @intCast(@backingInt(SIG.TTOU)), .name = "TTOU" },
+                .{ .num = @intCast(@backingInt(SIG.URG)), .name = "URG" },
+                .{ .num = @intCast(@backingInt(SIG.XCPU)), .name = "XCPU" },
+                .{ .num = @intCast(@backingInt(SIG.XFSZ)), .name = "XFSZ" },
+                .{ .num = @intCast(@backingInt(SIG.VTALRM)), .name = "VTALRM" },
+                .{ .num = @intCast(@backingInt(SIG.PROF)), .name = "PROF" },
+                .{ .num = @intCast(@backingInt(SIG.WINCH)), .name = "WINCH" },
+                .{ .num = @intCast(@backingInt(SIG.IO)), .name = "IO" },
+                .{ .num = @intCast(@backingInt(SIG.SYS)), .name = "SYS" },
             };
 
             // If a signal number is given after -l, print just that signal name
             if (cmd.args.len >= 2) {
-                const sig_num = std.fmt.parseInt(u6, cmd.args[1], 10) catch {
+                const raw_num = std.fmt.parseInt(u16, cmd.args[1], 10) catch {
                     try IO.eprint("den: kill: {s}: invalid signal specification\n", .{cmd.args[1]});
                     self.last_exit_code = 1;
                     return;
                 };
+                const sig_num: u8 = if (raw_num > 128 and raw_num <= 255) @intCast(raw_num - 128) else if (raw_num <= 255) @intCast(raw_num) else 0;
                 for (signal_table) |sig| {
                     if (sig.num == sig_num) {
                         try IO.print("{s}\n", .{sig.name});
@@ -116,7 +117,7 @@ pub fn builtinKill(self: *Shell, cmd: *types.ParsedCommand) !void {
                         return;
                     }
                 }
-                try IO.eprint("den: kill: {d}: invalid signal specification\n", .{sig_num});
+                try IO.eprint("den: kill: {d}: invalid signal specification\n", .{raw_num});
                 self.last_exit_code = 1;
                 return;
             }
@@ -155,7 +156,7 @@ pub fn builtinKill(self: *Shell, cmd: *types.ParsedCommand) !void {
     // was refused here while the same command inside a chain -- which reaches
     // the executor's copy -- worked. A leading `SIG` is accepted too, and `-s`
     // and `-n`, all three of which the usage line below already promised.
-    if (cmd.args.len > 1 and cmd.args[0][0] == '-') {
+    if (cmd.args.len > 1 and cmd.args[0].len > 0 and cmd.args[0][0] == '-') {
         const sig_arg = cmd.args[0];
         if (sig_arg.len > 1) {
             // `-s NAME` and `-n NUM` take the following argument.
@@ -172,7 +173,11 @@ pub fn builtinKill(self: *Shell, cmd: *types.ParsedCommand) !void {
             if (signal_builtins.signalFromName(bare)) |num| {
                 signal = @fromBackingInt(@intCast(num));
             } else if (std.fmt.parseInt(u32, spec, 10)) |sig_num| {
-                // Try to parse as number (e.g., -9)
+                if (sig_num > 64) {
+                    try IO.eprint("den: kill: {s}: invalid signal specification\n", .{spec});
+                    self.last_exit_code = 1;
+                    return;
+                }
                 signal = @fromBackingInt(@intCast(sig_num));
             } else |_| {
                 try IO.eprint("den: kill: {s}: invalid signal specification\n", .{spec});
@@ -183,15 +188,21 @@ pub fn builtinKill(self: *Shell, cmd: *types.ParsedCommand) !void {
         }
     }
 
-    // Send signal to each specified process/job
+    // Send signal to each specified process/job and preserve failure exit status
+    var any_failed = false;
     while (arg_idx < cmd.args.len) : (arg_idx += 1) {
         const target = cmd.args[arg_idx];
+        if (target.len == 0) {
+            try IO.eprint("den: kill: '': arguments must be process or job IDs\n", .{});
+            any_failed = true;
+            continue;
+        }
 
         if (target[0] == '%') {
             // Job specification
             const job_id = std.fmt.parseInt(usize, target[1..], 10) catch {
                 try IO.eprint("den: kill: {s}: invalid job specification\n", .{target});
-                self.last_exit_code = 1;
+                any_failed = true;
                 continue;
             };
 
@@ -200,30 +211,30 @@ pub fn builtinKill(self: *Shell, cmd: *types.ParsedCommand) !void {
                 if (self.job_manager.get(slot)) |job| {
                     std.posix.kill(job.pid, signal) catch {
                         try IO.eprint("den: kill: ({d}) - No such process\n", .{job.pid});
-                        self.last_exit_code = 1;
+                        any_failed = true;
                         continue;
                     };
                 }
             } else {
                 try IO.eprint("den: kill: %{d}: no such job\n", .{job_id});
-                self.last_exit_code = 1;
+                any_failed = true;
                 continue;
             }
         } else {
             // PID specification
             const pid = std.fmt.parseInt(i32, target, 10) catch {
                 try IO.eprint("den: kill: {s}: arguments must be process or job IDs\n", .{target});
-                self.last_exit_code = 1;
+                any_failed = true;
                 continue;
             };
 
             std.posix.kill(pid, signal) catch {
                 try IO.eprint("den: kill: ({d}) - No such process\n", .{pid});
-                self.last_exit_code = 1;
+                any_failed = true;
                 continue;
             };
         }
     }
 
-    self.last_exit_code = 0;
+    self.last_exit_code = if (any_failed) 1 else 0;
 }

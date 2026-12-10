@@ -54,8 +54,8 @@ const shell_builtins = [_][]const u8{
     // Variable declaration
        "local",    "declare",      "readonly",
     "typeset",      "let",
-    // Process control
-         "exec",     "kill",
+    // Process control (exec routes through Executor so `exec > file` keeps permanent FDs and calls real execvp)
+    "kill",
     // Misc
             "times",
     "time",         "umask",    "hash",     "shopt",        "caller",
@@ -125,15 +125,13 @@ pub fn dispatchBuiltin(self: *Shell, cmd: *types.ParsedCommand) !DispatchResult 
         return .handled;
     }
 
-    // Command type inspection
+    // Command type inspection (preserve exit code set by builtinType/builtinWhich)
     if (std.mem.eql(u8, name, "type")) {
         try shell_mod.builtinType(self, cmd);
-        self.last_exit_code = 0;
         return .handled;
     }
     if (std.mem.eql(u8, name, "which")) {
         try shell_mod.builtinWhich(self, cmd);
-        self.last_exit_code = 0;
         return .handled;
     }
 
@@ -291,11 +289,8 @@ pub fn dispatchBuiltin(self: *Shell, cmd: *types.ParsedCommand) !DispatchResult 
         return .handled;
     }
 
-    // Process control
-    if (std.mem.eql(u8, name, "exec")) {
-        try shell_mod.builtinExec(self, cmd);
-        return .handled;
-    }
+    // Process control (`exec` routes through Executor.executeCommand so `exec > file`
+    // discards SavedFds permanently and `exec cmd` performs real execvp replacement)
     if (std.mem.eql(u8, name, "wait")) {
         self.last_exit_code = try self.job_manager.builtinWait(cmd.args);
         return .handled;

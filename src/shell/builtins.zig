@@ -218,11 +218,13 @@ pub fn builtinUnalias(shell: *Shell, cmd: *types.ParsedCommand) !void {
 pub fn builtinType(shell: *Shell, cmd: *types.ParsedCommand) !void {
     if (cmd.args.len == 0) {
         try IO.eprint("den: type: usage: type name [name ...]\n", .{});
+        shell.last_exit_code = 1;
         return;
     }
 
     const builtin_dispatch = @import("builtin_dispatch.zig");
     const executor_mod = @import("../executor/mod.zig");
+    var all_found = true;
 
     for (cmd.args) |name| {
         // Check if it's an alias
@@ -284,20 +286,24 @@ pub fn builtinType(shell: *Shell, cmd: *types.ParsedCommand) !void {
 
         if (!found) {
             try IO.eprint("den: type: {s}: not found\n", .{name});
+            all_found = false;
         }
     }
+    shell.last_exit_code = if (all_found) 0 else 1;
 }
 
 /// Builtin: which - locate command in PATH
 pub fn builtinWhich(shell: *Shell, cmd: *types.ParsedCommand) !void {
     if (cmd.args.len == 0) {
         try IO.eprint("den: which: usage: which name [name ...]\n", .{});
+        shell.last_exit_code = 1;
         return;
     }
 
     const builtin_dispatch = @import("builtin_dispatch.zig");
     const executor_mod = @import("../executor/mod.zig");
     const path_str = shell.environment.get("PATH") orelse getenv("PATH") orelse "";
+    var all_found = true;
 
     for (cmd.args) |name| {
         // A name containing '/' is already a path (e.g. `which $SHELL`): report it
@@ -307,7 +313,7 @@ pub fn builtinWhich(shell: *Shell, cmd: *types.ParsedCommand) !void {
                 try IO.print("{s}\n", .{name});
             } else |_| {
                 try IO.eprint("den: which: {s}: no such file or directory\n", .{name});
-                shell.last_exit_code = 1;
+                all_found = false;
             }
             continue;
         }
@@ -343,9 +349,10 @@ pub fn builtinWhich(shell: *Shell, cmd: *types.ParsedCommand) !void {
 
         if (!found) {
             try IO.eprint("den: which: no {s} in ({s})\n", .{ name, path_str });
-            shell.last_exit_code = 1;
+            all_found = false;
         }
     }
+    shell.last_exit_code = if (all_found) 0 else 1;
 }
 
 // ============================================
@@ -651,11 +658,12 @@ pub fn builtinUname(shell: *Shell, cmd: *types.ParsedCommand) !void {
     };
 
     if (show_all) {
-        // Get hostname
-        const hostname = if (builtin.os.tag == .windows) "localhost" else blk: {
-            var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-            break :blk std.posix.gethostname(&hostname_buf) catch "unknown";
-        };
+        // Hoist hostname_buf outside the block so the slice stays valid when printed (MEM-9)
+        var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
+        const hostname = if (builtin.os.tag == .windows)
+            "localhost"
+        else
+            std.posix.gethostname(&hostname_buf) catch "unknown";
 
         const arch = switch (@import("builtin").cpu.arch) {
             .aarch64 => "arm64",
@@ -708,7 +716,7 @@ pub fn builtinSleep(shell: *Shell, cmd: *types.ParsedCommand) !void {
             shell.last_exit_code = 1;
             return;
         };
-        if (secs < 0) {
+        if (!std.math.isFinite(secs) or secs < 0.0 or secs > 1e9) {
             try IO.eprint("den: sleep: invalid time interval '{s}'\n", .{arg});
             shell.last_exit_code = 1;
             return;
@@ -720,7 +728,11 @@ pub fn builtinSleep(shell: *Shell, cmd: *types.ParsedCommand) !void {
             shell.last_exit_code = 1;
             return;
         };
-        duration_ns = secs * 1_000_000_000;
+        duration_ns = std.math.mul(u64, secs, 1_000_000_000) catch {
+            try IO.eprint("den: sleep: time interval out of range '{s}'\n", .{arg});
+            shell.last_exit_code = 1;
+            return;
+        };
     }
 
     std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(duration_ns), .awake) catch {};

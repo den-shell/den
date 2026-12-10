@@ -788,6 +788,7 @@ pub const Executor = struct {
             .{
                 .option_nounset = shell.option_nounset,
                 .option_noclobber = shell.option_noclobber,
+                .option_restricted = shell.option_restricted,
                 .var_attributes = &shell.var_attributes,
                 .arrays = &shell.arrays,
                 .assoc_arrays = &shell.assoc_arrays,
@@ -1380,7 +1381,7 @@ pub const Executor = struct {
     }
 
     /// Dispatch and execute a builtin command.
-    fn executeBuiltin(self: *Executor, command: *types.ParsedCommand) !i32 {
+    pub fn executeBuiltin(self: *Executor, command: *types.ParsedCommand) !i32 {
         var ctx = self.getBuiltinContext();
 
         if (std.mem.eql(u8, command.name, "echo")) {
@@ -1402,6 +1403,9 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "false")) {
             return 1;
         } else if (std.mem.eql(u8, command.name, "test") or std.mem.eql(u8, command.name, "[")) {
+            if (self.shell) |shell| {
+                if (try shell.dispatchShellBuiltin(command)) |code| return code;
+            }
             return try test_builtins.testBuiltin(command);
         } else if (std.mem.eql(u8, command.name, "[[")) {
             return try test_builtins.extendedTest(command, self.shell);
@@ -1426,8 +1430,14 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "unalias")) {
             return try alias_builtins.unalias(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "read")) {
+            if (self.shell) |shell| {
+                if (try shell.dispatchShellBuiltin(command)) |code| return code;
+            }
             return try shell_builtins.read(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "printf")) {
+            if (self.shell) |shell| {
+                if (try shell.dispatchShellBuiltin(command)) |code| return code;
+            }
             return try io_builtins.printf(command);
         } else if (std.mem.eql(u8, command.name, "source") or std.mem.eql(u8, command.name, ".")) {
             return try shell_builtins.source(&ctx, command);
@@ -1446,6 +1456,9 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "command")) {
             return try builtins.exec_builtins.command(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "builtin")) {
+            if (self.shell) |shell| {
+                if (try shell.dispatchShellBuiltin(command)) |code| return code;
+            }
             return try builtins.exec_builtins.builtinCmd(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "jobs")) {
             return try builtins.job_builtins.jobs(&ctx, command);
@@ -1458,12 +1471,18 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "disown")) {
             return try builtins.job_builtins.disown(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "kill")) {
+            if (self.shell) |shell| {
+                if (try shell.dispatchShellBuiltin(command)) |code| return code;
+            }
             return try builtins.signal_builtins.kill(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "trap")) {
             return try builtins.state_builtins.trap(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "times")) {
             return try builtins.process_builtins.times(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "umask")) {
+            if (self.shell) |shell| {
+                if (try shell.dispatchShellBuiltin(command)) |code| return code;
+            }
             return try builtins.process_builtins.umask(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "getopts")) {
             return try builtins.state_builtins.getopts(&ctx, command);
@@ -1480,6 +1499,12 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "reload")) {
             return try builtins.state_builtins.reload(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "watch")) {
+            if (self.shell) |shell| {
+                if (shell.option_restricted) {
+                    try IO.eprint("den: watch: restricted\n", .{});
+                    return 1;
+                }
+            }
             return try builtins.watch_builtins.watchCmd(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "tree")) {
             return try file_ops.tree(self.allocator, command);
@@ -1587,6 +1612,12 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "ifind")) {
             return try builtins.interactive_builtins.ifind(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "coproc")) {
+            if (self.shell) |shell| {
+                if (shell.option_restricted) {
+                    try IO.eprint("den: coproc: restricted\n", .{});
+                    return 1;
+                }
+            }
             return try builtins.exec_builtins.coproc(&ctx, command);
         } else if (std.mem.eql(u8, command.name, "exit")) {
             // `exit` reached through a chain (`true && exit 3`); a lone `exit`
@@ -1702,8 +1733,20 @@ pub const Executor = struct {
         } else if (std.mem.eql(u8, command.name, "bench")) {
             return try builtins.bench_builtins.bench(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "generate")) {
+            if (self.shell) |shell| {
+                if (shell.option_restricted) {
+                    try IO.eprint("den: generate: restricted\n", .{});
+                    return 1;
+                }
+            }
             return try builtins.pipeline_builtins.generateCmd(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "par-each")) {
+            if (self.shell) |shell| {
+                if (shell.option_restricted) {
+                    try IO.eprint("den: par-each: restricted\n", .{});
+                    return 1;
+                }
+            }
             return try builtins.pipeline_builtins.parEachCmd(self.allocator, command);
         } else if (std.mem.eql(u8, command.name, "explore")) {
             return try builtins.explore_builtins.exploreCmd(self.allocator, command);

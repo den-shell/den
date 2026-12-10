@@ -600,6 +600,7 @@ fn applyRedirections(self: *Shell, arena: std.mem.Allocator, redirs: []const u8,
     try redirection.applyRedirections(self.allocator, cmd.redirections, &self.environment, .{
         .option_nounset = self.option_nounset,
         .option_noclobber = self.option_noclobber,
+        .option_restricted = self.option_restricted,
         .var_attributes = &self.var_attributes,
         .arrays = &self.arrays,
         .assoc_arrays = &self.assoc_arrays,

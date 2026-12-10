@@ -245,6 +245,7 @@ pub fn command(ctx: *BuiltinContext, cmd: *types.ParsedCommand) !i32 {
                 } else |_| {}
             } else {
                 var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (full_path.len >= path_buf.len) continue;
                 @memcpy(path_buf[0..full_path.len], full_path);
                 path_buf[full_path.len] = 0;
                 const c_path: [*:0]const u8 = path_buf[0..full_path.len :0];
@@ -321,7 +322,7 @@ pub fn coproc(ctx: *BuiltinContext, cmd: *types.ParsedCommand) !i32 {
             }
         }
         // If it looks like a valid name and there's a command after it
-        if (is_name and std.ascii.isUpper(first[0])) {
+        if (is_name and first.len > 0 and std.ascii.isUpper(first[0])) {
             name = first;
             cmd_start = 1;
         }

@@ -303,7 +303,11 @@ pub fn timeout(_: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
 
     // Parent process - wait with timeout
     const child_pid = fork_result;
-    const timeout_ns: u64 = @intFromFloat(duration_secs * 1_000_000_000);
+    const clamped_dur = if (std.math.isFinite(duration_secs) and duration_secs >= 0.0)
+        @min(duration_secs, 1e9)
+    else
+        0.0;
+    const timeout_ns: u64 = @intFromFloat(clamped_dur * 1_000_000_000.0);
     const start_time = compat.Instant.now() catch {
         // Can't get time, just wait normally
         var wait_status_fallback: c_int = 0;
@@ -340,8 +344,10 @@ pub fn timeout(_: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
 
             // Wait a bit for graceful exit, then send KILL if -k was specified
             if (kill_after) |ka| {
-                const ka_secs: u64 = @intFromFloat(ka);
-                const ka_nanos: u64 = @intFromFloat((ka - @as(f64, @floatFromInt(ka_secs))) * 1_000_000_000);
+                const clamped_ka = if (std.math.isFinite(ka) and ka >= 0.0) @min(ka, 1e9) else 0.0;
+                const ka_secs: u64 = @intFromFloat(clamped_ka);
+                const frac = @max(clamped_ka - @as(f64, @floatFromInt(ka_secs)), 0.0);
+                const ka_nanos: u64 = @intFromFloat(@min(frac * 1_000_000_000.0, 999_999_999.0));
                 std.Io.sleep(std.Options.debug_io, std.Io.Duration.fromNanoseconds(ka_secs * 1_000_000_000 + ka_nanos), .awake) catch {};
                 // Check if still running
                 var check_status: c_int = 0;

@@ -106,6 +106,17 @@ pub fn getVariableValue(self: *Shell, name: []const u8) ?[]const u8 {
 pub fn setVariableValue(self: *Shell, name: []const u8, value: []const u8) !void {
     const resolved_name = resolveNameref(self, name);
 
+    // Restricted mode: block modifications to PATH, SHELL, ENV, BASH_ENV
+    if (self.option_restricted and
+        (std.mem.eql(u8, resolved_name, "PATH") or
+            std.mem.eql(u8, resolved_name, "SHELL") or
+            std.mem.eql(u8, resolved_name, "ENV") or
+            std.mem.eql(u8, resolved_name, "BASH_ENV")))
+    {
+        try IO.eprint("den: {s}: readonly variable (restricted shell)\n", .{resolved_name});
+        return error.ReadonlyVariable;
+    }
+
     // Check if readonly or immutable
     if (self.var_attributes.get(resolved_name)) |attrs| {
         if (attrs.readonly) {

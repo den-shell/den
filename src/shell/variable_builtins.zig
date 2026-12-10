@@ -14,6 +14,13 @@ const arithmetic = @import("../utils/arithmetic.zig");
 // Forward declaration for Shell type
 const Shell = @import("../shell.zig").Shell;
 
+fn isRestrictedShellVar(name: []const u8) bool {
+    return std.mem.eql(u8, name, "PATH") or
+        std.mem.eql(u8, name, "SHELL") or
+        std.mem.eql(u8, name, "ENV") or
+        std.mem.eql(u8, name, "BASH_ENV");
+}
+
 /// Builtin: local - declare local variables in function scope
 pub fn builtinLocal(shell: *Shell, cmd: *types.ParsedCommand) !void {
     // Parse flags
@@ -54,6 +61,11 @@ pub fn builtinLocal(shell: *Shell, cmd: *types.ParsedCommand) !void {
         for (cmd.args[arg_start..]) |arg| {
             if (std.mem.indexOfScalar(u8, arg, '=')) |eq_pos| {
                 const var_name = arg[0..eq_pos];
+                if (shell.option_restricted and isRestrictedShellVar(var_name)) {
+                    try IO.eprint("den: {s}: readonly variable (restricted shell)\n", .{var_name});
+                    shell.last_exit_code = 1;
+                    return;
+                }
                 var var_value: []const u8 = arg[eq_pos + 1 ..];
 
                 // Apply integer attribute
@@ -98,6 +110,11 @@ pub fn builtinLocal(shell: *Shell, cmd: *types.ParsedCommand) !void {
     for (cmd.args[arg_start..]) |arg| {
         if (std.mem.indexOfScalar(u8, arg, '=')) |eq_pos| {
             const var_name = arg[0..eq_pos];
+            if (shell.option_restricted and isRestrictedShellVar(var_name)) {
+                try IO.eprint("den: {s}: readonly variable (restricted shell)\n", .{var_name});
+                shell.last_exit_code = 1;
+                return;
+            }
             var var_value: []const u8 = arg[eq_pos + 1 ..];
 
             // Apply integer attribute
@@ -274,6 +291,12 @@ pub fn builtinDeclare(shell: *Shell, cmd: *types.ParsedCommand) !void {
             var_name = arg;
         }
 
+        // Check restricted shell
+        if (shell.option_restricted and isRestrictedShellVar(var_name)) {
+            try IO.eprint("den: {s}: readonly variable (restricted shell)\n", .{var_name});
+            shell.last_exit_code = 1;
+            continue;
+        }
         // Check if readonly
         if (shell.var_attributes.get(var_name)) |existing| {
             if (existing.readonly and !remove_attrs) {
