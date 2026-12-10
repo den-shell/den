@@ -394,8 +394,9 @@ pub const Shell = struct {
     coproc_pid: ?std.posix.pid_t,
     coproc_read_fd: ?std.posix.fd_t,
     coproc_write_fd: ?std.posix.fd_t,
-    // Config hot-reload tracking
+    // Config hot-reload tracking and arena ownership
     config_source: config_loader.ConfigSource,
+    config_arena: ?*std.heap.ArenaAllocator = null,
     config_last_mtime: i128,
     // Variable attributes (for declare/typeset)
     var_attributes: std.StringHashMap(types.VarAttributes),
@@ -479,8 +480,10 @@ pub const Shell = struct {
     /// Internal: initialize shell with a pre-resolved config result
     fn initWithConfigResult(allocator: std.mem.Allocator, config_result: config_loader.ConfigLoadResult) !Shell {
         dropPrivilegesIfElevated();
-        const config = config_result.config;
-        const config_source = config_result.source;
+        var owned_config = config_result;
+        errdefer owned_config.deinit(allocator);
+        const config = owned_config.config;
+        const config_source = owned_config.source;
 
         // Get initial mtime for hot-reload
         const config_mtime = getConfigMtime(config_source.path);
@@ -713,6 +716,7 @@ pub const Shell = struct {
             .coproc_read_fd = null,
             .coproc_write_fd = null,
             .config_source = config_source,
+            .config_arena = owned_config.arena,
             .config_last_mtime = config_mtime,
             .var_attributes = std.StringHashMap(types.VarAttributes).init(allocator),
             .assoc_arrays = std.StringHashMap(std.StringHashMap([]const u8)).init(allocator),
@@ -970,6 +974,15 @@ pub const Shell = struct {
 
         // Clean up thread pool
         self.thread_pool.deinit();
+
+        // Release config source path and parsed config arena last, after every
+        // subsystem that may borrow slices from `self.config` has been torn down.
+        self.config_source.deinit(self.allocator);
+        if (self.config_arena) |arena| {
+            arena.deinit();
+            self.allocator.destroy(arena);
+            self.config_arena = null;
+        }
     }
 
     /// Initialize AutoSuggest plugin
@@ -3723,11 +3736,17 @@ pub const Shell = struct {
         // Check if aliases are enabled in config
         if (!self.config.aliases.enabled) return;
 
-        // Load custom aliases from config
+        // Load custom aliases from config (freeing any overwritten entry first)
         if (self.config.aliases.custom) |custom_aliases| {
             for (custom_aliases) |alias_entry| {
                 const name_copy = try self.allocator.dupe(u8, alias_entry.name);
+                errdefer self.allocator.free(name_copy);
                 const cmd_copy = try self.allocator.dupe(u8, alias_entry.command);
+                errdefer self.allocator.free(cmd_copy);
+                if (self.aliases.fetchRemove(alias_entry.name)) |old| {
+                    self.allocator.free(old.key);
+                    self.allocator.free(old.value);
+                }
                 try self.aliases.put(name_copy, cmd_copy);
             }
         }
@@ -3736,7 +3755,13 @@ pub const Shell = struct {
         if (self.config.aliases.suffix) |suffix_aliases| {
             for (suffix_aliases) |suffix_entry| {
                 const ext_copy = try self.allocator.dupe(u8, suffix_entry.extension);
+                errdefer self.allocator.free(ext_copy);
                 const cmd_copy = try self.allocator.dupe(u8, suffix_entry.command);
+                errdefer self.allocator.free(cmd_copy);
+                if (self.suffix_aliases.fetchRemove(suffix_entry.extension)) |old| {
+                    self.allocator.free(old.key);
+                    self.allocator.free(old.value);
+                }
                 try self.suffix_aliases.put(ext_copy, cmd_copy);
             }
         }
@@ -3749,19 +3774,29 @@ pub const Shell = struct {
 
         // Only check if we have a config file to watch
         if (self.config_source.source_type == .default) return;
+        const watch_path = self.config_source.path orelse return;
 
         // Get current mtime
-        const current_mtime = getConfigMtime(self.config_source.path);
+        const current_mtime = getConfigMtime(watch_path);
         if (current_mtime == 0) return; // File doesn't exist or error
 
         // Check if file has changed
         if (current_mtime != self.config_last_mtime) {
-            // Reload config
-            const result = config_loader.loadConfigWithSource(self.allocator) catch return;
+            // Reload from the exact watched path (works for both ~/.config/den.jsonc and --config)
+            const reload_arg: ?[]const u8 = if (self.config_source.source_type == .custom_path) watch_path else null;
+            const result = config_loader.loadConfigWithPathAndSource(self.allocator, reload_arg) catch return;
+
+            // Free previous source path & parsed arena before adopting the new ones
+            self.config_source.deinit(self.allocator);
+            if (self.config_arena) |old_arena| {
+                old_arena.deinit();
+                self.allocator.destroy(old_arena);
+            }
 
             // Update config
             self.config = result.config;
             self.config_source = result.source;
+            self.config_arena = result.arena;
             self.config_last_mtime = current_mtime;
 
             // Reload aliases

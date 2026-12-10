@@ -35,6 +35,7 @@ fn getenv(key: [*:0]const u8) ?[]const u8 {
 pub const ConfigSource = struct {
     path: ?[]const u8,
     source_type: SourceType,
+    owned_path: bool = false,
 
     pub const SourceType = enum {
         default,
@@ -42,16 +43,35 @@ pub const ConfigSource = struct {
         package_jsonc,
         custom_path,
     };
+
+    pub fn deinit(self: *ConfigSource, allocator: std.mem.Allocator) void {
+        if (self.owned_path) {
+            if (self.path) |p| allocator.free(p);
+        }
+        self.path = null;
+        self.owned_path = false;
+    }
 };
 
-/// Result of loading config with source tracking
+/// Result of loading config with source tracking and arena ownership
 pub const ConfigLoadResult = struct {
     config: DenConfig,
     source: ConfigSource,
+    arena: ?*std.heap.ArenaAllocator = null,
+
+    pub fn deinit(self: *ConfigLoadResult, allocator: std.mem.Allocator) void {
+        self.source.deinit(allocator);
+        if (self.arena) |arena| {
+            arena.deinit();
+            allocator.destroy(arena);
+            self.arena = null;
+        }
+    }
 };
 
-/// Load Den shell configuration from multiple sources
-/// Priority: env vars > local file > home directory > defaults
+/// Load Den shell configuration from user config locations (returns defaults if none found).
+/// Note: callers that need deterministic cleanup across reloads should use
+/// `loadConfigWithPathAndSource` and call `result.deinit(allocator)`.
 pub fn loadConfig(allocator: std.mem.Allocator) !DenConfig {
     return loadConfigWithPath(allocator, null);
 }
@@ -64,85 +84,93 @@ pub fn loadConfigWithSource(allocator: std.mem.Allocator) !ConfigLoadResult {
 /// Load Den shell configuration from a custom path
 /// If custom_path is provided, it takes priority over default search paths
 pub fn loadConfigWithPath(allocator: std.mem.Allocator, custom_path: ?[]const u8) !DenConfig {
-    const result = try loadConfigWithPathAndSource(allocator, custom_path);
+    const result = try loadConfigWithPathAndSourceInternal(allocator, std.heap.page_allocator, custom_path);
+    var src = result.source;
+    src.deinit(allocator);
     return result.config;
 }
 
-/// Load configuration with source tracking
+/// Load configuration with source tracking and owned arena.
+///
+/// SECURITY: Never auto-loads project-local `./den.jsonc` or `./package.jsonc`
+/// from the current working directory. Starting Den inside an untrusted repo
+/// must not override aliases, PATH/environment, keybindings, or AI endpoints.
+/// Explicit `--config <path>` loads any user-specified file directly.
 pub fn loadConfigWithPathAndSource(allocator: std.mem.Allocator, custom_path: ?[]const u8) !ConfigLoadResult {
+    return loadConfigWithPathAndSourceInternal(allocator, allocator, custom_path);
+}
+
+fn loadConfigWithPathAndSourceInternal(
+    allocator: std.mem.Allocator,
+    arena_backing: std.mem.Allocator,
+    custom_path: ?[]const u8,
+) !ConfigLoadResult {
     if (custom_path) |path| {
-        // Load from custom path directly
-        const config = try loadFromFile(allocator, path);
+        const loaded = try loadFromFile(allocator, arena_backing, path);
+        errdefer {
+            loaded.arena.deinit();
+            arena_backing.destroy(loaded.arena);
+        }
+        const path_copy = try allocator.dupe(u8, path);
         return .{
-            .config = config,
-            .source = .{ .path = path, .source_type = .custom_path },
+            .config = loaded.config,
+            .source = .{ .path = path_copy, .source_type = .custom_path, .owned_path = true },
+            .arena = loaded.arena,
         };
     }
 
-    // Search order:
-    // 1. ./den.jsonc
-    // 2. ./package.jsonc (with "den" key)
-    // 3. ./config/den.jsonc
-    // 4. ./.config/den.jsonc
-    // 5. ~/.config/den.jsonc
-    // 6. ~/package.jsonc (with "den" key)
-
-    // Try ./den.jsonc
-    if (tryLoadFromPath(DenConfig, allocator, "den.jsonc")) |config| {
-        return .{
-            .config = config,
-            .source = .{ .path = "den.jsonc", .source_type = .den_jsonc },
-        };
+    // Trusted user config search order:
+    // 1. $XDG_CONFIG_HOME/den/den.jsonc
+    // 2. $XDG_CONFIG_HOME/den.jsonc
+    // 3. ~/.config/den/den.jsonc
+    // 4. ~/.config/den.jsonc
+    // 5. ~/package.jsonc (with "den" key)
+    if (getenv("XDG_CONFIG_HOME")) |xdg| {
+        if (xdg.len > 0) {
+            const xdg_suffixes = [_][]const u8{ "/den/den.jsonc", "/den.jsonc" };
+            for (xdg_suffixes) |suffix| {
+                const candidate = std.fmt.allocPrint(allocator, "{s}{s}", .{ xdg, suffix }) catch null;
+                if (candidate) |path| {
+                    if (tryLoadFromPath(DenConfig, allocator, arena_backing, path)) |loaded| {
+                        return .{
+                            .config = loaded.config,
+                            .source = .{ .path = path, .source_type = .den_jsonc, .owned_path = true },
+                            .arena = loaded.arena,
+                        };
+                    }
+                    allocator.free(path);
+                }
+            }
+        }
     }
 
-    // Try ./package.jsonc with "den" key
-    if (tryLoadDenFromPackageJson(allocator, "package.jsonc")) |config| {
-        return .{
-            .config = config,
-            .source = .{ .path = "package.jsonc", .source_type = .package_jsonc },
-        };
-    }
-
-    // Try config/den.jsonc
-    if (tryLoadFromPath(DenConfig, allocator, "config/den.jsonc")) |config| {
-        return .{
-            .config = config,
-            .source = .{ .path = "config/den.jsonc", .source_type = .den_jsonc },
-        };
-    }
-
-    // Try .config/den.jsonc
-    if (tryLoadFromPath(DenConfig, allocator, ".config/den.jsonc")) |config| {
-        return .{
-            .config = config,
-            .source = .{ .path = ".config/den.jsonc", .source_type = .den_jsonc },
-        };
-    }
-
-    // Try home directory
     if (getenv("HOME")) |home| {
-        // Try ~/.config/den.jsonc
-        const home_config_path = std.fmt.allocPrint(allocator, "{s}/.config/den.jsonc", .{home}) catch null;
-        if (home_config_path) |path| {
-            defer allocator.free(path);
-            if (tryLoadFromPath(DenConfig, allocator, path)) |config| {
-                return .{
-                    .config = config,
-                    .source = .{ .path = null, .source_type = .den_jsonc }, // Don't store allocated path
-                };
+        const home_suffixes = [_][]const u8{ "/.config/den/den.jsonc", "/.config/den.jsonc" };
+        for (home_suffixes) |suffix| {
+            const candidate = std.fmt.allocPrint(allocator, "{s}{s}", .{ home, suffix }) catch null;
+            if (candidate) |path| {
+                if (tryLoadFromPath(DenConfig, allocator, arena_backing, path)) |loaded| {
+                    return .{
+                        .config = loaded.config,
+                        .source = .{ .path = path, .source_type = .den_jsonc, .owned_path = true },
+                        .arena = loaded.arena,
+                    };
+                }
+                allocator.free(path);
             }
         }
 
         // Try ~/package.jsonc with "den" key
         const home_package_path = std.fmt.allocPrint(allocator, "{s}/package.jsonc", .{home}) catch null;
         if (home_package_path) |path| {
-            defer allocator.free(path);
-            if (tryLoadDenFromPackageJson(allocator, path)) |config| {
+            if (tryLoadDenFromPackageJson(allocator, arena_backing, path)) |loaded| {
                 return .{
-                    .config = config,
-                    .source = .{ .path = null, .source_type = .package_jsonc },
+                    .config = loaded.config,
+                    .source = .{ .path = path, .source_type = .package_jsonc, .owned_path = true },
+                    .arena = loaded.arena,
                 };
             }
+            allocator.free(path);
         }
     }
 
@@ -150,19 +178,20 @@ pub fn loadConfigWithPathAndSource(allocator: std.mem.Allocator, custom_path: ?[
     return .{
         .config = DenConfig{},
         .source = .{ .path = null, .source_type = .default },
+        .arena = null,
     };
 }
 
-/// Load config from a specific file path.
-///
-/// Memory model: parsed strings live in a `std.json.Parsed(T)` arena that is
-/// allocated on `std.heap.page_allocator`. We discard the `Parsed` handle and
-/// return only `.value`, which means the arena is intentionally leaked for the
-/// lifetime of the process. This keeps every `[]const u8` inside the returned
-/// `DenConfig` valid forever without forcing every consumer to thread a
-/// `Parsed` through. The OS reclaims the pages at exit. The leak is bounded
-/// by config file size and only happens once at startup.
-fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !DenConfig {
+fn LoadedConfig(comptime T: type) type {
+    return struct {
+        config: T,
+        arena: *std.heap.ArenaAllocator,
+    };
+}
+
+/// Load config from a specific file path, returning both the parsed config and
+/// the owning arena so callers can reclaim all strings on hot-reload or exit.
+fn loadFromFile(allocator: std.mem.Allocator, arena_backing: std.mem.Allocator, path: []const u8) !LoadedConfig(DenConfig) {
     const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch |err| {
         IO.eprint("den: failed to open config file '{s}': {any}\n", .{ path, err }) catch {};
         return error.ConfigFileNotFound;
@@ -180,12 +209,17 @@ fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !DenConfig {
         try content.appendSlice(allocator, buf[0..n]);
     }
 
-    // Remove JSONC comments (same as zig-config does)
     const json = try removeJsoncComments(allocator, content.items);
     defer allocator.free(json);
 
-    // Parse JSON using page_allocator - this memory lives for program lifetime
-    const parsed = std.json.parseFromSlice(DenConfig, std.heap.page_allocator, json, .{
+    const arena = try arena_backing.create(std.heap.ArenaAllocator);
+    arena.* = std.heap.ArenaAllocator.init(arena_backing);
+    errdefer {
+        arena.deinit();
+        arena_backing.destroy(arena);
+    }
+
+    const parsed = std.json.parseFromSliceLeaky(DenConfig, arena.allocator(), json, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
     }) catch |err| {
@@ -193,16 +227,14 @@ fn loadFromFile(allocator: std.mem.Allocator, path: []const u8) !DenConfig {
         return error.ConfigParseError;
     };
 
-    return parsed.value;
+    return .{ .config = parsed, .arena = arena };
 }
 
 /// Try to load config from a path, return null on failure.
-/// See `loadFromFile` for the page-allocator/arena lifetime rationale.
-fn tryLoadFromPath(comptime T: type, allocator: std.mem.Allocator, path: []const u8) ?T {
+fn tryLoadFromPath(comptime T: type, allocator: std.mem.Allocator, arena_backing: std.mem.Allocator, path: []const u8) ?LoadedConfig(T) {
     const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch return null;
     defer file.close(std.Options.debug_io);
 
-    // Read file content
     var content = std.ArrayList(u8).empty;
     defer content.deinit(allocator);
 
@@ -213,18 +245,26 @@ fn tryLoadFromPath(comptime T: type, allocator: std.mem.Allocator, path: []const
         content.appendSlice(allocator, buf[0..n]) catch return null;
     }
 
-    // Remove JSONC comments
     const json = removeJsoncComments(allocator, content.items) catch return null;
     defer allocator.free(json);
 
-    // Parse JSON using page_allocator - this memory lives for program lifetime
-    // and won't trigger GPA leak warnings
-    const parsed = std.json.parseFromSlice(T, std.heap.page_allocator, json, .{
+    const arena = arena_backing.create(std.heap.ArenaAllocator) catch return null;
+    arena.* = std.heap.ArenaAllocator.init(arena_backing);
+    errdefer {
+        arena.deinit();
+        arena_backing.destroy(arena);
+    }
+
+    const parsed = std.json.parseFromSliceLeaky(T, arena.allocator(), json, .{
         .ignore_unknown_fields = true,
         .allocate = .alloc_always,
-    }) catch return null;
+    }) catch {
+        arena.deinit();
+        arena_backing.destroy(arena);
+        return null;
+    };
 
-    return parsed.value;
+    return .{ .config = parsed, .arena = arena };
 }
 
 /// Package.jsonc structure with optional "den" key
@@ -233,39 +273,23 @@ const PackageJsonWithDen = struct {
 };
 
 /// Try to load Den config from package.jsonc "den" key.
-/// See `loadFromFile` for the page-allocator/arena lifetime rationale.
-fn tryLoadDenFromPackageJson(allocator: std.mem.Allocator, path: []const u8) ?DenConfig {
-    const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch return null;
-    defer file.close(std.Options.debug_io);
-
-    // Read file content
-    var content = std.ArrayList(u8).empty;
-    defer content.deinit(allocator);
-
-    var buf: [4096]u8 = undefined;
-    while (true) {
-        const n = readFileChunk(file, &buf) catch break;
-        if (n == 0) break;
-        content.appendSlice(allocator, buf[0..n]) catch return null;
+fn tryLoadDenFromPackageJson(allocator: std.mem.Allocator, arena_backing: std.mem.Allocator, path: []const u8) ?LoadedConfig(DenConfig) {
+    const loaded = tryLoadFromPath(PackageJsonWithDen, allocator, arena_backing, path) orelse return null;
+    if (loaded.config.den) |den_cfg| {
+        return .{ .config = den_cfg, .arena = loaded.arena };
     }
-
-    // Remove JSONC comments
-    const json = removeJsoncComments(allocator, content.items) catch return null;
-    defer allocator.free(json);
-
-    // Parse JSON using page_allocator - this memory lives for program lifetime
-    const parsed = std.json.parseFromSlice(PackageJsonWithDen, std.heap.page_allocator, json, .{
-        .ignore_unknown_fields = true,
-        .allocate = .alloc_always,
-    }) catch return null;
-
-    return parsed.value.den;
+    loaded.arena.deinit();
+    arena_backing.destroy(loaded.arena);
+    return null;
 }
 
-/// Remove JSONC comments (// and /* */) and trailing commas
+/// Remove JSONC comments (// and /* */) and trailing commas in two clean passes
+/// so trailing commas followed by comments (`true, // note\n}`) and
+/// unterminated block comments are handled accurately.
 fn removeJsoncComments(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
-    var output = std.ArrayList(u8).empty;
-    errdefer output.deinit(allocator);
+    // Pass 1: strip // and /* */ comments while preserving string literals.
+    var no_comments = std.ArrayList(u8).empty;
+    defer no_comments.deinit(allocator);
 
     var i: usize = 0;
     var in_string = false;
@@ -275,14 +299,14 @@ fn removeJsoncComments(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
         const c = input[i];
 
         if (escape_next) {
-            try output.append(allocator, c);
+            try no_comments.append(allocator, c);
             escape_next = false;
             i += 1;
             continue;
         }
 
         if (c == '\\' and in_string) {
-            try output.append(allocator, c);
+            try no_comments.append(allocator, c);
             escape_next = true;
             i += 1;
             continue;
@@ -290,55 +314,76 @@ fn removeJsoncComments(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
 
         if (c == '"') {
             in_string = !in_string;
-            try output.append(allocator, c);
+            try no_comments.append(allocator, c);
             i += 1;
             continue;
         }
 
         if (in_string) {
-            try output.append(allocator, c);
+            try no_comments.append(allocator, c);
             i += 1;
             continue;
         }
 
-        // Check for // comment
         if (c == '/' and i + 1 < input.len and input[i + 1] == '/') {
-            // Skip until end of line
-            while (i < input.len and input[i] != '\n') {
-                i += 1;
-            }
+            while (i < input.len and input[i] != '\n') : (i += 1) {}
             continue;
         }
 
-        // Check for /* */ comment
         if (c == '/' and i + 1 < input.len and input[i + 1] == '*') {
             i += 2;
+            var closed = false;
             while (i + 1 < input.len) {
                 if (input[i] == '*' and input[i + 1] == '/') {
                     i += 2;
+                    closed = true;
                     break;
                 }
                 i += 1;
             }
+            // Unterminated block comment consumes through EOF cleanly.
+            if (!closed) i = input.len;
             continue;
         }
 
-        // Handle trailing commas before } or ]
-        if (c == ',') {
-            // Look ahead for } or ] (skipping whitespace)
+        try no_comments.append(allocator, c);
+        i += 1;
+    }
+
+    // Pass 2: strip trailing commas before '}' or ']' outside strings.
+    const clean = no_comments.items;
+    var output = std.ArrayList(u8).empty;
+    errdefer output.deinit(allocator);
+
+    i = 0;
+    in_string = false;
+    escape_next = false;
+
+    while (i < clean.len) : (i += 1) {
+        const c = clean[i];
+        if (escape_next) {
+            try output.append(allocator, c);
+            escape_next = false;
+            continue;
+        }
+        if (c == '\\' and in_string) {
+            try output.append(allocator, c);
+            escape_next = true;
+            continue;
+        }
+        if (c == '"') {
+            in_string = !in_string;
+            try output.append(allocator, c);
+            continue;
+        }
+        if (!in_string and c == ',') {
             var j = i + 1;
-            while (j < input.len and (input[j] == ' ' or input[j] == '\t' or input[j] == '\n' or input[j] == '\r')) {
-                j += 1;
-            }
-            if (j < input.len and (input[j] == '}' or input[j] == ']')) {
-                // Skip the trailing comma
-                i += 1;
+            while (j < clean.len and (clean[j] == ' ' or clean[j] == '\t' or clean[j] == '\n' or clean[j] == '\r')) : (j += 1) {}
+            if (j < clean.len and (clean[j] == '}' or clean[j] == ']')) {
                 continue;
             }
         }
-
         try output.append(allocator, c);
-        i += 1;
     }
 
     return try output.toOwnedSlice(allocator);
@@ -1064,8 +1109,27 @@ test "ValidationResult - format output" {
 
 test "loadFromFile returns FileNotFound for missing file" {
     const allocator = std.testing.allocator;
-    const result = loadFromFile(allocator, "__nonexistent_config_file_xyz123__.jsonc");
+    const result = loadFromFile(allocator, allocator, "__nonexistent_config_file_xyz123__.jsonc");
     try std.testing.expectError(error.ConfigFileNotFound, result);
+}
+
+test "removeJsoncComments strips trailing comma before comment and handles unterminated block comment" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\{
+        \\  "verbose": true, // trailing comma followed by comment
+        \\}
+    ;
+    const cleaned = try removeJsoncComments(allocator, input);
+    defer allocator.free(cleaned);
+    const parsed = try std.json.parseFromSlice(struct { verbose: bool }, allocator, cleaned, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.verbose);
+
+    const unterminated = "{\"verbose\": true} /* never closed";
+    const cleaned2 = try removeJsoncComments(allocator, unterminated);
+    defer allocator.free(cleaned2);
+    try std.testing.expectEqualStrings("{\"verbose\": true} ", cleaned2);
 }
 
 test "ConfigSource default source" {
