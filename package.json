@@ -5,57 +5,27 @@
   "description": "A performant & customizable, cross-platform shell for your terminal.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/stacksjs/den#readme",
+  "homepage": "https://github.com/den-shell/den#readme",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/stacksjs/den.git"
+    "url": "git+https://github.com/den-shell/den.git"
   },
   "bugs": {
-    "url": "https://github.com/stacksjs/den/issues"
+    "url": "https://github.com/den-shell/den/issues"
   },
   "keywords": [
-    "typescript",
+    "zig",
     "shell",
+    "posix",
     "cross-platform",
-    "bun"
-  ],
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    },
-    "./*": {
-      "import": "./dist/*"
-    }
-  },
-  "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "bin": {
-    "den": "./dist/bin/cli.js"
-  },
-  "files": [
-    "README.md",
-    "dist"
+    "terminal"
   ],
   "scripts": {
-    "build": "bun --bun build.ts",
-    "compile": "bun build ./bin/cli.ts --compile --minify --outfile bin/den",
-    "compile:all": "bun run compile:linux-x64 && bun run compile:linux-arm64 && bun run compile:windows-x64 && bun run compile:darwin-x64 && bun run compile:darwin-arm64",
-    "compile:linux-x64": "bun build ./bin/cli.ts --compile --minify --target=bun-linux-x64 --outfile bin/den-linux-x64",
-    "compile:linux-arm64": "bun build ./bin/cli.ts --compile --minify --target=bun-linux-arm64 --outfile bin/den-linux-arm64",
-    "compile:windows-x64": "bun build ./bin/cli.ts --compile --minify --target=bun-windows-x64 --outfile bin/den-windows-x64.exe",
-    "compile:darwin-x64": "bun build ./bin/cli.ts --compile --minify --target=bun-darwin-x64 --outfile bin/den-darwin-x64",
-    "compile:darwin-arm64": "bun build ./bin/cli.ts --compile --minify --target=bun-darwin-arm64 --outfile bin/den-darwin-arm64",
-    "zip": "bun run zip:all",
-    "zip:all": "bun run zip:linux-x64 && bun run zip:linux-arm64 && bun run zip:windows-x64 && bun run zip:darwin-x64 && bun run zip:darwin-arm64",
-    "zip:linux-x64": "zip -j bin/den-linux-x64.zip bin/den-linux-x64",
-    "zip:linux-arm64": "zip -j bin/den-linux-arm64.zip bin/den-linux-arm64",
-    "zip:windows-x64": "zip -j bin/den-windows-x64.zip bin/den-windows-x64.exe",
-    "zip:darwin-x64": "zip -j bin/den-darwin-x64.zip bin/den-darwin-x64",
-    "zip:darwin-arm64": "zip -j bin/den-darwin-arm64.zip bin/den-darwin-arm64",
-    "fresh": "bunx rimraf node_modules/ bun.lock && bun i",
-    "prepublishOnly": "bun --bun run build && bun run compile:all && bun run zip",
-    "test": "bun test",
+    "build": "zig build",
+    "build:release": "zig build -Doptimize=ReleaseSmall",
+    "test": "zig build test-all",
+    "fmt": "zig fmt src/ tests/",
+    "fmt:check": "zig fmt --check src/ tests/",
     "lint": "bunx --bun pickier .",
     "lint:fix": "bunx --bun pickier . --fix",
     "format": "bunx --bun pickier . --format",
@@ -68,14 +38,11 @@
     "release:major": "bunx --bun @stacksjs/bumpx@0.2.12 major --recursive --commit --tag --push --yes",
     "dev:docs": "bun --bun bunpress dev docs",
     "build:docs": "bun --bun bunpress build docs",
-    "preview:docs": "bun --bun bunpress preview docs",
-    "typecheck": "bun --bun tsc --noEmit",
-    "bench": "bun --bun benchmark/index.ts"
+    "preview:docs": "bun --bun bunpress preview docs"
   },
   "devDependencies": {
     "@stacksjs/bunpress": "^0.2.11",
-    "better-dx": "^0.2.15",
-    "typescript": "^7.0.2"
+    "better-dx": "^0.2.15"
   },
   "git-hooks": {
     "pre-commit": {
