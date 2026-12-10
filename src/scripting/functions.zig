@@ -210,28 +210,24 @@ pub const FunctionManager = struct {
     pub fn executeFunction(self: *FunctionManager, shell: *Shell, name: []const u8, args: []const []const u8) error{ FunctionNotFound, CallStackOverflow, OutOfMemory, TooManyArguments }!i32 {
         const func = self.getFunction(name) orelse return error.FunctionNotFound;
 
+        // Snapshot the function body before invoking any commands: the body may
+        // define additional functions (rehashing `self.functions`) or run
+        // `unset -f <name>`, which would invalidate a borrowed `func` pointer.
+        const body_snapshot = try self.copyBody(func.body);
+        defer {
+            for (body_snapshot) |line| self.allocator.free(line);
+            self.allocator.free(body_snapshot);
+        }
+
         // Push call frame
         try self.pushFrame(name, args);
         defer self.popFrame();
 
-        // Set FUNCNAME variable for this function scope
-        const prev_funcname = shell.environment.get("FUNCNAME");
-        const name_copy = self.allocator.dupe(u8, name) catch null;
-        if (name_copy) |nc| {
-            shell.environment.put("FUNCNAME", nc) catch {};
-        }
-        defer {
-            if (prev_funcname) |pf| {
-                shell.environment.put("FUNCNAME", pf) catch {};
-            } else {
-                _ = shell.environment.remove("FUNCNAME");
-            }
-            if (name_copy) |nc| {
-                if (prev_funcname == null or prev_funcname.?.ptr != nc.ptr) {
-                    self.allocator.free(nc);
-                }
-            }
-        }
+        // Bind FUNCNAME inside the function's own local frame instead of
+        // mutating `shell.environment` with a static literal key (which caused
+        // `.rodata` invalid-free on `unset FUNCNAME` / `Shell.deinit` and
+        // double-free on mutation).
+        self.setLocal("FUNCNAME", name) catch {};
 
         var exit_code: i32 = 0;
 
@@ -240,14 +236,14 @@ pub const FunctionManager = struct {
         // the lines that complete it; the shell runs compound commands
         // wherever they appear in the command.
         var line_num: usize = 0;
-        while (line_num < func.body.len) {
-            const trimmed = std.mem.trim(u8, func.body[line_num], &std.ascii.whitespace);
+        while (line_num < body_snapshot.len) {
+            const trimmed = std.mem.trim(u8, body_snapshot[line_num], &std.ascii.whitespace);
             if (trimmed.len == 0 or trimmed[0] == '#') {
                 line_num += 1;
                 continue;
             }
 
-            const collected = try compound.collectCommand(self.allocator, func.body, line_num);
+            const collected = try compound.collectCommand(self.allocator, body_snapshot, line_num);
             defer if (collected.owned) self.allocator.free(collected.text);
             line_num = collected.end + 1;
 
@@ -275,13 +271,18 @@ pub const FunctionManager = struct {
     pub fn setLocal(self: *FunctionManager, name: []const u8, value: []const u8) !void {
         const frame = self.currentFrame() orelse return error.NotInFunction;
 
-        const gop = try frame.local_vars.getOrPut(name);
-        if (gop.found_existing) {
-            self.allocator.free(gop.value_ptr.*);
-        } else {
-            gop.key_ptr.* = try self.allocator.dupe(u8, name);
+        const duped_val = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(duped_val);
+
+        if (frame.local_vars.getPtr(name)) |existing_val| {
+            self.allocator.free(existing_val.*);
+            existing_val.* = duped_val;
+            return;
         }
-        gop.value_ptr.* = try self.allocator.dupe(u8, value);
+
+        const duped_key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(duped_key);
+        try frame.local_vars.put(duped_key, duped_val);
     }
 
     /// Get a local variable from the current function
@@ -563,13 +564,7 @@ pub const FunctionParser = struct {
         } else {
             return error.InvalidFunctionSyntax;
         }
-
-        // Find matching closing brace
-        var body_buffer: [1000][]const u8 = undefined;
-        var body_count: usize = 0;
-        var brace_count: i32 = 0;
-        var found_opening = false;
-        var i = start_line;
+        errdefer self.allocator.free(name);
 
         // A definition that opens and closes on its own line has its whole
         // body between those braces, and the loop below cannot see it: the
@@ -581,10 +576,12 @@ pub const FunctionParser = struct {
             const span = braceSpan(first_line) orelse return error.InvalidFunctionSyntax;
             const inner = std.mem.trim(u8, first_line[span.open + 1 .. span.close], &std.ascii.whitespace);
 
-            body_count = try splitStatements(self.allocator, inner, &body_buffer);
+            var single_buf: [1000][]const u8 = undefined;
+            const single_count = try splitStatements(self.allocator, inner, &single_buf);
+            errdefer for (single_buf[0..single_count]) |s| self.allocator.free(s);
 
-            const body = try self.allocator.alloc([]const u8, body_count);
-            @memcpy(body, body_buffer[0..body_count]);
+            const body = try self.allocator.alloc([]const u8, single_count);
+            @memcpy(body, single_buf[0..single_count]);
 
             // Anything after the closing brace is a separate command sharing
             // the line, as in `g() { echo hi; }; g`. The caller runs it; it was
@@ -597,6 +594,20 @@ pub const FunctionParser = struct {
             return .{ .name = name, .body = body, .end = start, .rest = rest };
         }
 
+        // Find matching closing brace using quote-, escape-, comment-, and
+        // `${...}`-aware scanning so `echo "}"` or `# {` inside a multiline
+        // function body never corrupts the brace depth.
+        var body_list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (body_list.items) |l| self.allocator.free(l);
+            body_list.deinit(self.allocator);
+        }
+        var brace_count: i32 = 0;
+        var found_opening = false;
+        var i = start_line;
+        var in_sq = false;
+        var in_dq = false;
+
         while (i < lines.len) : (i += 1) {
             const line = lines[i];
 
@@ -604,7 +615,48 @@ pub const FunctionParser = struct {
             // definition sits: a closing line can carry a command after it, as
             // in `}; g`, and that command was being dropped.
             var close_at: ?usize = null;
-            for (line, 0..) |c, ci| {
+            var ci: usize = 0;
+            while (ci < line.len) : (ci += 1) {
+                const c = line[ci];
+                if (in_sq) {
+                    if (c == '\'') in_sq = false;
+                    continue;
+                }
+                if (c == '\\' and ci + 1 < line.len) {
+                    ci += 1;
+                    continue;
+                }
+                if (in_dq) {
+                    if (c == '"') in_dq = false;
+                    continue;
+                }
+                if (c == '\'') {
+                    in_sq = true;
+                    continue;
+                }
+                if (c == '"') {
+                    in_dq = true;
+                    continue;
+                }
+                if (c == '#' and (ci == 0 or line[ci - 1] == ' ' or line[ci - 1] == '\t' or line[ci - 1] == ';')) {
+                    break; // rest of line is a comment
+                }
+                // Skip `${...}` parameter expansion braces
+                if (c == '$' and ci + 1 < line.len and line[ci + 1] == '{') {
+                    var pe_depth: usize = 1;
+                    ci += 2;
+                    while (ci < line.len and pe_depth > 0) : (ci += 1) {
+                        if (line[ci] == '\\' and ci + 1 < line.len) {
+                            ci += 1;
+                        } else if (line[ci] == '{') {
+                            pe_depth += 1;
+                        } else if (line[ci] == '}') {
+                            pe_depth -= 1;
+                            if (pe_depth == 0) break;
+                        }
+                    }
+                    continue;
+                }
                 if (c == '{') {
                     brace_count += 1;
                     found_opening = true;
@@ -621,17 +673,16 @@ pub const FunctionParser = struct {
                 if (brace_count > 0) {
                     const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
                     if (trimmed.len > 0 and !std.mem.eql(u8, trimmed, "{")) {
-                        if (body_count >= body_buffer.len) return error.FunctionTooLarge;
-                        body_buffer[body_count] = try self.allocator.dupe(u8, trimmed);
-                        body_count += 1;
+                        const duped = try self.allocator.dupe(u8, trimmed);
+                        errdefer self.allocator.free(duped);
+                        try body_list.append(self.allocator, duped);
                     }
                 }
             }
 
             // Check if we've found the closing brace
             if (found_opening and brace_count == 0) {
-                const body = try self.allocator.alloc([]const u8, body_count);
-                @memcpy(body, body_buffer[0..body_count]);
+                const body = try body_list.toOwnedSlice(self.allocator);
 
                 var rest: []const u8 = "";
                 if (close_at) |ca| {
@@ -677,6 +728,13 @@ pub fn parseTypedParams(allocator: std.mem.Allocator, input: []const u8) ![]Type
 
     var params_buf: [32]TypedParam = undefined;
     var param_count: usize = 0;
+    errdefer {
+        for (params_buf[0..param_count]) |tp| {
+            allocator.free(tp.name);
+            if (tp.type_hint) |t| allocator.free(t);
+            if (tp.default_value) |d| allocator.free(d);
+        }
+    }
 
     var parts = std.mem.splitScalar(u8, inner, ',');
     while (parts.next()) |part| {
@@ -686,8 +744,13 @@ pub fn parseTypedParams(allocator: std.mem.Allocator, input: []const u8) ![]Type
         if (param_count >= params_buf.len) return error.TooManyParameters;
 
         var param = TypedParam{
-            .name = undefined,
+            .name = "",
         };
+        errdefer {
+            if (param.name.len > 0) allocator.free(param.name);
+            if (param.type_hint) |t| allocator.free(t);
+            if (param.default_value) |d| allocator.free(d);
+        }
 
         // Check for rest param: ...name
         if (std.mem.startsWith(u8, p, "...")) {
@@ -712,9 +775,9 @@ pub fn parseTypedParams(allocator: std.mem.Allocator, input: []const u8) ![]Type
             const name_end = paren_pos orelse colon_pos orelse flag_part.len;
             param.name = try allocator.dupe(u8, flag_part[0..name_end]);
 
-            // Parse short flag: (-f)
+            // Parse short flag: (-f) — ensure index pp + 3 is in bounds
             if (paren_pos) |pp| {
-                if (pp + 2 < flag_part.len and flag_part[pp + 1] == '-' and flag_part[pp + 3] == ')') {
+                if (pp + 3 < flag_part.len and flag_part[pp + 1] == '-' and flag_part[pp + 3] == ')') {
                     param.short_flag = flag_part[pp + 2];
                 }
             }

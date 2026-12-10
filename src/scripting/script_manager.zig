@@ -86,34 +86,31 @@ pub const ScriptManager = struct {
         self.cache.deinit();
     }
 
-    /// Load a script from file (with caching)
-    pub fn loadScript(self: *ScriptManager, path: []const u8) ![]const u8 {
+    /// Load a script from file (with caching). Always returns an allocator-owned
+    /// slice so callers can safely free it and cache evictions/reloads during
+    /// script execution cannot invalidate the returned buffer.
+    pub fn loadScript(self: *ScriptManager, path: []const u8) ![]u8 {
         // Check cache first if enabled
         if (self.cache_enabled) {
-            if (try self.getFromCache(path)) |content| {
-                return content;
+            if (try self.getFromCache(path)) |cached_content| {
+                return try self.allocator.dupe(u8, cached_content);
             }
         }
 
         // Load from file
         const content = try self.loadScriptFromFile(path);
+        errdefer self.allocator.free(content);
 
-        // Add to cache (which duplicates the content)
+        // Populate cache with its own copy while returning `content` to caller
         if (self.cache_enabled) {
-            try self.addToCache(path, content);
-            // Free the original since the cache now owns its own copy
-            self.allocator.free(content);
-            // Return the cached copy
-            if (try self.getFromCache(path)) |cached_content| {
-                return cached_content;
-            }
+            self.addToCache(path, content) catch {};
         }
 
         return content;
     }
 
     /// Load script directly from file (bypassing cache)
-    pub fn loadScriptFromFile(self: *ScriptManager, path: []const u8) ![]const u8 {
+    pub fn loadScriptFromFile(self: *ScriptManager, path: []const u8) ![]u8 {
         const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch |err| {
             IO.eprint("den: error loading script '{s}': {}\n", .{ path, err }) catch {};
             return error.ScriptLoadFailed;
@@ -140,17 +137,22 @@ pub const ScriptManager = struct {
             if (n == 0) break;
             total_read += n;
         }
-        const content = buffer[0..total_read];
+        if (total_read < read_size) {
+            const exact = try self.allocator.dupe(u8, buffer[0..total_read]);
+            self.allocator.free(buffer);
+            return exact;
+        }
 
-        return content;
+        return buffer;
     }
 
     /// Reload a script (invalidate cache and reload)
-    pub fn reloadScript(self: *ScriptManager, path: []const u8) ![]const u8 {
-        // Remove from cache if present
+    pub fn reloadScript(self: *ScriptManager, path: []const u8) ![]u8 {
+        // Remove from cache if present (freeing both key and value)
         if (self.cache.fetchRemove(path)) |entry| {
             var cached = entry.value;
             cached.deinit();
+            self.allocator.free(entry.key);
         }
 
         // Load fresh copy
@@ -174,19 +176,12 @@ pub const ScriptManager = struct {
             return null;
         }
 
-        // Skip TTL check for simplicity (file modification time is more reliable)
-
         // Cache hit - return content
         return cached.content;
     }
 
-    /// Add script to cache
+    /// Add script to cache (properly replacing and freeing any existing entry)
     fn addToCache(self: *ScriptManager, path: []const u8, content: []const u8) !void {
-        // Check cache size limit
-        if (self.cache.count() >= self.max_cache_size) {
-            try self.evictOldest();
-        }
-
         // Get file modification time
         const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch return;
         defer file.close(std.Options.debug_io);
@@ -199,16 +194,32 @@ pub const ScriptManager = struct {
             if (c == '\n') line_count += 1;
         }
 
-        // Create cache entry
+        // Allocate new entry fields before mutating cache
+        const cached_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(cached_path);
+        const cached_content = try self.allocator.dupe(u8, content);
+        errdefer self.allocator.free(cached_content);
+
         const cached = CachedScript{
-            .path = try self.allocator.dupe(u8, path),
-            .content = try self.allocator.dupe(u8, content),
+            .path = cached_path,
+            .content = cached_content,
             .mtime_ns = mtime.nanoseconds,
             .line_count = line_count,
             .allocator = self.allocator,
         };
 
-        // Store in cache
+        // If an entry already exists for `path`, replace its value in-place.
+        if (self.cache.getPtr(path)) |existing| {
+            existing.deinit();
+            existing.* = cached;
+            return;
+        }
+
+        // Enforce cache size limit before inserting a new key
+        if (self.cache.count() >= self.max_cache_size) {
+            try self.evictOldest();
+        }
+
         const path_key = try self.allocator.dupe(u8, path);
         errdefer self.allocator.free(path_key);
         try self.cache.put(path_key, cached);
@@ -260,120 +271,36 @@ pub const ScriptManager = struct {
         };
     }
 
-    /// Validate script syntax (basic check)
+    /// Validate script syntax using the full POSIX compound parser.
+    pub fn validateContent(self: *ScriptManager, path: []const u8, content: []const u8) bool {
+        switch (compound.completeness(self.allocator, content)) {
+            .complete => return true,
+            .incomplete => {
+                IO.eprint("den: validation error: incomplete construct or unterminated quote/heredoc in '{s}'\n", .{path}) catch {};
+                return false;
+            },
+            .syntax_error => {
+                IO.eprint("den: validation error: syntax error in '{s}'\n", .{path}) catch {};
+                return false;
+            },
+        }
+    }
+
+    /// Validate script syntax by loading and checking the file.
     pub fn validateScript(self: *ScriptManager, path: []const u8) !bool {
         const content = try self.loadScript(path);
-        defer if (!self.cache_enabled) self.allocator.free(content);
-
-        // Basic validation: check for unmatched quotes, braces
-        var in_single_quote = false;
-        var in_double_quote = false;
-        var brace_count: i32 = 0;
-        var paren_count: i32 = 0;
-        var case_depth: i32 = 0;
-
-        var i: usize = 0;
-        while (i < content.len) : (i += 1) {
-            const c = content[i];
-
-            // Handle escapes
-            if (c == '\\' and i + 1 < content.len) {
-                i += 1;
-                continue;
-            }
-
-            // Handle comments (skip to end of line)
-            // But NOT inside parameter expansions like ${#var}
-            if (!in_single_quote and !in_double_quote and c == '#') {
-                // Check if this # is inside ${...} — look back for unmatched ${
-                if (brace_count <= 0 or i < 2 or content[i - 1] != '{') {
-                    // Check more carefully — if brace_count > 0 we might be in ${...}
-                    // Only treat as comment if brace_count is 0 (not inside any braces)
-                    if (brace_count <= 0) {
-                        while (i < content.len and content[i] != '\n') : (i += 1) {}
-                        continue;
-                    }
-                }
-            }
-
-            // Skip parameter expansions ${...} — don't parse inside them
-            if (!in_single_quote and !in_double_quote and c == '$' and i + 1 < content.len and content[i + 1] == '{') {
-                // Skip to matching }, tracking nesting
-                var depth: i32 = 0;
-                i += 1; // skip $, now at {
-                while (i < content.len) : (i += 1) {
-                    if (content[i] == '\\' and i + 1 < content.len) {
-                        i += 1;
-                        continue;
-                    }
-                    if (content[i] == '{') depth += 1;
-                    if (content[i] == '}') {
-                        depth -= 1;
-                        if (depth <= 0) break;
-                    }
-                }
-                continue;
-            }
-
-            if (!in_double_quote and c == '\'') {
-                in_single_quote = !in_single_quote;
-            } else if (!in_single_quote and c == '"') {
-                in_double_quote = !in_double_quote;
-            } else if (!in_single_quote and !in_double_quote) {
-                // Track case/esac depth to ignore ) in case patterns
-                if (c == 'c' and i + 4 < content.len and
-                    std.mem.eql(u8, content[i .. i + 4], "case") and
-                    (i == 0 or content[i - 1] == ' ' or content[i - 1] == '\n' or content[i - 1] == '\t' or content[i - 1] == ';') and
-                    (i + 4 >= content.len or content[i + 4] == ' ' or content[i + 4] == '\t'))
-                {
-                    case_depth += 1;
-                    i += 3;
-                    continue;
-                }
-                if (c == 'e' and i + 4 <= content.len and
-                    std.mem.eql(u8, content[i .. i + 4], "esac") and
-                    (i == 0 or content[i - 1] == ' ' or content[i - 1] == '\n' or content[i - 1] == '\t' or content[i - 1] == ';') and
-                    (i + 4 >= content.len or content[i + 4] == ' ' or content[i + 4] == '\n' or content[i + 4] == '\t' or content[i + 4] == ';'))
-                {
-                    case_depth -= 1;
-                    i += 3;
-                    continue;
-                }
-
-                if (c == '{') brace_count += 1;
-                if (c == '}') brace_count -= 1;
-                if (c == '(') paren_count += 1;
-                // In case blocks, ) is a pattern terminator, not a closing paren
-                if (c == ')' and case_depth <= 0) paren_count -= 1;
-            }
-        }
-
-        if (in_single_quote or in_double_quote) {
-            IO.eprint("den: validation error: unmatched quotes in '{s}'\n", .{path}) catch {};
-            return false;
-        }
-
-        if (brace_count != 0) {
-            IO.eprint("den: validation error: unmatched braces in '{s}'\n", .{path}) catch {};
-            return false;
-        }
-
-        if (paren_count != 0) {
-            IO.eprint("den: validation error: unmatched parentheses in '{s}'\n", .{path}) catch {};
-            return false;
-        }
-
-        return true;
+        defer self.allocator.free(content);
+        return self.validateContent(path, content);
     }
 
     /// Execute script with enhanced error handling
     pub fn executeScript(self: *ScriptManager, shell: *Shell, path: []const u8, args: []const []const u8) anyerror!ScriptResult {
-        // Load script (may use cache)
+        // Load script (always owned by caller, safe against cache eviction)
         const content = try self.loadScript(path);
-        defer if (!self.cache_enabled) self.allocator.free(content);
+        defer self.allocator.free(content);
 
         // Validate before execution
-        if (!try self.validateScript(path)) {
+        if (!self.validateContent(path, content)) {
             return ScriptResult{
                 .exit_code = 1,
                 .line_executed = 0,
@@ -383,31 +310,44 @@ pub const ScriptManager = struct {
 
         try shell.setPositionalArguments(path, args);
 
-        // Convert lines to array for control flow processing.
-        //
-        // Split on newlines QUOTE-AWARE: a newline inside single/double quotes
-        // does not end a logical line, so a multi-line quoted value like
-        //   export X="line1
-        //   line2"
-        // stays a single command. This mirrors the shell's `source` builtin
-        // (see misc_builtins.builtinSource); a naive split-on-\n would execute
-        // `line2"` as its own (bogus) command.
-        var lines_buffer: [10000][]const u8 = undefined;
-        var lines_count: usize = 0;
+        // Convert lines to array for control flow processing using a heap
+        // ArrayList (avoiding 160 KB stack buffers and leaks on error).
+        var lines_list: std.ArrayList([]const u8) = .empty;
+        defer {
+            for (lines_list.items) |line| {
+                self.allocator.free(line);
+            }
+            lines_list.deinit(self.allocator);
+        }
         {
             var line_start: usize = 0;
             var in_sq = false;
             var in_dq = false;
+            var in_comment = false;
             var escaped = false;
             var ci: usize = 0;
             while (ci < content.len) : (ci += 1) {
+                const ch = content[ci];
+                if (in_comment) {
+                    if (ch == '\n') {
+                        in_comment = false;
+                        const duped = try self.allocator.dupe(u8, content[line_start..ci]);
+                        errdefer self.allocator.free(duped);
+                        try lines_list.append(self.allocator, duped);
+                        line_start = ci + 1;
+                    }
+                    continue;
+                }
                 if (escaped) {
                     escaped = false;
                     continue;
                 }
-                const ch = content[ci];
                 if (ch == '\\' and !in_sq) {
                     escaped = true;
+                    continue;
+                }
+                if (!in_sq and !in_dq and ch == '#' and (ci == line_start or content[ci - 1] == ' ' or content[ci - 1] == '\t' or content[ci - 1] == ';')) {
+                    in_comment = true;
                     continue;
                 }
                 if (ch == '\'' and !in_dq) {
@@ -415,26 +355,21 @@ pub const ScriptManager = struct {
                 } else if (ch == '"' and !in_sq) {
                     in_dq = !in_dq;
                 } else if (ch == '\n' and !in_sq and !in_dq) {
-                    if (lines_count >= lines_buffer.len) return error.TooManyLines;
-                    lines_buffer[lines_count] = try self.allocator.dupe(u8, content[line_start..ci]);
-                    lines_count += 1;
+                    const duped = try self.allocator.dupe(u8, content[line_start..ci]);
+                    errdefer self.allocator.free(duped);
+                    try lines_list.append(self.allocator, duped);
                     line_start = ci + 1;
                 }
             }
             // Trailing segment after the last newline (or the whole content if
             // it had no unquoted newline).
             if (line_start < content.len) {
-                if (lines_count >= lines_buffer.len) return error.TooManyLines;
-                lines_buffer[lines_count] = try self.allocator.dupe(u8, content[line_start..content.len]);
-                lines_count += 1;
+                const duped = try self.allocator.dupe(u8, content[line_start..content.len]);
+                errdefer self.allocator.free(duped);
+                try lines_list.append(self.allocator, duped);
             }
         }
-        const lines = lines_buffer[0..lines_count];
-        defer {
-            for (lines) |line| {
-                self.allocator.free(line);
-            }
-        }
+        const lines = lines_list.items;
 
         // Execute with control flow support
         var line_num: usize = 0;
