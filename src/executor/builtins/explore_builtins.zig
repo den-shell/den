@@ -95,7 +95,7 @@ const ExploreData = struct {
             .json_array_of_objects => {
                 for (self.rows) |row| {
                     for (row) |cell| {
-                        if (cell.text.len > 0) allocator.free(cell.text);
+                        if (cell.owned and cell.text.len > 0) allocator.free(cell.text);
                     }
                     allocator.free(row);
                 }
@@ -108,7 +108,7 @@ const ExploreData = struct {
                 for (self.keys) |k| allocator.free(k);
                 if (self.keys.len > 0) allocator.free(self.keys);
                 for (self.values) |v| {
-                    if (v.text.len > 0) allocator.free(v.text);
+                    if (v.owned and v.text.len > 0) allocator.free(v.text);
                 }
                 if (self.values.len > 0) allocator.free(self.values);
             },
@@ -131,6 +131,7 @@ const CellKind = enum {
 const CellValue = struct {
     text: []const u8,
     kind: CellKind,
+    owned: bool = true,
 };
 
 // ---------------------------------------------------------------------------
@@ -224,7 +225,7 @@ const KeyResult = struct {
     ch: u8 = 0,
 };
 
-fn readStdin(buf: []u8) !usize {
+fn readTty(tty_fd: if (builtin.os.tag == .windows) void else posix.fd_t, buf: []u8) !usize {
     if (builtin.os.tag == .windows) {
         const handle = @import("windows_compat").GetStdHandle(@import("windows_compat").STD_INPUT_HANDLE) orelse return error.Unexpected;
         var bytes_read: u32 = 0;
@@ -232,13 +233,13 @@ fn readStdin(buf: []u8) !usize {
         if (success == 0) return error.Unexpected;
         return @intCast(bytes_read);
     } else {
-        return std.posix.read(std.posix.STDIN_FILENO, buf);
+        return std.posix.read(tty_fd, buf);
     }
 }
 
-fn readKey() !KeyResult {
+fn readKey(tty_fd: if (builtin.os.tag == .windows) void else posix.fd_t) !KeyResult {
     var buf: [1]u8 = undefined;
-    const n = readStdin(&buf) catch |err| {
+    const n = readTty(tty_fd, &buf) catch |err| {
         if (err == error.WouldBlock) return .{ .key = .none };
         return err;
     };
@@ -249,16 +250,16 @@ fn readKey() !KeyResult {
     if (c == 0x1b) {
         // Possible escape sequence
         var seq: [5]u8 = undefined;
-        const n2 = readStdin(seq[0..1]) catch return .{ .key = .escape };
+        const n2 = readTty(tty_fd, seq[0..1]) catch return .{ .key = .escape };
         if (n2 == 0) return .{ .key = .escape };
 
         if (seq[0] == '[') {
-            const n3 = readStdin(seq[1..2]) catch return .{ .key = .escape };
+            const n3 = readTty(tty_fd, seq[1..2]) catch return .{ .key = .escape };
             if (n3 == 0) return .{ .key = .escape };
 
             // Check for extended sequences like [1;5A, [H, [F, [5~, [6~
             if (seq[1] >= '0' and seq[1] <= '9') {
-                const n4 = readStdin(seq[2..3]) catch return .{ .key = .escape };
+                const n4 = readTty(tty_fd, seq[2..3]) catch return .{ .key = .escape };
                 if (n4 > 0 and seq[2] == '~') {
                     return switch (seq[1]) {
                         '1' => .{ .key = .home },
@@ -284,7 +285,7 @@ fn readKey() !KeyResult {
                 else => .{ .key = .none },
             };
         } else if (seq[0] == 'O') {
-            const n3 = readStdin(seq[1..2]) catch return .{ .key = .escape };
+            const n3 = readTty(tty_fd, seq[1..2]) catch return .{ .key = .escape };
             if (n3 == 0) return .{ .key = .escape };
             return switch (seq[1]) {
                 'H' => .{ .key = .home },
@@ -400,7 +401,12 @@ fn buildTableData(allocator: std.mem.Allocator, items: []const std.json.Value, r
 
     const num_cols = col_set.count();
     const columns = try allocator.alloc([]const u8, num_cols);
+    errdefer allocator.free(columns);
     const col_widths = try allocator.alloc(usize, num_cols);
+    errdefer allocator.free(col_widths);
+
+    var cols_filled: usize = 0;
+    errdefer for (columns[0..cols_filled]) |col| allocator.free(col);
 
     var kit = col_set.iterator();
     var ci: usize = 0;
@@ -408,29 +414,48 @@ fn buildTableData(allocator: std.mem.Allocator, items: []const std.json.Value, r
         const name = try allocator.dupe(u8, entry.key_ptr.*);
         columns[ci] = name;
         col_widths[ci] = name.len;
+        cols_filled = ci + 1;
         ci += 1;
     }
 
     // Build rows
     const rows = try allocator.alloc([]CellValue, items.len);
+    errdefer allocator.free(rows);
+    var rows_filled: usize = 0;
+    errdefer for (rows[0..rows_filled]) |r| {
+        for (r) |cell| {
+            if (cell.owned and cell.text.len > 0) allocator.free(cell.text);
+        }
+        allocator.free(r);
+    };
+
     for (items, 0..) |item, ri| {
         const row = try allocator.alloc(CellValue, num_cols);
+        var cells_filled: usize = 0;
+        errdefer {
+            for (row[0..cells_filled]) |cell| {
+                if (cell.owned and cell.text.len > 0) allocator.free(cell.text);
+            }
+            allocator.free(row);
+        }
         for (columns, 0..) |col, cj| {
             if (item == .object) {
                 if (item.object.get(col)) |val| {
-                    const cell = jsonValueToCell(allocator, val) catch CellValue{ .text = "<error>", .kind = .other };
+                    const cell = try jsonValueToCell(allocator, val);
                     row[cj] = cell;
                     if (cell.text.len > col_widths[cj]) {
                         col_widths[cj] = @min(cell.text.len, MAX_TRUNCATED_VALUE);
                     }
                 } else {
-                    row[cj] = CellValue{ .text = "", .kind = .null_val };
+                    row[cj] = CellValue{ .text = "", .kind = .null_val, .owned = false };
                 }
             } else {
-                row[cj] = CellValue{ .text = "", .kind = .null_val };
+                row[cj] = CellValue{ .text = "", .kind = .null_val, .owned = false };
             }
+            cells_filled = cj + 1;
         }
         rows[ri] = row;
+        rows_filled = ri + 1;
     }
 
     return ExploreData{
@@ -454,13 +479,18 @@ fn buildRecordData(allocator: std.mem.Allocator, obj: std.json.ObjectMap, raw: [
 
     var keys_filled: usize = 0;
     errdefer for (keys[0..keys_filled]) |k| allocator.free(k);
+    var vals_filled: usize = 0;
+    errdefer for (values[0..vals_filled]) |v| {
+        if (v.owned and v.text.len > 0) allocator.free(v.text);
+    };
 
     var it = obj.iterator();
     var i: usize = 0;
     while (it.next()) |entry| {
         keys[i] = try allocator.dupe(u8, entry.key_ptr.*);
         keys_filled = i + 1;
-        values[i] = jsonValueToCell(allocator, entry.value_ptr.*) catch CellValue{ .text = "<error>", .kind = .other };
+        values[i] = try jsonValueToCell(allocator, entry.value_ptr.*);
+        vals_filled = i + 1;
         i += 1;
     }
 
@@ -478,8 +508,13 @@ fn buildRecordData(allocator: std.mem.Allocator, obj: std.json.ObjectMap, raw: [
 
 fn buildJsonLinesData(allocator: std.mem.Allocator, items: []const std.json.Value, raw: []const u8) !ExploreData {
     const lines = try allocator.alloc([]const u8, items.len);
+    errdefer allocator.free(lines);
+    var filled: usize = 0;
+    errdefer for (lines[0..filled]) |l| allocator.free(l);
+
     for (items, 0..) |item, i| {
-        lines[i] = jsonValueToString(allocator, item) catch "<error>";
+        lines[i] = try jsonValueToString(allocator, item);
+        filled = i + 1;
     }
 
     return ExploreData{
@@ -545,10 +580,11 @@ fn makeTextData(allocator: std.mem.Allocator, raw: []const u8) !ExploreData {
 
 fn jsonValueToCell(allocator: std.mem.Allocator, val: std.json.Value) !CellValue {
     return switch (val) {
-        .null => CellValue{ .text = "null", .kind = .null_val },
+        .null => CellValue{ .text = try allocator.dupe(u8, "null"), .kind = .null_val, .owned = true },
         .bool => |b| CellValue{
-            .text = if (b) "true" else "false",
+            .text = try allocator.dupe(u8, if (b) "true" else "false"),
             .kind = .boolean,
+            .owned = true,
         },
         .integer => |i| CellValue{
             .text = try std.fmt.allocPrint(allocator, "{d}", .{i}),
@@ -849,12 +885,13 @@ fn renderStatusBar(writer: *BufferedStdoutWriter, state: *const ExploreState) !v
         };
 
         const total = state.data.totalRows();
-        const pct: usize = if (total == 0) 100 else (state.cursor_row + 1) * 100 / total;
+        const display_row: usize = if (total == 0) 0 else state.cursor_row + 1;
+        const pct: usize = if (total == 0) 100 else display_row * 100 / total;
 
         // Left side: mode + position
-        try writer.print(" {s}  row {d}/{d} ({d}%%)", .{
+        try writer.print(" {s}  row {d}/{d} ({d}%)", .{
             mode_label,
-            state.cursor_row + 1,
+            display_row,
             total,
             pct,
         });
@@ -868,9 +905,9 @@ fn renderStatusBar(writer: *BufferedStdoutWriter, state: *const ExploreState) !v
         const hints = " q:quit  /search  arrows:navigate ";
         // Calculate left side length (approximate)
         var left_buf: [128]u8 = undefined;
-        const left_str = std.fmt.bufPrint(&left_buf, " {s}  row {d}/{d} ({d}%%)", .{
+        const left_str = std.fmt.bufPrint(&left_buf, " {s}  row {d}/{d} ({d}%)", .{
             mode_label,
-            state.cursor_row + 1,
+            display_row,
             total,
             pct,
         }) catch "";
@@ -973,8 +1010,9 @@ fn searchForwardAllColumns(state: *ExploreState, from_row: usize) ?usize {
     if (state.search_len == 0) return null;
     const pattern = state.search_buf[0..state.search_len];
     const total = state.data.totalRows();
+    if (total == 0) return null;
 
-    var row = from_row;
+    var row = from_row % total;
     var checked: usize = 0;
     while (checked < total) : (checked += 1) {
         if (searchAllColumns(state, row, pattern)) {
@@ -1037,13 +1075,31 @@ fn writeRepeat(writer: *BufferedStdoutWriter, ch: u8, count: usize) !void {
 
 const RawTerminal = struct {
     original: if (builtin.os.tag == .windows) ?u32 else ?std.posix.termios = null,
+    tty_fd: if (builtin.os.tag == .windows) void else posix.fd_t = if (builtin.os.tag == .windows) {} else posix.STDIN_FILENO,
+    owns_tty_fd: bool = false,
 
     fn enable(self: *RawTerminal) !void {
         if (builtin.os.tag == .windows) return;
 
-        const fd = posix.STDIN_FILENO;
+        // When data is piped into `explore` (`cat data.json | explore`),
+        // STDIN_FILENO is a pipe at EOF rather than a TTY. Open `/dev/tty`
+        // for interactive keyboard input and terminal raw mode.
+        var fd: posix.fd_t = posix.STDIN_FILENO;
+        var opened_tty = false;
+        if (std.c.isatty(fd) == 0) {
+            const raw_fd = std.c.open("/dev/tty", .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+            if (raw_fd < 0) return error.NotATerminal;
+            fd = raw_fd;
+            opened_tty = true;
+        }
+        errdefer if (opened_tty) {
+            _ = std.c.close(fd);
+        };
+
         var termios = try terminal_mode.get(fd);
         self.original = termios;
+        self.tty_fd = fd;
+        self.owns_tty_fd = opened_tty;
 
         termios.lflag.ECHO = false;
         termios.lflag.ICANON = false;
@@ -1056,8 +1112,6 @@ const RawTerminal = struct {
         termios.iflag.INPCK = false;
         termios.iflag.ISTRIP = false;
 
-        termios.oflag.OPOST = false;
-
         termios.cflag.CSIZE = .CS8;
 
         termios.cc[@backingInt(std.posix.V.MIN)] = 0;
@@ -1069,7 +1123,13 @@ const RawTerminal = struct {
     fn disable(self: *RawTerminal) void {
         if (builtin.os.tag == .windows) return;
         if (self.original) |orig| {
-            terminal_mode.set(posix.STDIN_FILENO, .FLUSH, orig) catch {};
+            terminal_mode.set(self.tty_fd, .FLUSH, orig) catch {};
+            self.original = null;
+        }
+        if (self.owns_tty_fd) {
+            _ = std.c.close(self.tty_fd);
+            self.owns_tty_fd = false;
+            self.tty_fd = posix.STDIN_FILENO;
         }
     }
 };
@@ -1185,7 +1245,7 @@ pub fn exploreCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !
 
     // Main event loop
     while (true) {
-        const kr = readKey() catch break;
+        const kr = readKey(raw.tty_fd) catch break;
 
         // Refresh terminal size on each iteration (cheap syscall)
         const new_size = getTerminalSize();
@@ -1280,8 +1340,9 @@ pub fn exploreCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !
                 },
                 .char_n => {
                     // Find next match
-                    if (state.search_len > 0) {
-                        const start = (state.cursor_row + 1) % state.data.totalRows();
+                    const total = state.data.totalRows();
+                    if (state.search_len > 0 and total > 0) {
+                        const start = (state.cursor_row + 1) % total;
                         if (searchForwardAllColumns(&state, start)) |found| {
                             state.cursor_row = found;
                             state.search_match_row = found;
@@ -1330,4 +1391,30 @@ pub fn exploreCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !
     }
 
     return 0;
+}
+
+test "explore parseInputData and deinit handles null, bool, and empty JSON safely" {
+    const allocator = std.testing.allocator;
+
+    const samples = [_][]const u8{
+        "{\"flag\":true,\"other\":false,\"nothing\":null,\"count\":42}",
+        "[{\"a\":true,\"b\":null},{\"a\":false,\"c\":\"ok\"}]",
+        "{}",
+        "[]",
+        "[{}]",
+    };
+
+    for (samples) |sample| {
+        var data = try parseInputData(allocator, sample);
+        defer data.deinit(allocator);
+
+        var state = ExploreState{
+            .data = data,
+            .view = .table,
+        };
+        state.search_buf[0] = 'a';
+        state.search_len = 1;
+        state.clampScroll();
+        _ = searchForwardAllColumns(&state, 0);
+    }
 }
