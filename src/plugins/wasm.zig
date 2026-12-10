@@ -24,6 +24,30 @@ pub const Error = error{
     OutOfMemory,
     ExportNotFound,
     TypeMismatch,
+    ResourceLimit,
+};
+
+pub const MAX_MEM_PAGES: u32 = 256; // 16 MiB
+pub const MAX_TYPES: u32 = 4096;
+pub const MAX_FUNCS: u32 = 4096;
+pub const MAX_LOCALS: u32 = 4096;
+pub const MAX_EXPORTS: u32 = 4096;
+pub const MAX_GLOBALS: u32 = 1024;
+pub const MAX_DATA_SEGMENTS: u32 = 1024;
+pub const MAX_CALL_DEPTH: u32 = 128;
+pub const MAX_BLOCK_DEPTH: u32 = 256;
+pub const MAX_STACK_DEPTH: usize = 4096;
+pub const DEFAULT_FUEL: u64 = 10_000_000;
+
+pub const Global = struct {
+    val_type: ValType,
+    mutable: bool,
+    init_value: i64,
+};
+
+pub const DataSegment = struct {
+    offset: u32,
+    bytes: []const u8,
 };
 
 pub const ValType = enum(u8) { i32 = 0x7f, i64 = 0x7e, f32 = 0x7d, f64 = 0x7c, other = 0 };
@@ -63,7 +87,7 @@ const Reader = struct {
     }
 
     fn bytesN(self: *Reader, n: usize) ![]const u8 {
-        if (self.pos + n > self.bytes.len) return Error.Truncated;
+        if (n > self.bytes.len - self.pos) return Error.Truncated;
         const s = self.bytes[self.pos .. self.pos + n];
         self.pos += n;
         return s;
@@ -71,37 +95,41 @@ const Reader = struct {
 
     fn uleb(self: *Reader) !u64 {
         var result: u64 = 0;
-        var shift: u6 = 0;
+        var shift: u7 = 0;
         while (true) {
             const b = try self.byte();
-            result |= @as(u64, b & 0x7f) << shift;
+            if (shift >= 64) return Error.Malformed;
+            if (shift == 63 and (b & 0x7e) != 0) return Error.Malformed;
+            result |= @as(u64, b & 0x7f) << @intCast(shift);
             if (b & 0x80 == 0) break;
             shift += 7;
-            if (shift >= 64) return Error.Malformed;
         }
         return result;
     }
 
     fn uleb32(self: *Reader) !u32 {
-        return @intCast(try self.uleb());
+        const v = try self.uleb();
+        if (v > std.math.maxInt(u32)) return Error.Malformed;
+        return @intCast(v);
     }
 
     fn sleb(self: *Reader, comptime T: type) !T {
         const bits = @typeInfo(T).int.bits;
         var result: i64 = 0;
-        var shift: u6 = 0;
+        var shift: u7 = 0;
         var b: u8 = 0;
         while (true) {
             b = try self.byte();
-            result |= @as(i64, b & 0x7f) << shift;
+            if (shift >= 64) return Error.Malformed;
+            const masked: u64 = @as(u64, b & 0x7f) << @intCast(shift);
+            result |= @bitCast(masked);
             shift += 7;
             if (b & 0x80 == 0) break;
-            if (shift >= 64) return Error.Malformed;
+            if (shift > bits + 6) return Error.Malformed;
         }
         if (shift < 64 and (b & 0x40) != 0) {
-            result |= @as(i64, -1) << shift;
+            result |= @as(i64, -1) << @intCast(shift);
         }
-        _ = bits;
         return @truncate(result);
     }
 };
@@ -115,6 +143,8 @@ pub const Module = struct {
     types: []FuncType = &.{},
     funcs: []Func = &.{},
     exports: []Export = &.{},
+    globals: []Global = &.{},
+    data_segments: []DataSegment = &.{},
     mem_min_pages: u32 = 0,
     num_imported_funcs: u32 = 0,
 
@@ -129,6 +159,9 @@ pub const Module = struct {
         a.free(self.funcs);
         for (self.exports) |e| a.free(e.name);
         a.free(self.exports);
+        a.free(self.globals);
+        for (self.data_segments) |seg| a.free(seg.bytes);
+        a.free(self.data_segments);
     }
 
     /// Parse a WebAssembly binary module.
@@ -142,22 +175,39 @@ pub const Module = struct {
         var module = Module{ .allocator = allocator };
         errdefer module.deinit();
 
+        var seen_sections: u16 = 0;
+        var has_code_section = false;
+
         while (r.pos < wasm.len) {
             const section_id = try r.byte();
             const section_len = try r.uleb32();
-            const section_start = r.pos;
             const section_bytes = try r.bytesN(section_len);
-            _ = section_start;
+
+            if (section_id != 0 and section_id < 16) {
+                const bit: u16 = @as(u16, 1) << @intCast(section_id);
+                if (seen_sections & bit != 0) return Error.Malformed;
+                seen_sections |= bit;
+            }
 
             switch (section_id) {
                 1 => try module.parseTypes(section_bytes),
                 2 => try module.parseImports(section_bytes),
                 3 => try module.parseFunctions(section_bytes),
                 5 => try module.parseMemory(section_bytes),
+                6 => try module.parseGlobals(section_bytes),
                 7 => try module.parseExports(section_bytes),
-                10 => try module.parseCode(section_bytes),
-                else => {}, // skip custom/table/global/data/etc.
+                10 => {
+                    try module.parseCode(section_bytes);
+                    has_code_section = true;
+                },
+                11 => try module.parseData(section_bytes),
+                else => {}, // skip custom/table/element/start sections
             }
+        }
+
+        if (module.funcs.len > 0 and !has_code_section) return Error.Malformed;
+        for (module.funcs) |f| {
+            if (f.type_index >= module.types.len) return Error.Malformed;
         }
         return module;
     }
@@ -165,6 +215,7 @@ pub const Module = struct {
     fn parseTypes(self: *Module, bytes: []const u8) !void {
         var r = Reader{ .bytes = bytes };
         const count = try r.uleb32();
+        if (count > MAX_TYPES) return Error.ResourceLimit;
         var list = try self.allocator.alloc(FuncType, count);
         var filled: usize = 0;
         errdefer {
@@ -178,11 +229,14 @@ pub const Module = struct {
             const form = try r.byte();
             if (form != 0x60) return Error.Malformed; // func type
             const np = try r.uleb32();
+            if (np > MAX_LOCALS) return Error.ResourceLimit;
             var params = try self.allocator.alloc(ValType, np);
             errdefer self.allocator.free(params);
             for (0..np) |k| params[k] = valType(try r.byte());
             const nr = try r.uleb32();
+            if (nr > MAX_LOCALS) return Error.ResourceLimit;
             var results = try self.allocator.alloc(ValType, nr);
+            errdefer self.allocator.free(results);
             for (0..nr) |k| results[k] = valType(try r.byte());
             list[i] = .{ .params = params, .results = results };
             filled += 1;
@@ -193,6 +247,7 @@ pub const Module = struct {
     fn parseImports(self: *Module, bytes: []const u8) !void {
         var r = Reader{ .bytes = bytes };
         const count = try r.uleb32();
+        if (count > MAX_FUNCS) return Error.ResourceLimit;
         var imported_funcs: u32 = 0;
         for (0..count) |_| {
             const mod_len = try r.uleb32();
@@ -223,9 +278,13 @@ pub const Module = struct {
     fn parseFunctions(self: *Module, bytes: []const u8) !void {
         var r = Reader{ .bytes = bytes };
         const count = try r.uleb32();
+        if (count > MAX_FUNCS) return Error.ResourceLimit;
         var list = try self.allocator.alloc(Func, count);
+        errdefer self.allocator.free(list);
         for (0..count) |i| {
-            list[i] = .{ .type_index = try r.uleb32(), .locals = &.{}, .code = &.{} };
+            const type_idx = try r.uleb32();
+            if (type_idx >= self.types.len) return Error.Malformed;
+            list[i] = .{ .type_index = type_idx, .locals = &.{}, .code = &.{} };
         }
         self.funcs = list;
     }
@@ -235,13 +294,36 @@ pub const Module = struct {
         const count = try r.uleb32();
         if (count == 0) return;
         const flags = try r.byte();
-        self.mem_min_pages = try r.uleb32();
+        const min_pages = try r.uleb32();
+        if (min_pages > MAX_MEM_PAGES) return Error.ResourceLimit;
+        self.mem_min_pages = min_pages;
         if (flags & 1 != 0) _ = try r.uleb32(); // max
+    }
+
+    fn parseGlobals(self: *Module, bytes: []const u8) !void {
+        var r = Reader{ .bytes = bytes };
+        const count = try r.uleb32();
+        if (count > MAX_GLOBALS) return Error.ResourceLimit;
+        var list = try self.allocator.alloc(Global, count);
+        errdefer self.allocator.free(list);
+        for (0..count) |i| {
+            const vt = valType(try r.byte());
+            const mut_byte = try r.byte();
+            if (mut_byte != 0 and mut_byte != 1) return Error.Malformed;
+            const init_val = try evalConstExpr(&r);
+            list[i] = .{
+                .val_type = vt,
+                .mutable = mut_byte == 1,
+                .init_value = init_val,
+            };
+        }
+        self.globals = list;
     }
 
     fn parseExports(self: *Module, bytes: []const u8) !void {
         var r = Reader{ .bytes = bytes };
         const count = try r.uleb32();
+        if (count > MAX_EXPORTS) return Error.ResourceLimit;
         var list = try self.allocator.alloc(Export, count);
         var filled: usize = 0;
         errdefer {
@@ -269,8 +351,8 @@ pub const Module = struct {
     fn parseCode(self: *Module, bytes: []const u8) !void {
         var r = Reader{ .bytes = bytes };
         const count = try r.uleb32();
+        if (count != self.funcs.len) return Error.Malformed;
         for (0..count) |i| {
-            if (i >= self.funcs.len) return Error.Malformed;
             const body_len = try r.uleb32();
             const body = try r.bytesN(body_len);
             var br = Reader{ .bytes = body };
@@ -280,11 +362,55 @@ pub const Module = struct {
             for (0..local_decls) |_| {
                 const n = try br.uleb32();
                 const t = valType(try br.byte());
+                if (locals.items.len + @as(usize, n) > MAX_LOCALS) return Error.ResourceLimit;
                 for (0..n) |_| try locals.append(self.allocator, t);
             }
             self.funcs[i].locals = try locals.toOwnedSlice(self.allocator);
             self.funcs[i].code = body[br.pos..];
         }
+    }
+
+    fn parseData(self: *Module, bytes: []const u8) !void {
+        var r = Reader{ .bytes = bytes };
+        const count = try r.uleb32();
+        if (count > MAX_DATA_SEGMENTS) return Error.ResourceLimit;
+        var list = std.ArrayList(DataSegment).empty;
+        errdefer {
+            for (list.items) |seg| self.allocator.free(seg.bytes);
+            list.deinit(self.allocator);
+        }
+        for (0..count) |_| {
+            const flags = try r.uleb32();
+            if (flags == 0) {
+                // Active data segment for memory 0
+                const offset_i64 = try evalConstExpr(&r);
+                const offset: u32 = @truncate(@as(u64, @bitCast(offset_i64)));
+                const seg_len = try r.uleb32();
+                const raw = try r.bytesN(seg_len);
+                const duped = try self.allocator.dupe(u8, raw);
+                errdefer self.allocator.free(duped);
+                try list.append(self.allocator, .{ .offset = offset, .bytes = duped });
+            } else if (flags == 1) {
+                // Passive segment: skip bytes
+                const seg_len = try r.uleb32();
+                _ = try r.bytesN(seg_len);
+            } else if (flags == 2) {
+                // Active segment with explicit memidx
+                const mem_idx = try r.uleb32();
+                const offset_i64 = try evalConstExpr(&r);
+                const seg_len = try r.uleb32();
+                const raw = try r.bytesN(seg_len);
+                if (mem_idx == 0) {
+                    const offset: u32 = @truncate(@as(u64, @bitCast(offset_i64)));
+                    const duped = try self.allocator.dupe(u8, raw);
+                    errdefer self.allocator.free(duped);
+                    try list.append(self.allocator, .{ .offset = offset, .bytes = duped });
+                }
+            } else {
+                return Error.Malformed;
+            }
+        }
+        self.data_segments = try list.toOwnedSlice(self.allocator);
     }
 
     pub fn findExport(self: *const Module, name: []const u8, kind: ExportKind) ?Export {
@@ -294,6 +420,18 @@ pub const Module = struct {
         return null;
     }
 };
+
+fn evalConstExpr(r: *Reader) !i64 {
+    const op = try r.byte();
+    const val: i64 = switch (op) {
+        0x41 => try r.sleb(i32),
+        0x42 => try r.sleb(i64),
+        else => return Error.Unsupported,
+    };
+    const end_op = try r.byte();
+    if (end_op != 0x0b) return Error.Malformed;
+    return val;
+}
 
 fn valType(b: u8) ValType {
     return switch (b) {
@@ -325,25 +463,47 @@ pub const Instance = struct {
     module: *const Module,
     allocator: std.mem.Allocator,
     memory: []u8,
+    globals: []i64,
     stack: std.ArrayList(i64),
+    fuel: u64 = DEFAULT_FUEL,
+    call_depth: u32 = 0,
 
     pub fn init(allocator: std.mem.Allocator, module: *const Module) !Instance {
-        const mem = try allocator.alloc(u8, @as(usize, module.mem_min_pages) * 64 * 1024);
+        if (module.mem_min_pages > MAX_MEM_PAGES) return Error.ResourceLimit;
+        const mem_size = std.math.mul(usize, @as(usize, module.mem_min_pages), 64 * 1024) catch return Error.ResourceLimit;
+        const mem = try allocator.alloc(u8, mem_size);
+        errdefer allocator.free(mem);
         @memset(mem, 0);
+
+        for (module.data_segments) |seg| {
+            const end = std.math.add(usize, @as(usize, seg.offset), seg.bytes.len) catch return Error.Trap;
+            if (end > mem.len) return Error.Trap;
+            @memcpy(mem[seg.offset..end], seg.bytes);
+        }
+
+        const globals = try allocator.alloc(i64, module.globals.len);
+        errdefer allocator.free(globals);
+        for (module.globals, 0..) |g, i| {
+            globals[i] = g.init_value;
+        }
+
         return .{
             .module = module,
             .allocator = allocator,
             .memory = mem,
+            .globals = globals,
             .stack = .empty,
         };
     }
 
     pub fn deinit(self: *Instance) void {
         self.allocator.free(self.memory);
+        self.allocator.free(self.globals);
         self.stack.deinit(self.allocator);
     }
 
     fn push(self: *Instance, v: i64) !void {
+        if (self.stack.items.len >= MAX_STACK_DEPTH) return Error.ResourceLimit;
         try self.stack.append(self.allocator, v);
     }
     fn pop(self: *Instance) !i64 {
@@ -357,19 +517,25 @@ pub const Instance = struct {
     }
 
     fn callFunc(self: *Instance, func_index: u32, args: []const i64) !?i64 {
+        if (self.call_depth >= MAX_CALL_DEPTH) return Error.ResourceLimit;
         if (func_index < self.module.num_imported_funcs) return Error.Unsupported;
         const local_idx = func_index - self.module.num_imported_funcs;
         if (local_idx >= self.module.funcs.len) return Error.Malformed;
         const func = self.module.funcs[local_idx];
+        if (func.type_index >= self.module.types.len) return Error.Malformed;
         const ftype = self.module.types[func.type_index];
 
         // Set up locals: params followed by declared locals (zeroed).
         const total_locals = ftype.params.len + func.locals.len;
+        if (total_locals > MAX_LOCALS) return Error.ResourceLimit;
         const locals = try self.allocator.alloc(i64, total_locals);
         defer self.allocator.free(locals);
         @memset(locals, 0);
         if (args.len != ftype.params.len) return Error.TypeMismatch;
         for (args, 0..) |a, i| locals[i] = a;
+
+        self.call_depth += 1;
+        defer self.call_depth -= 1;
 
         const base = self.stack.items.len;
         const sig = try self.execBlock(func.code, locals, 0);
@@ -385,10 +551,23 @@ pub const Instance = struct {
         return null;
     }
 
+    fn effectiveAddr(self: *Instance, offset: u32, width: usize) !usize {
+        const raw = try self.pop();
+        const base_u32: u32 = @truncate(@as(u64, @bitCast(raw)));
+        const addr_u64 = std.math.add(u64, @as(u64, base_u32), @as(u64, offset)) catch return Error.Trap;
+        const end_u64 = std.math.add(u64, addr_u64, @as(u64, width)) catch return Error.Trap;
+        if (end_u64 > self.memory.len) return Error.Trap;
+        return @intCast(addr_u64);
+    }
+
     /// Execute an instruction sequence. `depth` is the current block nesting.
     fn execBlock(self: *Instance, code: []const u8, locals: []i64, depth: u32) Error!Signal {
+        if (depth >= MAX_BLOCK_DEPTH) return Error.ResourceLimit;
         var r = Reader{ .bytes = code };
         while (r.pos < code.len) {
+            if (self.fuel == 0) return Error.ResourceLimit;
+            self.fuel -= 1;
+
             const op = try r.byte();
             switch (op) {
                 0x00 => return Error.Trap, // unreachable
@@ -414,7 +593,7 @@ pub const Instance = struct {
                 },
                 0x04 => { // if
                     _ = try readBlockType(&r);
-                    const cond = try self.pop();
+                    const cond: i32 = @truncate(try self.pop());
                     const then_body, const else_body = try sliceIfElse(&r);
                     const chosen = if (cond != 0) then_body else else_body;
                     const sig = try self.execBlock(chosen, locals, depth + 1);
@@ -429,15 +608,18 @@ pub const Instance = struct {
                 0x0c => return .{ .branch = try r.uleb32() }, // br
                 0x0d => { // br_if
                     const n = try r.uleb32();
-                    const c = try self.pop();
+                    const c: i32 = @truncate(try self.pop());
                     if (c != 0) return .{ .branch = n };
                 },
                 0x0f => return .ret, // return
                 0x10 => { // call
                     const callee = try r.uleb32();
+                    if (callee < self.module.num_imported_funcs) return Error.Unsupported;
                     const cf_local = callee - self.module.num_imported_funcs;
                     if (cf_local >= self.module.funcs.len) return Error.Malformed;
-                    const callee_type = self.module.types[self.module.funcs[cf_local].type_index];
+                    const callee_type_idx = self.module.funcs[cf_local].type_index;
+                    if (callee_type_idx >= self.module.types.len) return Error.Malformed;
+                    const callee_type = self.module.types[callee_type_idx];
                     const nargs = callee_type.params.len;
                     var call_args = try self.allocator.alloc(i64, nargs);
                     defer self.allocator.free(call_args);
@@ -451,49 +633,69 @@ pub const Instance = struct {
                 },
                 0x1a => _ = try self.pop(), // drop
                 0x1b => { // select
-                    const c = try self.pop();
+                    const c: i32 = @truncate(try self.pop());
                     const b = try self.pop();
                     const a = try self.pop();
                     try self.push(if (c != 0) a else b);
                 },
-                0x20 => try self.push(locals[try r.uleb32()]), // local.get
-                0x21 => locals[try r.uleb32()] = try self.pop(), // local.set
+                0x20 => { // local.get
+                    const idx = try r.uleb32();
+                    if (idx >= locals.len) return Error.Malformed;
+                    try self.push(locals[idx]);
+                },
+                0x21 => { // local.set
+                    const idx = try r.uleb32();
+                    if (idx >= locals.len) return Error.Malformed;
+                    locals[idx] = try self.pop();
+                },
                 0x22 => { // local.tee
+                    const idx = try r.uleb32();
+                    if (idx >= locals.len) return Error.Malformed;
                     const v = try self.pop();
-                    locals[try r.uleb32()] = v;
+                    locals[idx] = v;
                     try self.push(v);
+                },
+                0x23 => { // global.get
+                    const idx = try r.uleb32();
+                    if (idx >= self.globals.len) return Error.Malformed;
+                    try self.push(self.globals[idx]);
+                },
+                0x24 => { // global.set
+                    const idx = try r.uleb32();
+                    if (idx >= self.globals.len) return Error.Malformed;
+                    if (!self.module.globals[idx].mutable) return Error.Malformed;
+                    self.globals[idx] = try self.pop();
                 },
                 0x41 => try self.push(try r.sleb(i32)), // i32.const
                 0x42 => try self.push(try r.sleb(i64)), // i64.const
                 0x28 => { // i32.load
                     _ = try r.uleb32(); // align
                     const offset = try r.uleb32();
-                    const addr: usize = @intCast(try self.pop());
-                    try self.push(try self.load32(addr + offset));
+                    const addr = try self.effectiveAddr(offset, 4);
+                    try self.push(try self.load32(addr));
                 },
                 0x2d => { // i32.load8_u
                     _ = try r.uleb32();
                     const offset = try r.uleb32();
-                    const addr: usize = @intCast(try self.pop());
-                    if (addr + offset >= self.memory.len) return Error.Trap;
-                    try self.push(self.memory[addr + offset]);
+                    const addr = try self.effectiveAddr(offset, 1);
+                    try self.push(self.memory[addr]);
                 },
                 0x36 => { // i32.store
                     _ = try r.uleb32();
                     const offset = try r.uleb32();
                     const val = try self.pop();
-                    const addr: usize = @intCast(try self.pop());
-                    try self.store32(addr + offset, @truncate(@as(u64, @bitCast(val))));
+                    const addr = try self.effectiveAddr(offset, 4);
+                    try self.store32(addr, @truncate(@as(u64, @bitCast(val))));
                 },
                 0x3a => { // i32.store8
                     _ = try r.uleb32();
                     const offset = try r.uleb32();
                     const val = try self.pop();
-                    const addr: usize = @intCast(try self.pop());
-                    if (addr + offset >= self.memory.len) return Error.Trap;
-                    self.memory[addr + offset] = @truncate(@as(u64, @bitCast(val)));
+                    const addr = try self.effectiveAddr(offset, 1);
+                    self.memory[addr] = @truncate(@as(u64, @bitCast(val)));
                 },
-                0x45 => try self.push(if (try self.pop() == 0) 1 else 0), // i32.eqz
+                0x45 => try self.push(if (@as(i32, @truncate(try self.pop())) == 0) 1 else 0), // i32.eqz
+                0x50 => try self.push(if (try self.pop() == 0) 1 else 0), // i64.eqz
                 else => try self.execNumeric(op),
             }
         }
@@ -501,41 +703,63 @@ pub const Instance = struct {
     }
 
     fn execNumeric(self: *Instance, op: u8) !void {
-        // Binary i32 ops operate on the low 32 bits, results sign/zero handled.
         switch (op) {
-            0x46 => try self.cmp(.eq),
-            0x47 => try self.cmp(.ne),
-            0x48 => try self.cmp(.lt_s),
-            0x49 => try self.cmp(.lt_u),
-            0x4a => try self.cmp(.gt_s),
-            0x4b => try self.cmp(.gt_u),
-            0x4c => try self.cmp(.le_s),
-            0x4d => try self.cmp(.le_u),
-            0x4e => try self.cmp(.ge_s),
-            0x4f => try self.cmp(.ge_u),
-            0x6a => try self.bin(.add),
-            0x6b => try self.bin(.sub),
-            0x6c => try self.bin(.mul),
-            0x6d => try self.bin(.div_s),
-            0x6e => try self.bin(.div_u),
-            0x6f => try self.bin(.rem_s),
-            0x70 => try self.bin(.rem_u),
-            0x71 => try self.bin(.@"and"),
-            0x72 => try self.bin(.@"or"),
-            0x73 => try self.bin(.xor),
-            0x74 => try self.bin(.shl),
-            0x75 => try self.bin(.shr_s),
-            0x76 => try self.bin(.shr_u),
-            // i64 add/sub/mul reuse the same 64-bit math.
-            0x7c => try self.bin(.add),
-            0x7d => try self.bin(.sub),
-            0x7e => try self.bin(.mul),
+            // i32 comparisons
+            0x46 => try self.cmp32(.eq),
+            0x47 => try self.cmp32(.ne),
+            0x48 => try self.cmp32(.lt_s),
+            0x49 => try self.cmp32(.lt_u),
+            0x4a => try self.cmp32(.gt_s),
+            0x4b => try self.cmp32(.gt_u),
+            0x4c => try self.cmp32(.le_s),
+            0x4d => try self.cmp32(.le_u),
+            0x4e => try self.cmp32(.ge_s),
+            0x4f => try self.cmp32(.ge_u),
+            // i64 comparisons
+            0x51 => try self.cmp64(.eq),
+            0x52 => try self.cmp64(.ne),
+            0x53 => try self.cmp64(.lt_s),
+            0x54 => try self.cmp64(.lt_u),
+            0x55 => try self.cmp64(.gt_s),
+            0x56 => try self.cmp64(.gt_u),
+            0x57 => try self.cmp64(.le_s),
+            0x58 => try self.cmp64(.le_u),
+            0x59 => try self.cmp64(.ge_s),
+            0x5a => try self.cmp64(.ge_u),
+            // i32 arithmetic & bitwise (strict 32-bit semantics)
+            0x6a => try self.bin32(.add),
+            0x6b => try self.bin32(.sub),
+            0x6c => try self.bin32(.mul),
+            0x6d => try self.bin32(.div_s),
+            0x6e => try self.bin32(.div_u),
+            0x6f => try self.bin32(.rem_s),
+            0x70 => try self.bin32(.rem_u),
+            0x71 => try self.bin32(.@"and"),
+            0x72 => try self.bin32(.@"or"),
+            0x73 => try self.bin32(.xor),
+            0x74 => try self.bin32(.shl),
+            0x75 => try self.bin32(.shr_s),
+            0x76 => try self.bin32(.shr_u),
+            // i64 arithmetic & bitwise
+            0x7c => try self.bin64(.add),
+            0x7d => try self.bin64(.sub),
+            0x7e => try self.bin64(.mul),
+            0x7f => try self.bin64(.div_s),
+            0x80 => try self.bin64(.div_u),
+            0x81 => try self.bin64(.rem_s),
+            0x82 => try self.bin64(.rem_u),
+            0x83 => try self.bin64(.@"and"),
+            0x84 => try self.bin64(.@"or"),
+            0x85 => try self.bin64(.xor),
+            0x86 => try self.bin64(.shl),
+            0x87 => try self.bin64(.shr_s),
+            0x88 => try self.bin64(.shr_u),
             else => return Error.Unsupported,
         }
     }
 
     const Cmp = enum { eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u };
-    fn cmp(self: *Instance, c: Cmp) !void {
+    fn cmp32(self: *Instance, c: Cmp) !void {
         const b: i32 = @truncate(try self.pop());
         const a: i32 = @truncate(try self.pop());
         const ua: u32 = @bitCast(a);
@@ -555,35 +779,98 @@ pub const Instance = struct {
         try self.push(if (res) 1 else 0);
     }
 
-    const Bin = enum { add, sub, mul, div_s, div_u, rem_s, rem_u, @"and", @"or", xor, shl, shr_s, shr_u };
-    fn bin(self: *Instance, op: Bin) !void {
+    fn cmp64(self: *Instance, c: Cmp) !void {
         const b = try self.pop();
         const a = try self.pop();
+        const ua: u64 = @bitCast(a);
+        const ub: u64 = @bitCast(b);
+        const res: bool = switch (c) {
+            .eq => a == b,
+            .ne => a != b,
+            .lt_s => a < b,
+            .lt_u => ua < ub,
+            .gt_s => a > b,
+            .gt_u => ua > ub,
+            .le_s => a <= b,
+            .le_u => ua <= ub,
+            .ge_s => a >= b,
+            .ge_u => ua >= ub,
+        };
+        try self.push(if (res) 1 else 0);
+    }
+
+    const Bin = enum { add, sub, mul, div_s, div_u, rem_s, rem_u, @"and", @"or", xor, shl, shr_s, shr_u };
+    fn bin32(self: *Instance, op: Bin) !void {
+        const b: i32 = @truncate(try self.pop());
+        const a: i32 = @truncate(try self.pop());
+        const ua: u32 = @bitCast(a);
+        const ub: u32 = @bitCast(b);
+        const shift: u5 = @truncate(ub);
+        const res: i32 = switch (op) {
+            .add => a +% b,
+            .sub => a -% b,
+            .mul => a *% b,
+            .div_s => blk: {
+                if (b == 0 or (a == std.math.minInt(i32) and b == -1)) return Error.Trap;
+                break :blk @divTrunc(a, b);
+            },
+            .div_u => if (ub == 0) return Error.Trap else @bitCast(ua / ub),
+            .rem_s => blk: {
+                if (b == 0) return Error.Trap;
+                if (a == std.math.minInt(i32) and b == -1) break :blk 0;
+                break :blk @rem(a, b);
+            },
+            .rem_u => if (ub == 0) return Error.Trap else @bitCast(ua % ub),
+            .@"and" => a & b,
+            .@"or" => a | b,
+            .xor => a ^ b,
+            .shl => @bitCast(ua << shift),
+            .shr_s => a >> shift,
+            .shr_u => @bitCast(ua >> shift),
+        };
+        try self.push(res);
+    }
+
+    fn bin64(self: *Instance, op: Bin) !void {
+        const b = try self.pop();
+        const a = try self.pop();
+        const ua: u64 = @bitCast(a);
+        const ub: u64 = @bitCast(b);
+        const shift: u6 = @truncate(ub);
         const res: i64 = switch (op) {
             .add => a +% b,
             .sub => a -% b,
             .mul => a *% b,
-            .div_s => if (b == 0) return Error.Trap else @divTrunc(a, b),
-            .div_u => if (b == 0) return Error.Trap else @bitCast(@as(u64, @bitCast(a)) / @as(u64, @bitCast(b))),
-            .rem_s => if (b == 0) return Error.Trap else @rem(a, b),
-            .rem_u => if (b == 0) return Error.Trap else @bitCast(@as(u64, @bitCast(a)) % @as(u64, @bitCast(b))),
+            .div_s => blk: {
+                if (b == 0 or (a == std.math.minInt(i64) and b == -1)) return Error.Trap;
+                break :blk @divTrunc(a, b);
+            },
+            .div_u => if (ub == 0) return Error.Trap else @bitCast(ua / ub),
+            .rem_s => blk: {
+                if (b == 0) return Error.Trap;
+                if (a == std.math.minInt(i64) and b == -1) break :blk 0;
+                break :blk @rem(a, b);
+            },
+            .rem_u => if (ub == 0) return Error.Trap else @bitCast(ua % ub),
             .@"and" => a & b,
             .@"or" => a | b,
             .xor => a ^ b,
-            .shl => a << @intCast(@as(u6, @truncate(@as(u64, @bitCast(b))))),
-            .shr_s => a >> @intCast(@as(u6, @truncate(@as(u64, @bitCast(b))))),
-            .shr_u => @bitCast(@as(u64, @bitCast(a)) >> @intCast(@as(u6, @truncate(@as(u64, @bitCast(b)))))),
+            .shl => @bitCast(ua << shift),
+            .shr_s => a >> shift,
+            .shr_u => @bitCast(ua >> shift),
         };
         try self.push(res);
     }
 
     fn load32(self: *Instance, addr: usize) !i64 {
-        if (addr + 4 > self.memory.len) return Error.Trap;
+        const end = std.math.add(usize, addr, 4) catch return Error.Trap;
+        if (end > self.memory.len) return Error.Trap;
         const v = std.mem.readInt(u32, self.memory[addr..][0..4], .little);
         return @as(i32, @bitCast(v));
     }
     fn store32(self: *Instance, addr: usize, val: u32) !void {
-        if (addr + 4 > self.memory.len) return Error.Trap;
+        const end = std.math.add(usize, addr, 4) catch return Error.Trap;
+        if (end > self.memory.len) return Error.Trap;
         std.mem.writeInt(u32, self.memory[addr..][0..4], val, .little);
     }
 };
@@ -808,4 +1095,111 @@ test "wasm loop sum 1..n" {
 
 test "wasm rejects bad magic" {
     try testing.expectError(Error.BadMagic, Module.parse(testing.allocator, "nope"));
+}
+
+test "wasm i32.shr_u uses 32-bit unsigned semantics" {
+    // local.get 0; local.get 1; i32.shr_u; end
+    const body = [_]u8{ 0x20, 0, 0x20, 1, 0x76, 0x0b };
+    const wasm = try buildModule(testing.allocator, 2, &body, "shru");
+    defer testing.allocator.free(wasm);
+
+    var module = try Module.parse(testing.allocator, wasm);
+    defer module.deinit();
+    var inst = try Instance.init(testing.allocator, &module);
+    defer inst.deinit();
+
+    const r = try inst.callExport("shru", &[_]i64{ -1, 1 });
+    try testing.expectEqual(@as(i64, 0x7fffffff), r.?);
+}
+
+test "wasm i32.div_s traps on minInt / -1" {
+    // local.get 0; local.get 1; i32.div_s; end
+    const body = [_]u8{ 0x20, 0, 0x20, 1, 0x6d, 0x0b };
+    const wasm = try buildModule(testing.allocator, 2, &body, "divs");
+    defer testing.allocator.free(wasm);
+
+    var module = try Module.parse(testing.allocator, wasm);
+    defer module.deinit();
+    var inst = try Instance.init(testing.allocator, &module);
+    defer inst.deinit();
+
+    try testing.expectError(Error.Trap, inst.callExport("divs", &[_]i64{ std.math.minInt(i32), -1 }));
+}
+
+test "wasm traps on negative memory address and rejects OOB local index" {
+    // i32.const -1; i32.load align=2 offset=0; end
+    const load_body = [_]u8{ 0x41, 0x7f, 0x28, 2, 0, 0x0b };
+    const wasm1 = try buildModule(testing.allocator, 0, &load_body, "badload");
+    defer testing.allocator.free(wasm1);
+    var m1 = try Module.parse(testing.allocator, wasm1);
+    defer m1.deinit();
+    var inst1 = try Instance.init(testing.allocator, &m1);
+    defer inst1.deinit();
+    try testing.expectError(Error.Trap, inst1.callExport("badload", &.{}));
+
+    // local.get 99; end
+    const oob_body = [_]u8{ 0x20, 99, 0x0b };
+    const wasm2 = try buildModule(testing.allocator, 0, &oob_body, "oob");
+    defer testing.allocator.free(wasm2);
+    var m2 = try Module.parse(testing.allocator, wasm2);
+    defer m2.deinit();
+    var inst2 = try Instance.init(testing.allocator, &m2);
+    defer inst2.deinit();
+    try testing.expectError(Error.Malformed, inst2.callExport("oob", &.{}));
+}
+
+test "wasm infinite loop stops cleanly on fuel limit" {
+    // loop; br 0; end; i32.const 0; end
+    const body = [_]u8{ 0x03, 0x40, 0x0c, 0, 0x0b, 0x41, 0, 0x0b };
+    const wasm = try buildModule(testing.allocator, 0, &body, "spin");
+    defer testing.allocator.free(wasm);
+
+    var module = try Module.parse(testing.allocator, wasm);
+    defer module.deinit();
+    var inst = try Instance.init(testing.allocator, &module);
+    defer inst.deinit();
+    inst.fuel = 1000;
+
+    try testing.expectError(Error.ResourceLimit, inst.callExport("spin", &.{}));
+}
+
+test "wasm loads data segments and supports globals" {
+    const allocator = testing.allocator;
+    var b: std.ArrayList(u8) = .empty;
+    defer b.deinit(allocator);
+    try b.appendSlice(allocator, "\x00asm\x01\x00\x00\x00");
+    // Type: () -> i32
+    try appendSection(allocator, &b, 1, &[_]u8{ 1, 0x60, 0, 1, 0x7f });
+    // Func: 1 func of type 0
+    try appendSection(allocator, &b, 3, &[_]u8{ 1, 0 });
+    // Memory: 1 page
+    try appendSection(allocator, &b, 5, &[_]u8{ 1, 0, 1 });
+    // Global: 1 mutable i32 = 10
+    try appendSection(allocator, &b, 6, &[_]u8{ 1, 0x7f, 1, 0x41, 10, 0x0b });
+    // Export: "run" -> func 0
+    var es: std.ArrayList(u8) = .empty;
+    defer es.deinit(allocator);
+    try es.appendSlice(allocator, &[_]u8{ 1, 3 });
+    try es.appendSlice(allocator, "run");
+    try es.appendSlice(allocator, &[_]u8{ 0, 0 });
+    try appendSection(allocator, &b, 7, es.items);
+    // Code: global.get 0; i32.const 0; i32.load8_u (align=0,off=0); i32.add; global.set 0; global.get 0; end
+    const body = [_]u8{ 0x23, 0, 0x41, 0, 0x2d, 0, 0, 0x6a, 0x24, 0, 0x23, 0, 0x0b };
+    var cs: std.ArrayList(u8) = .empty;
+    defer cs.deinit(allocator);
+    try cs.append(allocator, 1);
+    try cs.append(allocator, @intCast(1 + body.len));
+    try cs.append(allocator, 0);
+    try cs.appendSlice(allocator, &body);
+    try appendSection(allocator, &b, 10, cs.items);
+    // Data: active mem 0, offset i32.const 0, 1 byte = 32
+    try appendSection(allocator, &b, 11, &[_]u8{ 1, 0, 0x41, 0, 0x0b, 1, 32 });
+
+    var module = try Module.parse(allocator, b.items);
+    defer module.deinit();
+    var inst = try Instance.init(allocator, &module);
+    defer inst.deinit();
+
+    try testing.expectEqual(@as(i64, 42), (try inst.callExport("run", &.{})).?);
+    try testing.expectEqual(@as(i64, 74), (try inst.callExport("run", &.{})).?);
 }
