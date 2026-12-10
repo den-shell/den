@@ -200,20 +200,35 @@ pub const IO = struct {
 
         const stdout_file = std.Io.File.stdout();
 
-        // Format the string
+        // Format into a stack buffer for the common <=4KB case; fall back to
+        // heap formatting so large outputs (e.g., long words or expansions)
+        // never fail with error.NoSpaceLeft.
         var buf: [4096]u8 = undefined;
-        const formatted = try std.fmt.bufPrint(&buf, fmt, args);
-        try stdout_file.writeStreamingAll(std.Options.debug_io, formatted);
+        if (std.fmt.bufPrint(&buf, fmt, args)) |formatted| {
+            try stdout_file.writeStreamingAll(std.Options.debug_io, formatted);
+        } else |err| switch (err) {
+            error.NoSpaceLeft => {
+                const formatted = try std.fmt.allocPrint(std.heap.page_allocator, fmt, args);
+                defer std.heap.page_allocator.free(formatted);
+                try stdout_file.writeStreamingAll(std.Options.debug_io, formatted);
+            },
+        }
     }
 
     /// Write string to stderr (cross-platform)
     pub fn eprint(comptime fmt: []const u8, args: anytype) !void {
         const stderr_file = std.Io.File.stderr();
 
-        // Format the string
         var buf: [4096]u8 = undefined;
-        const formatted = try std.fmt.bufPrint(&buf, fmt, args);
-        try stderr_file.writeStreamingAll(std.Options.debug_io, formatted);
+        if (std.fmt.bufPrint(&buf, fmt, args)) |formatted| {
+            try stderr_file.writeStreamingAll(std.Options.debug_io, formatted);
+        } else |err| switch (err) {
+            error.NoSpaceLeft => {
+                const formatted = try std.fmt.allocPrint(std.heap.page_allocator, fmt, args);
+                defer std.heap.page_allocator.free(formatted);
+                try stderr_file.writeStreamingAll(std.Options.debug_io, formatted);
+            },
+        }
     }
 
     /// Read a line from stdin (blocking)

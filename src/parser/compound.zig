@@ -185,8 +185,9 @@ pub fn completeness(allocator: std.mem.Allocator, src: []const u8) Completeness 
 
 /// Join lines starting at `lines[start]` until they form a complete command.
 /// Returns the joined text (owned by the caller when `owned` is set) and the
-/// index of the last line consumed. A command still incomplete at the end of
-/// input is returned whole, so the executor can report the syntax error.
+/// index of the last line consumed. Uses a fast-skip heuristic on pending
+/// heredocs and lines without closing tokens so large heredocs/loops stay O(N)
+/// instead of O(N^2).
 pub fn collectCommand(
     allocator: std.mem.Allocator,
     lines: []const []const u8,
@@ -200,10 +201,37 @@ pub fn collectCommand(
     try buf.appendSlice(allocator, lines[start]);
     var i = start;
     while (i + 1 < lines.len) {
+        // Check if we are waiting specifically for a heredoc delimiter so we
+        // can skip body lines in O(1) without re-parsing `buf.items` per line.
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        var diag: Diagnostic = .{};
+        var p = Parser{ .src = buf.items, .arena = arena.allocator(), .diag = &diag };
+        const res = p.parseList(.{});
+        const pending_hd: ?Parser.Heredoc = if (p.heredocs.items.len > 0) p.heredocs.items[0] else null;
+        if (res) |_| {
+            if (p.pos >= buf.items.len and p.heredocs.items.len == 0) break;
+        } else |err| {
+            if (err != error.Incomplete) break;
+        }
+
+        if (pending_hd) |hd| {
+            // Fast-forward until a line matches the pending heredoc delimiter
+            while (i + 1 < lines.len) {
+                i += 1;
+                try buf.append(allocator, '\n');
+                try buf.appendSlice(allocator, lines[i]);
+                var candidate = lines[i];
+                if (hd.strip_tabs) candidate = std.mem.trimStart(u8, candidate, "\t");
+                candidate = std.mem.trimEnd(u8, candidate, "\r");
+                if (std.mem.eql(u8, candidate, hd.delimiter)) break;
+            }
+            continue;
+        }
+
         i += 1;
         try buf.append(allocator, '\n');
         try buf.appendSlice(allocator, lines[i]);
-        if (completeness(allocator, buf.items) != .incomplete) break;
     }
     return .{ .text = try buf.toOwnedSlice(allocator), .end = i, .owned = true };
 }
@@ -237,11 +265,14 @@ const Terms = struct {
 };
 
 const Parser = struct {
+    const MAX_DEPTH: u32 = 256;
+
     src: []const u8,
     pos: usize = 0,
     arena: std.mem.Allocator,
     diag: *Diagnostic,
     heredocs: std.ArrayList(Heredoc) = .empty,
+    depth: u32 = 0,
 
     const Heredoc = struct {
         delimiter: []const u8,
@@ -499,6 +530,10 @@ const Parser = struct {
     // ------------------------------------------------------------------
 
     fn parseCommand(self: *Parser, terms: Terms) Error!Command {
+        if (self.depth >= MAX_DEPTH) return self.fail(self.pos);
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.skipBlanks();
         if (self.atEnd()) return error.Incomplete;
         const start = self.pos;
@@ -512,9 +547,10 @@ const Parser = struct {
             }
             self.pos += 1;
             const body_start = self.pos;
-            _ = try self.parseList(.{ .rparen = true });
+            const inner = try self.parseList(.{ .rparen = true });
             if (self.atEnd()) return error.Incomplete;
             if (self.src[self.pos] != ')') return self.fail(self.pos);
+            if (inner.items.len == 0) return self.fail(self.pos);
             const body = Span{ .start = body_start, .end = self.pos };
             self.pos += 1;
             var cmd = try self.finishCompound(.subshell, start);
@@ -545,7 +581,8 @@ const Parser = struct {
     fn parseBraceGroup(self: *Parser, start: usize) Error!Command {
         self.pos += 1; // {
         const body_start = self.pos;
-        _ = try self.parseList(.{ .rbrace = true });
+        const inner = try self.parseList(.{ .rbrace = true });
+        if (inner.items.len == 0 and !self.atEnd()) return self.fail(self.pos);
         const body = Span{ .start = body_start, .end = self.pos };
         try self.expectReserved("}");
         var cmd = try self.finishCompound(.brace_group, start);
@@ -559,11 +596,13 @@ const Parser = struct {
         self.pos += 2; // if
         while (true) {
             const cond_start = self.pos;
-            _ = try self.parseList(.{ .then = true });
+            const cond_list = try self.parseList(.{ .then = true });
+            if (cond_list.items.len == 0 and !self.atEnd()) return self.fail(self.pos);
             const cond = Span{ .start = cond_start, .end = self.pos };
             try self.expectReserved("then");
             const body_start = self.pos;
-            _ = try self.parseList(.{ .if_tail = true });
+            const body_list = try self.parseList(.{ .if_tail = true });
+            if (body_list.items.len == 0 and !self.atEnd()) return self.fail(self.pos);
             try clauses.append(self.arena, .{ .condition = cond, .body = .{ .start = body_start, .end = self.pos } });
             if (self.atEnd()) return error.Incomplete;
             if (self.peekWordIs("elif")) {
@@ -573,7 +612,8 @@ const Parser = struct {
             if (self.peekWordIs("else")) {
                 self.pos += 4;
                 const else_start = self.pos;
-                _ = try self.parseList(.{ .fi = true });
+                const else_list = try self.parseList(.{ .fi = true });
+                if (else_list.items.len == 0 and !self.atEnd()) return self.fail(self.pos);
                 else_body = .{ .start = else_start, .end = self.pos };
             }
             try self.expectReserved("fi");
@@ -588,7 +628,8 @@ const Parser = struct {
     fn parseWhile(self: *Parser, start: usize, kind: CommandKind) Error!Command {
         self.pos += 5; // while / until
         const cond_start = self.pos;
-        _ = try self.parseList(.{ .do_ = true });
+        const cond_list = try self.parseList(.{ .do_ = true });
+        if (cond_list.items.len == 0 and !self.atEnd()) return self.fail(self.pos);
         const cond = Span{ .start = cond_start, .end = self.pos };
         const body = try self.parseDoGroup();
         var cmd = try self.finishCompound(kind, start);
@@ -601,7 +642,8 @@ const Parser = struct {
     fn parseDoGroup(self: *Parser) Error!Span {
         try self.expectReserved("do");
         const body_start = self.pos;
-        _ = try self.parseList(.{ .done = true });
+        const body_list = try self.parseList(.{ .done = true });
+        if (body_list.items.len == 0 and !self.atEnd()) return self.fail(self.pos);
         const body = Span{ .start = body_start, .end = self.pos };
         try self.expectReserved("done");
         return body;
@@ -1039,12 +1081,17 @@ const Parser = struct {
     /// the `(`. The contents are a full list, so `case` patterns and quotes
     /// inside cannot end it early.
     fn skipCommandGroup(self: *Parser) Error!void {
+        if (self.depth >= MAX_DEPTH) return self.fail(self.pos);
+        self.depth += 1;
+        defer self.depth -= 1;
+
         self.pos += 1;
         // Here-documents inside belong to the substitution's own lines.
         const saved = self.heredocs;
         self.heredocs = .empty;
         defer self.heredocs = saved;
         _ = try self.parseList(.{ .rparen = true });
+        if (self.heredocs.items.len > 0) return error.Incomplete;
         if (self.atEnd()) return error.Incomplete;
         if (self.src[self.pos] != ')') return self.fail(self.pos);
         self.pos += 1;
@@ -1114,13 +1161,42 @@ fn isIdentifier(name: []const u8) bool {
     return true;
 }
 
-/// A here-document delimiter with its quoting removed.
+/// A here-document delimiter with its quoting removed (respecting single vs
+/// double quote rules so `\` inside `'...'` and `'` inside `"..."` stay literal).
 fn unquote(allocator: std.mem.Allocator, word: []const u8) ![]const u8 {
     var out: std.ArrayList(u8) = .empty;
+    var in_sq = false;
+    var in_dq = false;
     var i: usize = 0;
     while (i < word.len) : (i += 1) {
         const c = word[i];
-        if (c == '\'' or c == '"') continue;
+        if (in_sq) {
+            if (c == '\'') {
+                in_sq = false;
+            } else {
+                try out.append(allocator, c);
+            }
+            continue;
+        }
+        if (in_dq) {
+            if (c == '"') {
+                in_dq = false;
+            } else if (c == '\\' and i + 1 < word.len and (word[i + 1] == '"' or word[i + 1] == '\\')) {
+                i += 1;
+                try out.append(allocator, word[i]);
+            } else {
+                try out.append(allocator, c);
+            }
+            continue;
+        }
+        if (c == '\'') {
+            in_sq = true;
+            continue;
+        }
+        if (c == '"') {
+            in_dq = true;
+            continue;
+        }
         if (c == '\\' and i + 1 < word.len) {
             i += 1;
             try out.append(allocator, word[i]);

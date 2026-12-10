@@ -153,32 +153,32 @@ pub const Tokenizer = struct {
     }
 
     pub fn nextToken(self: *Tokenizer) !?Token {
-        // Skip whitespace
-        while (self.pos < self.input.len and std.ascii.isWhitespace(self.input[self.pos])) {
-            if (self.input[self.pos] == '\n') {
-                self.line += 1;
-                self.column = 1;
-            } else {
-                self.column += 1;
+        // Iteratively skip whitespace and `#` comments (avoiding recursive
+        // stack overflow on inputs with thousands of comment lines).
+        while (true) {
+            while (self.pos < self.input.len and std.ascii.isWhitespace(self.input[self.pos])) {
+                if (self.input[self.pos] == '\n') {
+                    self.line += 1;
+                    self.column = 1;
+                } else {
+                    self.column += 1;
+                }
+                self.pos += 1;
             }
-            self.pos += 1;
-        }
 
-        // Skip comments: # at word boundary (after whitespace or start of line)
-        // skips to end of line. Not inside quotes (handled by parseWord).
-        if (self.pos < self.input.len and self.input[self.pos] == '#') {
-            while (self.pos < self.input.len and self.input[self.pos] != '\n') {
-                self.pos += 1;
-                self.column += 1;
+            if (self.pos < self.input.len and self.input[self.pos] == '#') {
+                while (self.pos < self.input.len and self.input[self.pos] != '\n') {
+                    self.pos += 1;
+                    self.column += 1;
+                }
+                if (self.pos < self.input.len and self.input[self.pos] == '\n') {
+                    self.pos += 1;
+                    self.line += 1;
+                    self.column = 1;
+                }
+                continue;
             }
-            // Skip the newline if present
-            if (self.pos < self.input.len and self.input[self.pos] == '\n') {
-                self.pos += 1;
-                self.line += 1;
-                self.column = 1;
-            }
-            // Recurse to get next actual token
-            return self.nextToken();
+            break;
         }
 
         if (self.pos >= self.input.len) {
@@ -195,18 +195,16 @@ pub const Tokenizer = struct {
 
         const char = self.input[self.pos];
 
-        // Check for FD duplication patterns (N>&M or N<&M) - not inside [[ ]]
+        // Check for numbered FD redirections (N>&M, N<&M, N>, N>>, N>|, N<, N<>) - not inside [[ ]]
         if (!self.in_double_bracket and std.ascii.isDigit(char)) {
             var lookahead = self.pos + 1;
-            // Skip digits to get the FD number
             while (lookahead < self.input.len and std.ascii.isDigit(self.input[lookahead])) {
                 lookahead += 1;
             }
-            // Check if followed by >& or <&
+            // N>&M or N<&M
             if (lookahead + 1 < self.input.len) {
                 const op = self.input[lookahead .. lookahead + 2];
                 if (std.mem.eql(u8, op, ">&") or std.mem.eql(u8, op, "<&")) {
-                    // Look for target FD or dash
                     const target_start = lookahead + 2;
                     var target_end = target_start;
                     if (target_start < self.input.len) {
@@ -218,7 +216,6 @@ pub const Tokenizer = struct {
                             }
                         }
                     }
-                    // If we found a valid target, create the token
                     if (target_end > target_start) {
                         const token_value = self.input[self.pos..target_end];
                         const len = target_end - self.pos;
@@ -227,6 +224,72 @@ pub const Tokenizer = struct {
                         return Token{
                             .type = .redirect_fd_dup,
                             .value = token_value,
+                            .line = start_line,
+                            .column = start_col,
+                        };
+                    }
+                }
+            }
+            // Numbered redirections: N>>, N>|, N<>, N>, N< (skipping 2>/2>> which use dedicated tokens)
+            if (lookahead < self.input.len and (self.input[lookahead] == '>' or self.input[lookahead] == '<')) {
+                const fd_slice = self.input[self.pos..lookahead];
+                const is_fd2 = std.mem.eql(u8, fd_slice, "2");
+                if (self.input[lookahead] == '>') {
+                    if (lookahead + 1 < self.input.len and self.input[lookahead + 1] == '>') {
+                        const end_pos = lookahead + 2;
+                        const tok_val = self.input[self.pos..end_pos];
+                        self.column += end_pos - self.pos;
+                        self.pos = end_pos;
+                        return Token{
+                            .type = if (is_fd2) .redirect_err_append else .redirect_append,
+                            .value = tok_val,
+                            .line = start_line,
+                            .column = start_col,
+                        };
+                    } else if (lookahead + 1 < self.input.len and self.input[lookahead + 1] == '|') {
+                        const end_pos = lookahead + 2;
+                        const tok_val = self.input[self.pos..end_pos];
+                        self.column += end_pos - self.pos;
+                        self.pos = end_pos;
+                        return Token{
+                            .type = .redirect_clobber,
+                            .value = tok_val,
+                            .line = start_line,
+                            .column = start_col,
+                        };
+                    } else {
+                        const end_pos = lookahead + 1;
+                        const tok_val = self.input[self.pos..end_pos];
+                        self.column += end_pos - self.pos;
+                        self.pos = end_pos;
+                        return Token{
+                            .type = if (is_fd2) .redirect_err else .redirect_out,
+                            .value = tok_val,
+                            .line = start_line,
+                            .column = start_col,
+                        };
+                    }
+                } else {
+                    // '<' — make sure it's not N<< or N<<< (keep those falling through to heredoc)
+                    if (lookahead + 1 < self.input.len and self.input[lookahead + 1] == '>') {
+                        const end_pos = lookahead + 2;
+                        const tok_val = self.input[self.pos..end_pos];
+                        self.column += end_pos - self.pos;
+                        self.pos = end_pos;
+                        return Token{
+                            .type = .redirect_inout,
+                            .value = tok_val,
+                            .line = start_line,
+                            .column = start_col,
+                        };
+                    } else if (lookahead + 1 >= self.input.len or self.input[lookahead + 1] != '<') {
+                        const end_pos = lookahead + 1;
+                        const tok_val = self.input[self.pos..end_pos];
+                        self.column += end_pos - self.pos;
+                        self.pos = end_pos;
+                        return Token{
+                            .type = .redirect_in,
+                            .value = tok_val,
                             .line = start_line,
                             .column = start_col,
                         };
@@ -261,7 +324,7 @@ pub const Tokenizer = struct {
                         };
                     }
                 }
-                // Special case for heredoc/herestring (<<< vs <<)
+                // Special case for heredoc/herestring (<<< vs <<- vs <<)
                 if (op.token_type == .heredoc) {
                     self.pos += 2;
                     self.column += 2;
@@ -271,6 +334,16 @@ pub const Tokenizer = struct {
                         return Token{
                             .type = .herestring,
                             .value = "<<<",
+                            .line = start_line,
+                            .column = start_col,
+                        };
+                    }
+                    if (self.pos < self.input.len and self.input[self.pos] == '-') {
+                        self.pos += 1;
+                        self.column += 1;
+                        return Token{
+                            .type = .heredoc,
+                            .value = "<<-",
                             .line = start_line,
                             .column = start_col,
                         };
@@ -565,41 +638,53 @@ pub const Tokenizer = struct {
         return .word;
     }
 
+    const MAX_WORD_BYTES: usize = 16 * 1024 * 1024;
+
     fn parseWord(self: *Tokenizer, start_line: usize, start_col: usize) !Token {
         var in_single_quote = false;
         var in_double_quote = false;
         var in_ansi_quote = false; // $'...' ANSI-C quoting
         var in_interp_quote = false; // $"..." string interpolation
         var subst_depth: u32 = 0; // Track $(...) / $((...)) nesting depth
+        var subst_in_sq = false; // Single-quote state inside $(...)
+        var subst_in_dq = false; // Double-quote state inside $(...)
         var brace_depth: u32 = 0; // Track ${...} parameter expansion depth
         var in_backtick = false; // Track `...` command substitution
         var ever_quoted = false; // Track if any quoting was used in this word
 
-        // Build the word with escape processing (16KB buffer for large tokens)
-        var word_buffer: [16384]u8 = undefined;
-        var word_len: usize = 0;
+        var word_buf: std.ArrayList(u8) = .empty;
+        errdefer word_buf.deinit(self.allocator);
 
         while (self.pos < self.input.len) {
+            if (word_buf.items.len >= MAX_WORD_BYTES) return error.WordTooLong;
             const char = self.input[self.pos];
 
             // Handle backslash escapes (not in regular single quotes, but yes in ANSI quotes)
             if (char == '\\' and (!in_single_quote or in_ansi_quote)) {
-                // Inside command substitution ($() or backticks), preserve backslashes
-                // literally so the child shell can re-parse them properly
+                // Inside command substitution ($() or backticks), preserve backslash
+                // AND the escaped character together so `\"` or `\)` does not toggle
+                // inner quotes or close `subst_depth` prematurely.
                 if (subst_depth > 0 or in_backtick) {
-                    if (word_len >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = '\\';
-                    word_len += 1;
+                    if (subst_depth > 0 and subst_in_sq) {
+                        try word_buf.append(self.allocator, '\\');
+                        self.pos += 1;
+                        self.column += 1;
+                        continue;
+                    }
+                    try word_buf.append(self.allocator, '\\');
                     self.pos += 1;
                     self.column += 1;
+                    if (self.pos < self.input.len) {
+                        try word_buf.append(self.allocator, self.input[self.pos]);
+                        self.pos += 1;
+                        self.column += 1;
+                    }
                     continue;
                 }
                 if (self.pos + 1 < self.input.len) {
                     const next_char = self.input[self.pos + 1];
                     if (in_ansi_quote) {
-                        // ANSI-C escape: handle multi-char sequences
                         if (next_char == 'x' and self.pos + 3 < self.input.len) {
-                            // \xNN - hex escape
                             const h1 = self.input[self.pos + 2];
                             const h2 = self.input[self.pos + 3];
                             if (std.ascii.isHex(h1) and std.ascii.isHex(h2)) {
@@ -607,15 +692,11 @@ pub const Tokenizer = struct {
                                 const byte = std.fmt.parseInt(u8, hex_str, 16) catch 0;
                                 self.pos += 4;
                                 self.column += 4;
-                                if (word_len >= word_buffer.len) return error.WordTooLong;
-                                word_buffer[word_len] = byte;
-                                word_len += 1;
+                                try word_buf.append(self.allocator, byte);
                                 continue;
                             }
                         }
                         if (next_char >= '0' and next_char <= '7') {
-                            // \NNN - octal escape, 1-3 octal digits (e.g. \101 -> 'A',
-                            // \0101 reads only "010"). Covers the leading-zero form too.
                             var oct_end = self.pos + 1;
                             while (oct_end < self.input.len and oct_end < self.pos + 4 and
                                 self.input[oct_end] >= '0' and self.input[oct_end] <= '7')
@@ -627,13 +708,10 @@ pub const Tokenizer = struct {
                             const advance = oct_end - self.pos;
                             self.pos = oct_end;
                             self.column += advance;
-                            if (word_len >= word_buffer.len) return error.WordTooLong;
-                            word_buffer[word_len] = @truncate(val);
-                            word_len += 1;
+                            try word_buf.append(self.allocator, @truncate(val));
                             continue;
                         }
                         if (next_char == 'u' and self.pos + 5 < self.input.len) {
-                            // \uNNNN - unicode escape (basic, ASCII range only for now)
                             var hex_end = self.pos + 2;
                             while (hex_end < self.input.len and hex_end < self.pos + 6 and
                                 std.ascii.isHex(self.input[hex_end]))
@@ -646,92 +724,57 @@ pub const Tokenizer = struct {
                                 const advance = hex_end - self.pos;
                                 self.pos = hex_end;
                                 self.column += advance;
-                                // Encode as UTF-8; on invalid codepoint, emit U+FFFD.
                                 var utf8_buf: [4]u8 = undefined;
                                 const utf8_len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch blk: {
-                                    // U+FFFD REPLACEMENT CHARACTER (0xEF 0xBF 0xBD)
                                     utf8_buf[0] = 0xEF;
                                     utf8_buf[1] = 0xBF;
                                     utf8_buf[2] = 0xBD;
                                     break :blk 3;
                                 };
-                                if (word_len + utf8_len > word_buffer.len) return error.WordTooLong;
-                                var ui: usize = 0;
-                                while (ui < utf8_len) : (ui += 1) {
-                                    word_buffer[word_len] = utf8_buf[ui];
-                                    word_len += 1;
-                                }
+                                try word_buf.appendSlice(self.allocator, utf8_buf[0..utf8_len]);
                                 continue;
                             }
                         }
                         if (next_char == 'c' and self.pos + 2 < self.input.len) {
-                            // \cX - control character: toupper(X) XOR 0x40
-                            // (\cA -> 0x01, \c? -> 0x7F, \c[ -> 0x1B). Matches bash/zsh.
                             const ctrl_src = self.input[self.pos + 2];
                             const byte: u8 = std.ascii.toUpper(ctrl_src) ^ 0x40;
                             self.pos += 3;
                             self.column += 3;
-                            if (word_len >= word_buffer.len) return error.WordTooLong;
-                            word_buffer[word_len] = byte;
-                            word_len += 1;
+                            try word_buf.append(self.allocator, byte);
                             continue;
                         }
-                        // Simple single-char escape
                         self.pos += 2;
                         self.column += 2;
                         const result = self.processAnsiEscape(next_char);
-                        if (word_len >= word_buffer.len) return error.WordTooLong;
-                        word_buffer[word_len] = result;
-                        word_len += 1;
+                        try word_buf.append(self.allocator, result);
                     } else if (in_double_quote) {
-                        // In double quotes: backslash is only special before $ ` " \ newline
                         if (next_char == '$' or next_char == '`') {
-                            // Preserve backslash before $ and ` so expansion phase
-                            // can recognize them as escaped (literal) characters
                             self.pos += 2;
                             self.column += 2;
-                            if (word_len + 1 >= word_buffer.len) return error.WordTooLong;
-                            word_buffer[word_len] = '\\';
-                            word_len += 1;
-                            word_buffer[word_len] = next_char;
-                            word_len += 1;
+                            try word_buf.append(self.allocator, '\\');
+                            try word_buf.append(self.allocator, next_char);
                         } else if (next_char == '"' or next_char == '\\' or next_char == '\n') {
-                            // Consume backslash, use next char literally
                             self.pos += 2;
                             self.column += 2;
                             if (next_char != '\n') {
-                                if (word_len >= word_buffer.len) return error.WordTooLong;
-                                word_buffer[word_len] = next_char;
-                                word_len += 1;
+                                try word_buf.append(self.allocator, next_char);
                             }
                         } else {
-                            // Preserve the backslash
-                            if (word_len >= word_buffer.len) return error.WordTooLong;
-                            word_buffer[word_len] = '\\';
-                            word_len += 1;
+                            try word_buf.append(self.allocator, '\\');
                             self.pos += 1;
                             self.column += 1;
                         }
                     } else {
-                        // Outside quotes: backslash escapes next char
                         self.pos += 2;
                         self.column += 2;
                         if (next_char == '$' or next_char == '`') {
-                            // Preserve backslash before $ and ` so expansion phase
-                            // can recognize them as escaped (literal) characters
-                            if (word_len + 1 >= word_buffer.len) return error.WordTooLong;
-                            word_buffer[word_len] = '\\';
-                            word_len += 1;
-                            word_buffer[word_len] = next_char;
-                            word_len += 1;
+                            try word_buf.append(self.allocator, '\\');
+                            try word_buf.append(self.allocator, next_char);
                         } else {
-                            if (word_len >= word_buffer.len) return error.WordTooLong;
-                            word_buffer[word_len] = next_char;
-                            word_len += 1;
+                            try word_buf.append(self.allocator, next_char);
                         }
                     }
                 } else {
-                    // Trailing backslash
                     self.pos += 1;
                     self.column += 1;
                 }
@@ -739,73 +782,76 @@ pub const Tokenizer = struct {
             }
 
             // Check for $' ANSI-C quoting start
-            if (char == '$' and !in_single_quote and !in_double_quote and !in_ansi_quote and !in_interp_quote) {
+            if (char == '$' and !in_single_quote and !in_double_quote and !in_ansi_quote and !in_interp_quote and subst_depth == 0 and !in_backtick) {
                 if (self.pos + 1 < self.input.len and self.input[self.pos + 1] == '\'') {
                     in_ansi_quote = true;
-                    if (subst_depth == 0 and !in_backtick) ever_quoted = true;
+                    ever_quoted = true;
                     self.pos += 2; // Skip $'
                     self.column += 2;
                     continue;
                 }
-                // Check for $" string interpolation start
                 if (self.pos + 1 < self.input.len and self.input[self.pos + 1] == '"') {
                     in_interp_quote = true;
                     in_double_quote = true;
-                    if (subst_depth == 0 and !in_backtick) ever_quoted = true;
-                    // Preserve $" in buffer so expansion phase can detect it
-                    if (word_len + 1 >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = '$';
-                    word_len += 1;
-                    word_buffer[word_len] = '"';
-                    word_len += 1;
+                    ever_quoted = true;
+                    try word_buf.appendSlice(self.allocator, "$\"");
                     self.pos += 2; // Skip $"
                     self.column += 2;
                     continue;
                 }
             }
 
-            // Handle quotes
-            if (char == '\'' and !in_double_quote) {
+            // Handle quotes inside $(...) separately from outer quote state so
+            // `"$(echo ')')"` doesn't terminate subst_depth on the quoted `)`.
+            if (subst_depth > 0) {
+                if (char == '\'' and !subst_in_dq) {
+                    subst_in_sq = !subst_in_sq;
+                    try word_buf.append(self.allocator, char);
+                    self.pos += 1;
+                    self.column += 1;
+                    continue;
+                }
+                if (char == '"' and !subst_in_sq) {
+                    subst_in_dq = !subst_in_dq;
+                    try word_buf.append(self.allocator, char);
+                    self.pos += 1;
+                    self.column += 1;
+                    continue;
+                }
+            }
+
+            // Handle outer quotes
+            if (char == '\'' and !in_double_quote and subst_depth == 0) {
                 if (in_ansi_quote) {
                     in_ansi_quote = false;
                 } else {
-                    if (!in_single_quote and subst_depth == 0 and !in_backtick) ever_quoted = true;
+                    if (!in_single_quote and !in_backtick) ever_quoted = true;
                     in_single_quote = !in_single_quote;
                 }
-                // When inside $() or backticks, preserve quote chars in the buffer
-                if (subst_depth > 0 or in_backtick) {
-                    if (word_len >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = char;
-                    word_len += 1;
+                if (in_backtick) {
+                    try word_buf.append(self.allocator, char);
                 }
                 self.pos += 1;
                 self.column += 1;
                 continue;
             }
 
-            if (char == '"' and !in_single_quote and !in_ansi_quote) {
+            if (char == '"' and !in_single_quote and !in_ansi_quote and subst_depth == 0) {
                 if (in_interp_quote and in_double_quote) {
-                    // Closing " of $"..." - preserve in buffer for expansion phase
                     in_double_quote = false;
                     in_interp_quote = false;
-                    if (word_len >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = '"';
-                    word_len += 1;
+                    try word_buf.append(self.allocator, '"');
                     self.pos += 1;
                     self.column += 1;
                     continue;
                 }
-                // Inside $() or backticks, quotes are in a new context -
-                // don't toggle the outer quote state, just preserve the char
-                if (subst_depth > 0 or in_backtick) {
-                    if (word_len >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = char;
-                    word_len += 1;
+                if (in_backtick) {
+                    try word_buf.append(self.allocator, char);
                     self.pos += 1;
                     self.column += 1;
                     continue;
                 }
-                if (!in_double_quote and subst_depth == 0 and !in_backtick) ever_quoted = true;
+                if (!in_double_quote) ever_quoted = true;
                 in_double_quote = !in_double_quote;
                 self.pos += 1;
                 self.column += 1;
@@ -813,42 +859,29 @@ pub const Tokenizer = struct {
             }
 
             // Track $(), ${}, and backticks even inside double quotes
-            // (these create new quoting contexts in bash)
             if (!in_single_quote and !in_ansi_quote) {
-                // Toggle backtick command substitution tracking
-                if (char == '`') {
+                if (char == '`' and (subst_depth == 0 or !subst_in_sq)) {
                     in_backtick = !in_backtick;
-                    // Add backtick to word buffer and continue (don't break)
-                    if (word_len >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = char;
-                    word_len += 1;
+                    try word_buf.append(self.allocator, char);
                     self.pos += 1;
                     self.column += 1;
                     continue;
                 }
-                if (char == '{') {
-                    // Check if this is ${ - parameter expansion
-                    if (word_len > 0 and word_buffer[word_len - 1] == '$') {
+                if (char == '{' and (subst_depth == 0 or (!subst_in_sq and !subst_in_dq))) {
+                    if (word_buf.items.len > 0 and word_buf.items[word_buf.items.len - 1] == '$') {
                         brace_depth += 1;
                     } else if (brace_depth > 0) {
                         brace_depth += 1;
                     }
-                } else if (char == '}' and brace_depth > 0) {
+                } else if (char == '}' and brace_depth > 0 and (subst_depth == 0 or (!subst_in_sq and !subst_in_dq))) {
                     brace_depth -= 1;
-                } else if (char == '(') {
-                    // Check if this is $( or $(( - command/arithmetic substitution
-                    if (word_len > 0 and word_buffer[word_len - 1] == '$') {
+                } else if (char == '(' and !(subst_depth > 0 and (subst_in_sq or subst_in_dq))) {
+                    if (word_buf.items.len > 0 and word_buf.items[word_buf.items.len - 1] == '$') {
                         subst_depth += 1;
-                        // Don't break - consume as part of word
                     } else if (subst_depth > 0) {
-                        // Nested parenthesis inside substitution
                         subst_depth += 1;
                     } else if (!in_double_quote and !in_backtick and brace_depth == 0) {
-                        // `name=(` opens an array assignment's value, not a
-                        // subshell, so the whole `(...)` belongs to this word.
-                        // Nesting and quotes are tracked so that
-                        // `a=($(echo x) "y z")` stays one word.
-                        if (isArrayAssignPrefix(word_buffer[0..word_len])) {
+                        if (isArrayAssignPrefix(word_buf.items)) {
                             var depth: usize = 0;
                             var quote: u8 = 0;
                             while (self.pos < self.input.len) {
@@ -862,26 +895,26 @@ pub const Tokenizer = struct {
                                 } else if (c == ')') {
                                     depth -= 1;
                                 }
-                                if (word_len >= word_buffer.len) return error.WordTooLong;
-                                word_buffer[word_len] = c;
-                                word_len += 1;
+                                try word_buf.append(self.allocator, c);
                                 self.pos += 1;
                                 self.column += 1;
                                 if (quote == 0 and c == ')' and depth == 0) break;
                             }
                             continue;
                         }
-                        break; // Standalone ( - break (but not inside quotes/backticks/braces)
+                        break;
                     }
-                } else if (char == ')') {
+                } else if (char == ')' and !(subst_depth > 0 and (subst_in_sq or subst_in_dq))) {
                     if (subst_depth > 0) {
                         subst_depth -= 1;
-                        // Don't break - consume as part of word
+                        if (subst_depth == 0) {
+                            subst_in_sq = false;
+                            subst_in_dq = false;
+                        }
                     } else if (!in_double_quote and !in_backtick and brace_depth == 0) {
-                        break; // Standalone ) - break (but not inside quotes/backticks/braces)
+                        break;
                     }
                 } else if (!in_double_quote and subst_depth == 0 and brace_depth == 0 and !in_backtick) {
-                    // Only break on special chars when not inside quotes, substitution, brace, or backtick
                     if (std.ascii.isWhitespace(char) or
                         char == '|' or char == ';' or char == '&' or
                         char == '>' or char == '<')
@@ -889,56 +922,28 @@ pub const Tokenizer = struct {
                         break;
                     }
                 }
-                // When subst_depth > 0 or in_backtick, all chars are part of the command
             }
 
-            // Add character to word
-            // If in single quotes, escape special characters ($, `) so they're
-            // not expanded. The backtick was named in this comment but never
-            // actually escaped, so `echo '`pwd`'` ran pwd -- command
-            // substitution inside single quotes, which must never happen.
-            //
-            // Not inside $(), ${} or backticks, for the same reason the glob
-            // escape below skips them: that text is handed on and parsed again,
-            // and the second parse keeps a backslash inside single quotes
-            // literally. Escaping here put the marker beyond anyone's reach --
-            // `x=$(awk '{print $2}' f)` handed awk a literal `\$2`.
             if (in_single_quote and subst_depth == 0 and brace_depth == 0 and !in_backtick and (char == '$' or char == '`')) {
-                if (word_len + 1 >= word_buffer.len) return error.WordTooLong;
-                word_buffer[word_len] = '\\';
-                word_len += 1;
-                word_buffer[word_len] = char;
-                word_len += 1;
+                try word_buf.append(self.allocator, '\\');
+                try word_buf.append(self.allocator, char);
             } else if ((in_single_quote or in_double_quote) and subst_depth == 0 and brace_depth == 0 and !in_backtick and (char == '*' or char == '?' or char == '[')) {
-                // Escape glob metacharacters inside quotes so glob expansion treats them as literals
-                // But not inside $(), ${}, or backticks where they may be part of special syntax
-                // Also don't escape ? or * right after $ (the $? and $* special variables)
-                if ((char == '?' or char == '*') and word_len > 0 and word_buffer[word_len - 1] == '$') {
-                    if (word_len >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = char;
-                    word_len += 1;
+                if ((char == '?' or char == '*') and word_buf.items.len > 0 and word_buf.items[word_buf.items.len - 1] == '$') {
+                    try word_buf.append(self.allocator, char);
                 } else {
-                    if (word_len + 1 >= word_buffer.len) return error.WordTooLong;
-                    word_buffer[word_len] = '\\';
-                    word_len += 1;
-                    word_buffer[word_len] = char;
-                    word_len += 1;
+                    try word_buf.append(self.allocator, '\\');
+                    try word_buf.append(self.allocator, char);
                 }
             } else {
-                if (word_len >= word_buffer.len) return error.WordTooLong;
-                word_buffer[word_len] = char;
-                word_len += 1;
+                try word_buf.append(self.allocator, char);
             }
 
             self.pos += 1;
             self.column += 1;
         }
 
-        // Allocate and copy the processed word
-        const word = try self.allocator.dupe(u8, word_buffer[0..word_len]);
+        const word = try word_buf.toOwnedSlice(self.allocator);
 
-        // Check for keywords (only if the word was never quoted)
-        // e.g. "while" or 'while' should be treated as a plain word, not a keyword
         const token_type = if (ever_quoted)
             TokenType.word
         else
@@ -1012,6 +1017,19 @@ pub const Tokenizer = struct {
                     in_double_quote = false;
                 }
             } else {
+                if (c == '\\' and self.pos + 1 < self.input.len) {
+                    self.column += 1;
+                    self.pos += 1;
+                    const esc = self.input[self.pos];
+                    if (esc == '\n') {
+                        self.line += 1;
+                        self.column = 1;
+                    } else {
+                        self.column += 1;
+                    }
+                    self.pos += 1;
+                    continue;
+                }
                 switch (c) {
                     '\'' => in_single_quote = true,
                     '"' => in_double_quote = true,
@@ -1052,15 +1070,23 @@ pub const Tokenizer = struct {
     }
 
     pub fn tokenize(self: *Tokenizer) ![]Token {
-        // Manual implementation to avoid ArrayList API issues in Zig 0.15
-        var tokens_buffer: [256]Token = undefined;
-        var token_count: usize = 0;
+        var tokens_list: std.ArrayList(Token) = .empty;
+        errdefer {
+            for (tokens_list.items) |token| {
+                switch (token.type) {
+                    .word, .process_sub_in, .process_sub_out, .kw_if, .kw_then, .kw_else, .kw_elif, .kw_fi, .kw_for, .kw_while, .kw_do, .kw_done, .kw_case, .kw_esac, .kw_in, .kw_function, .kw_let, .kw_mut, .kw_try, .kw_catch, .kw_match => {
+                        self.allocator.free(token.value);
+                    },
+                    else => {},
+                }
+            }
+            tokens_list.deinit(self.allocator);
+        }
 
         while (try self.nextToken()) |token| {
             if (token.type == .eof) break;
-            if (token.type == .newline) continue; // Skip newlines for now
+            if (token.type == .newline) continue;
 
-            // Track [[ ]] context for operator handling
             if (token.type == .word) {
                 if (std.mem.eql(u8, token.value, "[[")) {
                     self.in_double_bracket = true;
@@ -1069,18 +1095,10 @@ pub const Tokenizer = struct {
                 }
             }
 
-            if (token_count >= tokens_buffer.len) {
-                return error.TooManyTokens;
-            }
-
-            tokens_buffer[token_count] = token;
-            token_count += 1;
+            try tokens_list.append(self.allocator, token);
         }
 
-        // Allocate and copy
-        const result = try self.allocator.alloc(Token, token_count);
-        @memcpy(result, tokens_buffer[0..token_count]);
-        return result;
+        return try tokens_list.toOwnedSlice(self.allocator);
     }
 };
 

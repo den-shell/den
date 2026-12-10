@@ -13,10 +13,6 @@ pub const OptimizedParser = struct {
     line: usize,
     column: usize,
 
-    // Token buffer to avoid repeated allocations
-    token_buffer: [256]Token,
-    token_count: usize,
-
     pub fn init(allocator: std.mem.Allocator, input: []const u8) OptimizedParser {
         return .{
             .allocator = allocator,
@@ -24,12 +20,10 @@ pub const OptimizedParser = struct {
             .pos = 0,
             .line = 1,
             .column = 1,
-            .token_buffer = undefined,
-            .token_count = 0,
         };
     }
 
-    /// Fast path for simple commands (no pipes, redirects, etc.)
+    /// Fast path for simple commands (no pipes, redirects, quotes, comments, newlines, etc.)
     pub fn parseSimpleCommand(self: *OptimizedParser) !?SimpleCommand {
         self.skipWhitespace();
 
@@ -59,15 +53,16 @@ pub const OptimizedParser = struct {
 
         cmd.name = self.input[name_start..self.pos];
 
-        // Parse arguments (fast path - stack allocated)
+        // Parse arguments (fast path - stack allocated); fall back to full parser
+        // if more than 64 arguments appear instead of silently dropping them.
         while (self.pos < self.input.len) {
             self.skipWhitespace();
 
             if (self.pos >= self.input.len) break;
 
             const c = self.input[self.pos];
-            if (c == '|' or c == ';' or c == '&' or c == '>' or c == '<' or c == '\n') {
-                break;
+            if (c == '|' or c == ';' or c == '&' or c == '>' or c == '<' or c == '\n' or c == '\r') {
+                return null;
             }
 
             const arg_start = self.pos;
@@ -79,7 +74,8 @@ pub const OptimizedParser = struct {
                 self.pos += 1;
             }
 
-            if (self.pos > arg_start and cmd.arg_count < 64) {
+            if (self.pos > arg_start) {
+                if (cmd.arg_count >= cmd.args.len) return null;
                 cmd.args[cmd.arg_count] = self.input[arg_start..self.pos];
                 cmd.arg_count += 1;
             }
@@ -91,7 +87,7 @@ pub const OptimizedParser = struct {
     fn skipWhitespace(self: *OptimizedParser) void {
         while (self.pos < self.input.len) {
             const c = self.input[self.pos];
-            if (!std.ascii.isWhitespace(c) or c == '\n') {
+            if (!std.ascii.isWhitespace(c) or c == '\n' or c == '\r') {
                 break;
             }
             self.pos += 1;
@@ -99,11 +95,13 @@ pub const OptimizedParser = struct {
         }
     }
 
-    /// Check if input contains complex features (pipes, redirects, background)
+    /// Check if input contains complex features (pipes, redirects, background,
+    /// newlines, quotes, or comments) that require the full parser.
     pub fn isSimpleCommand(input: []const u8) bool {
         for (input) |c| {
-            if (c == '|' or c == '>' or c == '<' or c == '&' or c == ';') {
-                return false;
+            switch (c) {
+                '|', '>', '<', '&', ';', '\n', '\r', '\'', '"', '#' => return false,
+                else => {},
             }
         }
         return true;

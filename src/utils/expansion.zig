@@ -2249,28 +2249,85 @@ pub const Expansion = struct {
         return ExpansionResult{ .value = "", .consumed = end, .owned = false };
     }
 
+    /// Find the matching closing `)` for a `$(...)`, `<(...)`, or `>(...)`
+    /// construct starting at `start` (the index right after `(`).
+    /// Respects single quotes, double quotes, backslash escapes, `#` comments,
+    /// and nested `$(...)` inside double quotes, with bounded recursion depth.
+    fn findMatchingCloseParen(input: []const u8, start: usize, rec_depth: u32) ?usize {
+        if (rec_depth > 64) return null;
+        var i: usize = start;
+        var depth: u32 = 1;
+        var in_sq = false;
+        var in_dq = false;
+        while (i < input.len) {
+            const c = input[i];
+            if (in_sq) {
+                if (c == '\'') in_sq = false;
+                i += 1;
+                continue;
+            }
+            if (in_dq) {
+                if (c == '\\' and i + 1 < input.len) {
+                    i += 2;
+                    continue;
+                }
+                if (c == '$' and i + 1 < input.len and input[i + 1] == '(') {
+                    if (findMatchingCloseParen(input, i + 2, rec_depth + 1)) |close_pos| {
+                        i = close_pos + 1;
+                        continue;
+                    }
+                    return null;
+                }
+                if (c == '"') in_dq = false;
+                i += 1;
+                continue;
+            }
+            if (c == '\\' and i + 1 < input.len) {
+                i += 2;
+                continue;
+            }
+            if (c == '\'') {
+                in_sq = true;
+                i += 1;
+                continue;
+            }
+            if (c == '"') {
+                in_dq = true;
+                i += 1;
+                continue;
+            }
+            if (c == '#') {
+                const prev_is_delim = (i == start) or switch (input[i - 1]) {
+                    ' ', '\t', '\n', '\r', ';', '&', '|', '(', ')' => true,
+                    else => false,
+                };
+                if (prev_is_delim) {
+                    while (i < input.len and input[i] != '\n') : (i += 1) {}
+                    continue;
+                }
+            }
+            if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                depth -= 1;
+                if (depth == 0) return i;
+            }
+            i += 1;
+        }
+        return null;
+    }
+
     /// Expand $(command) - command substitution
     fn expandCommandSubstitution(self: *Expansion, input: []const u8) !ExpansionResult {
         if (input.len < 3 or input[0] != '$' or input[1] != '(') {
             return ExpansionResult{ .value = "$", .consumed = 1, .owned = false };
         }
 
-        // Find matching closing parenthesis
-        var depth: u32 = 1;
-        var end: usize = 2;
-        while (end < input.len and depth > 0) {
-            if (input[end] == '(') {
-                depth += 1;
-            } else if (input[end] == ')') {
-                depth -= 1;
-            }
-            if (depth > 0) end += 1;
-        }
-
-        if (depth != 0) {
+        // Find matching closing parenthesis (quote- and escape-aware)
+        const end = findMatchingCloseParen(input, 2, 0) orelse {
             // Unmatched parenthesis
             return ExpansionResult{ .value = "$(", .consumed = 2, .owned = false };
-        }
+        };
 
         const command = input[2..end];
 
@@ -2778,22 +2835,11 @@ pub const Expansion = struct {
             return ExpansionResult{ .value = if (is_input) "<" else ">", .consumed = 1, .owned = false };
         }
 
-        // Find matching closing parenthesis
-        var depth: u32 = 1;
-        var end: usize = 2;
-        while (end < input.len and depth > 0) {
-            if (input[end] == '(') {
-                depth += 1;
-            } else if (input[end] == ')') {
-                depth -= 1;
-            }
-            if (depth > 0) end += 1;
-        }
-
-        if (depth != 0) {
+        // Find matching closing parenthesis (quote- and escape-aware)
+        const end = findMatchingCloseParen(input, 2, 0) orelse {
             // Unmatched parenthesis - return literal
             return ExpansionResult{ .value = if (is_input) "<(" else ">(", .consumed = 2, .owned = false };
-        }
+        };
 
         const command = input[2..end];
 
