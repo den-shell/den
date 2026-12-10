@@ -1017,65 +1017,7 @@ pub const ControlFlowExecutor = struct {
     }
 
     pub fn globMatch(str: []const u8, pattern: []const u8) bool {
-        return globMatchImpl(str, 0, pattern, 0);
-    }
-
-    fn globMatchImpl(str: []const u8, si: usize, pattern: []const u8, pi: usize) bool {
-        var s = si;
-        var p = pi;
-
-        while (p < pattern.len) {
-            if (pattern[p] == '*') {
-                // Skip consecutive stars
-                while (p < pattern.len and pattern[p] == '*') p += 1;
-                // Trailing * matches everything
-                if (p >= pattern.len) return true;
-                // Try matching * with 0..n characters
-                while (s <= str.len) {
-                    if (globMatchImpl(str, s, pattern, p)) return true;
-                    s += 1;
-                }
-                return false;
-            } else if (pattern[p] == '?') {
-                if (s >= str.len) return false;
-                s += 1;
-                p += 1;
-            } else if (pattern[p] == '[') {
-                if (s >= str.len) return false;
-                p += 1;
-                var negate = false;
-                if (p < pattern.len and (pattern[p] == '!' or pattern[p] == '^')) {
-                    negate = true;
-                    p += 1;
-                }
-                var matched_class = false;
-                var first = true;
-                while (p < pattern.len and (first or pattern[p] != ']')) {
-                    first = false;
-                    if (p + 2 < pattern.len and pattern[p + 1] == '-') {
-                        if (str[s] >= pattern[p] and str[s] <= pattern[p + 2]) matched_class = true;
-                        p += 3;
-                    } else {
-                        if (str[s] == pattern[p]) matched_class = true;
-                        p += 1;
-                    }
-                }
-                if (p < pattern.len) p += 1; // skip ]
-                if (negate) matched_class = !matched_class;
-                if (!matched_class) return false;
-                s += 1;
-            } else if (pattern[p] == '\\' and p + 1 < pattern.len) {
-                // Escaped character: matches itself only.
-                if (s >= str.len or str[s] != pattern[p + 1]) return false;
-                s += 1;
-                p += 2;
-            } else {
-                if (s >= str.len or str[s] != pattern[p]) return false;
-                s += 1;
-                p += 1;
-            }
-        }
-        return s >= str.len;
+        return Glob.matchGlob(pattern, str);
     }
 
     /// Execute a statement (for init/update in C-style for loops)

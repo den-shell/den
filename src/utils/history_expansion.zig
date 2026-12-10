@@ -1,4 +1,5 @@
 const std = @import("std");
+const regex_mod = @import("regex.zig");
 
 /// History Expansion
 /// Expands history references like !!, !N, !-N, !string, !?string, ^old^new
@@ -584,146 +585,10 @@ pub const HistoryExpansion = struct {
         return null;
     }
 
-    /// Simple regex matching (supports: . * ^ $)
+    /// Linear-time regex matching via the canonical Thompson NFA engine (supports
+    /// `.`, `*`, `+`, `?`, `[...]`, `^`, `$` without ReDoS).
     fn simpleRegexMatch(text: []const u8, pattern: []const u8) bool {
-        var ti: usize = 0;
-        var pi: usize = 0;
-
-        // Check for ^ anchor
-        const must_start = pattern.len > 0 and pattern[0] == '^';
-        if (must_start) pi = 1;
-
-        // Check for $ anchor
-        const must_end = pattern.len > 0 and pattern[pattern.len - 1] == '$';
-        const pattern_end = if (must_end) pattern.len - 1 else pattern.len;
-
-        // If not anchored at start, find any match position
-        if (!must_start) {
-            while (ti < text.len) {
-                if (matchFrom(text, ti, pattern[pi..pattern_end])) {
-                    // If must_end, verify the match consumes to end
-                    if (!must_end) return true;
-                    const match_len = calcMatchLength(text[ti..], pattern[pi..pattern_end]);
-                    if (ti + match_len == text.len) return true;
-                }
-                ti += 1;
-            }
-            return false;
-        }
-
-        // Anchored at start
-        if (matchFrom(text, 0, pattern[pi..pattern_end])) {
-            if (!must_end) return true;
-            const match_len = calcMatchLength(text, pattern[pi..pattern_end]);
-            return match_len == text.len;
-        }
-        return false;
-    }
-
-    /// Match pattern starting at position in text
-    fn matchFrom(text: []const u8, start: usize, pattern: []const u8) bool {
-        var ti = start;
-        var pi: usize = 0;
-
-        while (pi < pattern.len) {
-            // Handle .* (match any)
-            if (pi + 1 < pattern.len and pattern[pi] == '.' and pattern[pi + 1] == '*') {
-                // Try matching rest of pattern at each position
-                pi += 2;
-                while (true) {
-                    if (matchFrom(text, ti, pattern[pi..])) return true;
-                    if (ti >= text.len) break;
-                    ti += 1;
-                }
-                return false;
-            }
-
-            // Handle X* (match zero or more of X)
-            if (pi + 1 < pattern.len and pattern[pi + 1] == '*') {
-                const match_char = pattern[pi];
-                pi += 2;
-                while (true) {
-                    if (matchFrom(text, ti, pattern[pi..])) return true;
-                    if (ti >= text.len) break;
-                    if (match_char == '.') {
-                        ti += 1;
-                    } else if (text[ti] == match_char) {
-                        ti += 1;
-                    } else {
-                        break;
-                    }
-                }
-                return false;
-            }
-
-            // Out of text to match
-            if (ti >= text.len) return false;
-
-            // Handle . (any single char)
-            if (pattern[pi] == '.') {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-
-            // Literal character match
-            if (text[ti] != pattern[pi]) return false;
-            ti += 1;
-            pi += 1;
-        }
-
-        return true;
-    }
-
-    /// Calculate how many characters a pattern match consumes
-    fn calcMatchLength(text: []const u8, pattern: []const u8) usize {
-        var ti: usize = 0;
-        var pi: usize = 0;
-
-        while (pi < pattern.len and ti < text.len) {
-            if (pi + 1 < pattern.len and pattern[pi] == '.' and pattern[pi + 1] == '*') {
-                // Greedy: consume as much as possible while still matching
-                pi += 2;
-                if (pi >= pattern.len) return text.len; // .* at end matches all
-                // Find last position where rest matches
-                var best = ti;
-                while (ti <= text.len) {
-                    if (matchFrom(text, ti, pattern[pi..])) {
-                        best = ti + calcMatchLength(text[ti..], pattern[pi..]);
-                    }
-                    if (ti >= text.len) break;
-                    ti += 1;
-                }
-                return best;
-            }
-
-            if (pi + 1 < pattern.len and pattern[pi + 1] == '*') {
-                const match_char = pattern[pi];
-                pi += 2;
-                while (ti < text.len) {
-                    if (match_char == '.') {
-                        ti += 1;
-                    } else if (text[ti] == match_char) {
-                        ti += 1;
-                    } else {
-                        break;
-                    }
-                }
-                continue;
-            }
-
-            if (pattern[pi] == '.') {
-                ti += 1;
-                pi += 1;
-                continue;
-            }
-
-            if (text[ti] != pattern[pi]) break;
-            ti += 1;
-            pi += 1;
-        }
-
-        return ti;
+        return regex_mod.matchesRegex(text, pattern);
     }
 
     /// Get a specific word from a command (0 = command, 1+ = args, -1 = last)

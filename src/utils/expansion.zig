@@ -2133,91 +2133,10 @@ pub const Expansion = struct {
         return null;
     }
 
-    /// Match a shell glob pattern against a string
-    /// Supports: * (any chars), ? (one char), [abc] (char class)
+    /// Match a shell glob pattern against a string via the canonical linear-time
+    /// glob matcher (supports *, ?, [...], [[:class:]], and extglobs without ReDoS).
     fn matchPattern(pattern: []const u8, str: []const u8) bool {
-        var p_idx: usize = 0;
-        var s_idx: usize = 0;
-
-        while (p_idx < pattern.len and s_idx < str.len) {
-            const p_char = pattern[p_idx];
-
-            if (p_char == '*') {
-                // Skip consecutive stars
-                while (p_idx < pattern.len and pattern[p_idx] == '*') {
-                    p_idx += 1;
-                }
-
-                // Star at end matches rest of string
-                if (p_idx == pattern.len) return true;
-
-                // Try matching rest of pattern at each position
-                while (s_idx <= str.len) {
-                    if (matchPattern(pattern[p_idx..], str[s_idx..])) {
-                        return true;
-                    }
-                    s_idx += 1;
-                }
-                return false;
-            } else if (p_char == '?') {
-                // ? matches any single character
-                p_idx += 1;
-                s_idx += 1;
-            } else if (p_char == '[') {
-                // Character class [abc] or [a-z]
-                p_idx += 1;
-                if (p_idx >= pattern.len) return false;
-
-                var matched = false;
-                var negate = false;
-
-                // Check for negation [!abc]
-                if (pattern[p_idx] == '!') {
-                    negate = true;
-                    p_idx += 1;
-                }
-
-                while (p_idx < pattern.len and pattern[p_idx] != ']') {
-                    if (p_idx + 2 < pattern.len and pattern[p_idx + 1] == '-') {
-                        // Range: a-z
-                        const range_start = pattern[p_idx];
-                        const range_end = pattern[p_idx + 2];
-                        if (str[s_idx] >= range_start and str[s_idx] <= range_end) {
-                            matched = true;
-                        }
-                        p_idx += 3;
-                    } else {
-                        // Single character
-                        if (str[s_idx] == pattern[p_idx]) {
-                            matched = true;
-                        }
-                        p_idx += 1;
-                    }
-                }
-
-                if (negate) matched = !matched;
-                if (!matched) return false;
-
-                // Skip closing ]
-                if (p_idx < pattern.len and pattern[p_idx] == ']') {
-                    p_idx += 1;
-                }
-                s_idx += 1;
-            } else {
-                // Exact character match
-                if (p_char != str[s_idx]) return false;
-                p_idx += 1;
-                s_idx += 1;
-            }
-        }
-
-        // Check if we consumed both pattern and string
-        // Account for trailing stars
-        while (p_idx < pattern.len and pattern[p_idx] == '*') {
-            p_idx += 1;
-        }
-
-        return p_idx == pattern.len and s_idx == str.len;
+        return @import("glob.zig").Glob.matchGlob(pattern, str);
     }
 
     /// Expand $VAR form (unbraced)

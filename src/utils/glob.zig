@@ -217,9 +217,12 @@ pub const Glob = struct {
             return result;
         }
 
-        // Simple implementation: expand basic wildcards in current directory
-        var matches_buffer: [256][]const u8 = undefined;
-        var match_count: usize = 0;
+        // Dynamic match list (no silent 256-match truncation)
+        var matches_list: std.ArrayList([]const u8) = .empty;
+        errdefer {
+            for (matches_list.items) |m| self.allocator.free(m);
+            matches_list.deinit(self.allocator);
+        }
 
         // Open directory. Distinguish the directory we *open* (needs a real path,
         // falling back to cwd) from the prefix we *prepend* to each match: bash
@@ -236,6 +239,7 @@ pub const Glob = struct {
             // Can't open directory - return pattern as-is
             if (err == error.FileNotFound or err == error.AccessDenied) {
                 const result = try self.allocator.alloc([]const u8, 1);
+                errdefer self.allocator.free(result);
                 result[0] = try self.allocator.dupe(u8, pattern);
                 return result;
             }
@@ -274,37 +278,29 @@ pub const Glob = struct {
                 }
             }
 
-            // Match found
-            if (match_count >= matches_buffer.len) {
-                break; // Too many matches
-            }
-
             // Prepend only the pattern's own directory part (if any), so matches
             // stay relative like bash; a directory-less pattern yields bare names.
-            var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const full_path = if (pattern_dir) |pd| blk: {
-                break :blk try std.fmt.bufPrint(&path_buf, "{s}" ++ path_sep_str ++ "{s}", .{ pd, entry.name });
-            } else blk: {
-                break :blk try std.fmt.bufPrint(&path_buf, "{s}", .{entry.name});
-            };
+            const full_path = if (pattern_dir) |pd|
+                try joinAlloc(self.allocator, pd, entry.name)
+            else
+                try self.allocator.dupe(u8, entry.name);
+            errdefer self.allocator.free(full_path);
 
-            matches_buffer[match_count] = try self.allocator.dupe(u8, full_path);
-            match_count += 1;
+            try matches_list.append(self.allocator, full_path);
         }
 
         // If no matches, return pattern as-is (bash behavior)
-        if (match_count == 0) {
+        if (matches_list.items.len == 0) {
+            matches_list.deinit(self.allocator);
             const result = try self.allocator.alloc([]const u8, 1);
+            errdefer self.allocator.free(result);
             result[0] = try self.allocator.dupe(u8, pattern);
             return result;
         }
 
-        // Sort matches (alphabetically)
-        self.sortMatches(matches_buffer[0..match_count]);
-
-        // Allocate and return results
-        const result = try self.allocator.alloc([]const u8, match_count);
-        @memcpy(result, matches_buffer[0..match_count]);
+        // Sort matches alphabetically (O(N log N))
+        const result = try matches_list.toOwnedSlice(self.allocator);
+        self.sortMatches(result);
 
         // Store in cache only when we computed a valid key (no silent collisions)
         if (self.cache) |cache| {
@@ -324,13 +320,12 @@ pub const Glob = struct {
         return self.hasGlobChars(pattern[0..last_slash]);
     }
 
-    /// Join `a` and `b` with a single path separator into `buf`. An empty `a`
-    /// yields `b` verbatim (so relative matches stay relative), and a trailing
-    /// separator on `a` (e.g. the root `/`) is not doubled.
-    fn joinInto(buf: []u8, a: []const u8, b: []const u8) ![]const u8 {
-        if (a.len == 0) return std.fmt.bufPrint(buf, "{s}", .{b});
-        if (a[a.len - 1] == path_sep) return std.fmt.bufPrint(buf, "{s}{s}", .{ a, b });
-        return std.fmt.bufPrint(buf, "{s}" ++ path_sep_str ++ "{s}", .{ a, b });
+    /// Join `a` and `b` with a single path separator into a heap-allocated slice
+    /// (avoiding per-frame stack buffers during recursive globbing).
+    fn joinAlloc(allocator: std.mem.Allocator, a: []const u8, b: []const u8) ![]u8 {
+        if (a.len == 0) return allocator.dupe(u8, b);
+        if (a[a.len - 1] == path_sep) return std.fmt.allocPrint(allocator, "{s}{s}", .{ a, b });
+        return std.fmt.allocPrint(allocator, "{s}" ++ path_sep_str ++ "{s}", .{ a, b });
     }
 
     /// Expand a pattern whose directory components may themselves contain glob
@@ -359,11 +354,12 @@ pub const Glob = struct {
         const init_real = if (is_abs) path_sep_str else cwd;
         const init_prefix = if (is_abs) path_sep_str else "";
 
-        try self.globRecurse(init_real, init_prefix, seg_buf[0..seg_count], &results);
+        try self.globRecurse(init_real, init_prefix, seg_buf[0..seg_count], &results, 0);
 
         // No matches: leave the pattern untouched (bash behavior).
         if (results.items.len == 0) {
             const result = try self.allocator.alloc([]const u8, 1);
+            errdefer self.allocator.free(result);
             result[0] = try self.allocator.dupe(u8, pattern);
             return result;
         }
@@ -373,37 +369,37 @@ pub const Glob = struct {
         return result;
     }
 
+    const MAX_GLOB_DEPTH: usize = 64;
+
     /// Recursive worker for multi-segment globbing.
-    ///
-    /// `real_dir` is the actual directory to open/iterate; `prefix` is the
-    /// (possibly relative) string prepended to emitted matches. Literal
-    /// segments extend both without touching the filesystem until the final
-    /// component is checked for existence; glob segments iterate `real_dir` and
-    /// recurse into each matching entry for the remaining segments.
     fn globRecurse(
         self: *Glob,
         real_dir: []const u8,
         prefix: []const u8,
         segments: []const []const u8,
         results: *std.ArrayList([]const u8),
+        depth: usize,
     ) !void {
-        if (segments.len == 0) return;
+        if (segments.len == 0 or depth >= MAX_GLOB_DEPTH) return;
         const seg = segments[0];
         const rest = segments[1..];
         const is_last = rest.len == 0;
 
         // Literal segment: extend the path without scanning a directory.
         if (!self.hasGlobChars(seg)) {
-            var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            var prefix_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const new_real = try joinInto(&real_buf, real_dir, seg);
-            const new_prefix = try joinInto(&prefix_buf, prefix, seg);
+            const new_real = try joinAlloc(self.allocator, real_dir, seg);
+            defer self.allocator.free(new_real);
+            const new_prefix = try joinAlloc(self.allocator, prefix, seg);
+            errdefer self.allocator.free(new_prefix);
             if (is_last) {
-                // A literal final component only matches if it actually exists.
-                _ = std.Io.Dir.cwd().statFile(std.Options.debug_io, new_real, .{}) catch return;
-                try results.append(self.allocator, try self.allocator.dupe(u8, new_prefix));
+                _ = std.Io.Dir.cwd().statFile(std.Options.debug_io, new_real, .{}) catch {
+                    self.allocator.free(new_prefix);
+                    return;
+                };
+                try results.append(self.allocator, new_prefix);
             } else {
-                try self.globRecurse(new_real, new_prefix, rest, results);
+                defer self.allocator.free(new_prefix);
+                try self.globRecurse(new_real, new_prefix, rest, results, depth + 1);
             }
             return;
         }
@@ -429,17 +425,16 @@ pub const Glob = struct {
                 if (!self.matchesQualifier(dir, entry.name, qualifier)) continue;
             }
 
-            var prefix_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-            const new_prefix = try joinInto(&prefix_buf, prefix, entry.name);
+            const new_prefix = try joinAlloc(self.allocator, prefix, entry.name);
+            errdefer self.allocator.free(new_prefix);
 
             if (is_last) {
-                try results.append(self.allocator, try self.allocator.dupe(u8, new_prefix));
+                try results.append(self.allocator, new_prefix);
             } else {
-                // Descend for the remaining segments. Non-directory entries fail
-                // to open and are silently skipped by the recursive call.
-                var real_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                const new_real = try joinInto(&real_buf, real_dir, entry.name);
-                try self.globRecurse(new_real, new_prefix, rest, results);
+                defer self.allocator.free(new_prefix);
+                const new_real = try joinAlloc(self.allocator, real_dir, entry.name);
+                defer self.allocator.free(new_real);
+                try self.globRecurse(new_real, new_prefix, rest, results, depth + 1);
             }
         }
     }
@@ -541,38 +536,100 @@ pub const Glob = struct {
     }
 
     /// Match a single filename against a glob pattern
-    /// Supports: * (any chars), ? (single char), [abc] (char class), (a|b) (alternation)
-    /// Extended glob (extglob): ?(pat), *(pat), +(pat), @(pat), !(pat)
+    /// Supports: * (any chars), ? (single char), [abc] (char class), [[:alpha:]],
+    /// (a|b) (alternation), and extglob: ?(pat), *(pat), +(pat), @(pat), !(pat)
     fn matchPattern(self: *Glob, pattern: []const u8, name: []const u8) bool {
         _ = self;
-        return matchPatternExtended(pattern, name, 0, 0);
+        return matchGlob(pattern, name);
     }
 
-    /// Extended pattern matching with extglob support
-    fn matchPatternExtended(pattern: []const u8, name: []const u8, p_idx: usize, n_idx: usize) bool {
+    const MAX_EXTGLOB_STEPS: usize = 50_000;
+
+    /// Canonical glob matcher shared across glob expansion, parameter expansion,
+    /// and `case` matching. Uses an O(|P|*|S|) iterative matcher when no extglob
+    /// or `(a|b)` alternation is present (immune to ReDoS), and a progress-guarded
+    /// variable-length matcher with a step budget when extglob/alternation is used.
+    pub fn matchGlob(pattern: []const u8, name: []const u8) bool {
+        if (std.mem.indexOfScalar(u8, pattern, '(') == null) {
+            return matchGlobLinear(pattern, name);
+        }
+        var steps: usize = 0;
+        return matchPatternExtended(pattern, name, 0, 0, &steps);
+    }
+
+    /// Linear-time O(|P| * |S|) iterative glob matcher for *, ?, [...], [[:class:]], \x.
+    fn matchGlobLinear(pattern: []const u8, name: []const u8) bool {
+        var p: usize = 0;
+        var n: usize = 0;
+        var star_p: ?usize = null;
+        var star_n: usize = 0;
+
+        while (n < name.len) {
+            if (p < pattern.len and pattern[p] == '*') {
+                while (p < pattern.len and pattern[p] == '*') : (p += 1) {}
+                star_p = p;
+                star_n = n;
+                continue;
+            }
+            if (p < pattern.len and pattern[p] == '?') {
+                p += 1;
+                n += 1;
+                continue;
+            }
+            if (p < pattern.len and pattern[p] == '\\' and p + 1 < pattern.len) {
+                if (name[n] == pattern[p + 1]) {
+                    p += 2;
+                    n += 1;
+                    continue;
+                }
+            } else if (p < pattern.len and pattern[p] == '[') {
+                if (findClassEnd(pattern, p + 1)) |end| {
+                    var class_start = p + 1;
+                    var negated = false;
+                    if (class_start < end and (pattern[class_start] == '!' or pattern[class_start] == '^')) {
+                        negated = true;
+                        class_start += 1;
+                    }
+                    var matched = matchCharInClass(pattern[class_start..end], name[n]);
+                    if (negated) matched = !matched;
+                    if (matched) {
+                        p = end + 1;
+                        n += 1;
+                        continue;
+                    }
+                } else if (name[n] == '[') {
+                    p += 1;
+                    n += 1;
+                    continue;
+                }
+            } else if (p < pattern.len and pattern[p] == name[n]) {
+                p += 1;
+                n += 1;
+                continue;
+            }
+
+            if (star_p) |sp| {
+                star_n += 1;
+                n = star_n;
+                p = sp;
+            } else {
+                return false;
+            }
+        }
+
+        while (p < pattern.len and pattern[p] == '*') : (p += 1) {}
+        return p == pattern.len;
+    }
+
+    /// Extended pattern matching with extglob & alternation support, guarded by
+    /// a step budget and strict progress on `*()` / `+()`.
+    fn matchPatternExtended(pattern: []const u8, name: []const u8, p_idx: usize, n_idx: usize, steps: *usize) bool {
+        if (steps.* >= MAX_EXTGLOB_STEPS) return false;
+        steps.* += 1;
+
         // End of pattern
         if (p_idx >= pattern.len) {
             return n_idx >= name.len;
-        }
-
-        // End of name but not pattern
-        if (n_idx >= name.len) {
-            // Only valid if rest of pattern is all * or nullable extglob
-            var i = p_idx;
-            while (i < pattern.len) : (i += 1) {
-                const c = pattern[i];
-                if (c == '*') continue;
-                // Check for ?(pattern) or *(pattern) which can match zero
-                if ((c == '?' or c == '*') and i + 1 < pattern.len and pattern[i + 1] == '(') {
-                    // Find closing paren
-                    if (findClosingParen(pattern, i + 1)) |close_pos| {
-                        i = close_pos;
-                        continue;
-                    }
-                }
-                return false;
-            }
-            return true;
         }
 
         const p_char = pattern[p_idx];
@@ -581,7 +638,7 @@ pub const Glob = struct {
         if (p_idx + 1 < pattern.len and pattern[p_idx + 1] == '(' and
             (p_char == '?' or p_char == '*' or p_char == '+' or p_char == '@' or p_char == '!'))
         {
-            return matchExtglob(pattern, name, p_idx, n_idx);
+            return matchExtglob(pattern, name, p_idx, n_idx, steps);
         }
 
         // Check for alternation pattern: (a|b)
@@ -589,181 +646,162 @@ pub const Glob = struct {
             if (findClosingParen(pattern, p_idx)) |close_pos| {
                 const alternatives = pattern[p_idx + 1 .. close_pos];
                 const suffix = if (close_pos + 1 < pattern.len) pattern[close_pos + 1 ..] else "";
-
-                // Split alternatives by |
-                var iter = std.mem.splitScalar(u8, alternatives, '|');
-                while (iter.next()) |alt| {
-                    // Try matching alt + suffix
-                    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                    const combined = std.fmt.bufPrint(&buf, "{s}{s}", .{ alt, suffix }) catch continue;
-                    if (matchPatternExtended(combined, name, 0, n_idx)) {
-                        return true;
+                var alts: [32][]const u8 = undefined;
+                const alt_count = splitTopLevelAlts(alternatives, &alts);
+                var end_idx: usize = n_idx;
+                while (end_idx <= name.len) : (end_idx += 1) {
+                    if (anyAltMatches(alts[0..alt_count], name[n_idx..end_idx], steps)) {
+                        if (matchPatternExtended(suffix, name, 0, end_idx, steps)) return true;
                     }
                 }
                 return false;
             }
+        }
+
+        // End of name but not pattern
+        if (n_idx >= name.len) {
+            if (p_char == '*') return matchPatternExtended(pattern, name, p_idx + 1, n_idx, steps);
+            return false;
         }
 
         switch (p_char) {
             '*' => {
-                // Try matching zero or more characters
-                // First try zero chars (skip the *)
-                if (matchPatternExtended(pattern, name, p_idx + 1, n_idx)) {
-                    return true;
+                // Collapse consecutive '*'
+                var next_p = p_idx + 1;
+                while (next_p < pattern.len and pattern[next_p] == '*') : (next_p += 1) {}
+                if (next_p >= pattern.len) return true;
+                var try_n = n_idx;
+                while (try_n <= name.len) : (try_n += 1) {
+                    if (matchPatternExtended(pattern, name, next_p, try_n, steps)) return true;
                 }
-                // Try matching one or more chars
-                return matchPatternExtended(pattern, name, p_idx, n_idx + 1);
+                return false;
             },
-            '?' => {
-                // Match any single character
-                return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1);
+            '?' => return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1, steps),
+            '\\' => {
+                if (p_idx + 1 < pattern.len) {
+                    if (name[n_idx] != pattern[p_idx + 1]) return false;
+                    return matchPatternExtended(pattern, name, p_idx + 2, n_idx + 1, steps);
+                }
+                if (name[n_idx] != '\\') return false;
+                return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1, steps);
             },
-            '[' => {
-                // Character class
-                return matchCharClass(pattern, name, p_idx, n_idx);
-            },
+            '[' => return matchCharClass(pattern, name, p_idx, n_idx, steps),
             else => {
-                // Literal character match
-                if (p_char != name[n_idx]) {
-                    return false;
-                }
-                return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1);
+                if (p_char != name[n_idx]) return false;
+                return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1, steps);
             },
         }
     }
 
+    fn splitTopLevelAlts(alternatives: []const u8, out: *[32][]const u8) usize {
+        var count: usize = 0;
+        var depth: usize = 0;
+        var start: usize = 0;
+        for (alternatives, 0..) |c, i| {
+            if (c == '(') {
+                depth += 1;
+            } else if (c == ')') {
+                if (depth > 0) depth -= 1;
+            } else if (c == '|' and depth == 0) {
+                if (count < out.len) {
+                    out[count] = alternatives[start..i];
+                    count += 1;
+                }
+                start = i + 1;
+            }
+        }
+        if (count < out.len) {
+            out[count] = alternatives[start..];
+            count += 1;
+        }
+        return count;
+    }
+
+    fn anyAltMatches(alts: []const []const u8, slice: []const u8, steps: *usize) bool {
+        for (alts) |alt| {
+            if (matchPatternExtended(alt, slice, 0, 0, steps)) return true;
+        }
+        return false;
+    }
+
     /// Match extended glob patterns: ?(pat), *(pat), +(pat), @(pat), !(pat)
-    fn matchExtglob(pattern: []const u8, name: []const u8, p_idx: usize, n_idx: usize) bool {
+    fn matchExtglob(pattern: []const u8, name: []const u8, p_idx: usize, n_idx: usize, steps: *usize) bool {
         const op = pattern[p_idx];
         const open_paren = p_idx + 1;
 
-        // Find matching close paren
         const close_pos = findClosingParen(pattern, open_paren) orelse return false;
         const alternatives = pattern[open_paren + 1 .. close_pos];
         const suffix = if (close_pos + 1 < pattern.len) pattern[close_pos + 1 ..] else "";
 
-        // Split alternatives by |
         var alts: [32][]const u8 = undefined;
-        var alt_count: usize = 0;
-        var iter = std.mem.splitScalar(u8, alternatives, '|');
-        while (iter.next()) |alt| {
-            if (alt_count < 32) {
-                alts[alt_count] = alt;
-                alt_count += 1;
-            }
-        }
+        const alt_count = splitTopLevelAlts(alternatives, &alts);
+        const alt_slice = alts[0..alt_count];
 
         switch (op) {
             '?' => {
-                // ?(pattern) - zero or one occurrence
-                // Try zero occurrences (skip extglob, match suffix)
-                if (matchPatternExtended(suffix, name, 0, n_idx)) {
-                    return true;
-                }
-                // Try one occurrence of each alternative
-                for (alts[0..alt_count]) |alt| {
-                    const alt_len = alt.len;
-                    if (n_idx + alt_len <= name.len) {
-                        // Check if alt matches at current position
-                        if (matchPatternExtended(alt, name[n_idx .. n_idx + alt_len], 0, 0)) {
-                            // If alt matched, check if suffix matches rest
-                            if (matchPatternExtended(suffix, name, 0, n_idx + alt_len)) {
-                                return true;
-                            }
-                        }
+                // Zero occurrences
+                if (matchPatternExtended(suffix, name, 0, n_idx, steps)) return true;
+                // Exactly one occurrence of any variable-length alternative
+                var end_idx: usize = n_idx;
+                while (end_idx <= name.len) : (end_idx += 1) {
+                    if (anyAltMatches(alt_slice, name[n_idx..end_idx], steps)) {
+                        if (matchPatternExtended(suffix, name, 0, end_idx, steps)) return true;
                     }
                 }
                 return false;
             },
-            '*' => {
-                // *(pattern) - zero or more occurrences
-                return matchExtglobStar(alts[0..alt_count], suffix, name, n_idx);
-            },
+            '*' => return matchExtglobStar(alt_slice, suffix, name, n_idx, steps),
             '+' => {
-                // +(pattern) - one or more occurrences
-                // Must match at least one occurrence
-                for (alts[0..alt_count]) |alt| {
-                    const alt_len = alt.len;
-                    if (n_idx + alt_len <= name.len) {
-                        if (matchPatternExtended(alt, name[n_idx .. n_idx + alt_len], 0, 0)) {
-                            // After matching one, try zero or more additional
-                            if (matchExtglobStar(alts[0..alt_count], suffix, name, n_idx + alt_len)) {
-                                return true;
-                            }
+                // One or more occurrences: try matching one (allowing empty once if alt matches empty)
+                var end_idx: usize = n_idx;
+                while (end_idx <= name.len) : (end_idx += 1) {
+                    if (anyAltMatches(alt_slice, name[n_idx..end_idx], steps)) {
+                        if (end_idx == n_idx) {
+                            if (matchPatternExtended(suffix, name, 0, n_idx, steps)) return true;
+                        } else {
+                            if (matchExtglobStar(alt_slice, suffix, name, end_idx, steps)) return true;
                         }
                     }
                 }
                 return false;
             },
             '@' => {
-                // @(pattern) - exactly one occurrence
-                for (alts[0..alt_count]) |alt| {
-                    const alt_len = alt.len;
-                    if (n_idx + alt_len <= name.len) {
-                        if (matchPatternExtended(alt, name[n_idx .. n_idx + alt_len], 0, 0)) {
-                            if (matchPatternExtended(suffix, name, 0, n_idx + alt_len)) {
-                                return true;
-                            }
-                        }
+                // Exactly one occurrence of any variable-length alternative
+                var end_idx: usize = n_idx;
+                while (end_idx <= name.len) : (end_idx += 1) {
+                    if (anyAltMatches(alt_slice, name[n_idx..end_idx], steps)) {
+                        if (matchPatternExtended(suffix, name, 0, end_idx, steps)) return true;
                     }
                 }
                 return false;
             },
             '!' => {
-                // !(pattern) - anything except the pattern
-                // Must not match any of the alternatives followed by suffix
-                for (alts[0..alt_count]) |alt| {
-                    const alt_len = alt.len;
-                    if (n_idx + alt_len <= name.len) {
-                        if (matchPatternExtended(alt, name[n_idx .. n_idx + alt_len], 0, 0)) {
-                            if (matchPatternExtended(suffix, name, 0, n_idx + alt_len)) {
-                                // This alternative matches - fail
-                                return false;
-                            }
-                        }
+                // Anything NOT matching any alternative, followed by suffix
+                var end_idx: usize = n_idx;
+                while (end_idx <= name.len) : (end_idx += 1) {
+                    if (!anyAltMatches(alt_slice, name[n_idx..end_idx], steps)) {
+                        if (matchPatternExtended(suffix, name, 0, end_idx, steps)) return true;
                     }
                 }
-                // None of the alternatives matched at this position
-                // Match any single character and continue
-                if (n_idx < name.len) {
-                    // Try matching more characters with !(pattern) or just the suffix
-                    // Rebuild the extglob pattern for continued matching
-                    var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-                    const extglob_pattern = std.fmt.bufPrint(&buf, "{s}{s}", .{ pattern[p_idx .. close_pos + 1], suffix }) catch return false;
-
-                    // Try: skip one char and continue with !(pattern)
-                    if (matchPatternExtended(extglob_pattern, name, 0, n_idx + 1)) {
-                        return true;
-                    }
-                    // Also try: current char is start of suffix match
-                    if (matchPatternExtended(suffix, name, 0, n_idx)) {
-                        return true;
-                    }
-                }
-                // Only suffix remains
-                return matchPatternExtended(suffix, name, 0, n_idx);
+                return false;
             },
             else => return false,
         }
     }
 
-    /// Match zero or more occurrences for *(pattern)
-    fn matchExtglobStar(alts: []const []const u8, suffix: []const u8, name: []const u8, n_idx: usize) bool {
-        // Base case: try matching suffix directly
-        if (matchPatternExtended(suffix, name, 0, n_idx)) {
-            return true;
-        }
+    /// Match zero or more occurrences for *(pattern), requiring strict forward
+    /// progress (`end_idx > n_idx`) before recursing so `*()` / `*(|foo)` never
+    /// recurse infinitely.
+    fn matchExtglobStar(alts: []const []const u8, suffix: []const u8, name: []const u8, n_idx: usize, steps: *usize) bool {
+        if (steps.* >= MAX_EXTGLOB_STEPS) return false;
+        steps.* += 1;
 
-        // Try each alternative
-        for (alts) |alt| {
-            const alt_len = alt.len;
-            if (n_idx + alt_len <= name.len) {
-                if (matchPatternExtended(alt, name[n_idx .. n_idx + alt_len], 0, 0)) {
-                    // Recursively try more occurrences
-                    if (matchExtglobStar(alts, suffix, name, n_idx + alt_len)) {
-                        return true;
-                    }
-                }
+        if (matchPatternExtended(suffix, name, 0, n_idx, steps)) return true;
+
+        var end_idx: usize = n_idx + 1;
+        while (end_idx <= name.len) : (end_idx += 1) {
+            if (anyAltMatches(alts, name[n_idx..end_idx], steps)) {
+                if (matchExtglobStar(alts, suffix, name, end_idx, steps)) return true;
             }
         }
         return false;
@@ -784,67 +822,74 @@ pub const Glob = struct {
         return null;
     }
 
-    /// Match character class [abc] or [a-z] or [[:alpha:]]
-    fn matchCharClass(pattern: []const u8, name: []const u8, p_idx: usize, n_idx: usize) bool {
-        if (n_idx >= name.len) return false;
-
-        // Find closing bracket
-        var end: usize = p_idx + 1;
-        var negated = false;
-
-        // Check for negation
+    /// Find the closing `]` of a bracket expression starting at `start` (the index
+    /// right after `[`), skipping over POSIX `[:...:]` inner brackets and allowing
+    /// a leading `]` (after optional `!`/`^`) as a literal member.
+    fn findClassEnd(pattern: []const u8, start: usize) ?usize {
+        var end = start;
         if (end < pattern.len and (pattern[end] == '!' or pattern[end] == '^')) {
-            negated = true;
             end += 1;
         }
-
-        // POSIX: ] as the first character in a class (or after ! / ^) is a literal ]
-        // e.g., []abc] matches ], a, b, or c; [!]] matches anything except ]
         if (end < pattern.len and pattern[end] == ']') {
             end += 1;
         }
-
-        while (end < pattern.len and pattern[end] != ']') {
-            end += 1;
+        while (end < pattern.len) : (end += 1) {
+            if (pattern[end] == '[' and end + 1 < pattern.len and pattern[end + 1] == ':') {
+                if (std.mem.indexOfPos(u8, pattern, end + 2, ":]")) |close_posix| {
+                    end = close_posix + 1;
+                    continue;
+                }
+            }
+            if (pattern[end] == ']') return end;
         }
-        if (end >= pattern.len) {
+        return null;
+    }
+
+    /// Match character class [abc] or [a-z] or [[:alpha:]]
+    fn matchCharClass(pattern: []const u8, name: []const u8, p_idx: usize, n_idx: usize, steps: *usize) bool {
+        if (n_idx >= name.len) return false;
+
+        const end = findClassEnd(pattern, p_idx + 1) orelse {
             // No closing bracket - treat [ as literal
             if (name[n_idx] == '[') {
-                return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1);
+                return matchPatternExtended(pattern, name, p_idx + 1, n_idx + 1, steps);
             }
             return false;
+        };
+
+        var class_start = p_idx + 1;
+        var negated = false;
+        if (class_start < end and (pattern[class_start] == '!' or pattern[class_start] == '^')) {
+            negated = true;
+            class_start += 1;
         }
 
-        const class_start = if (negated) p_idx + 2 else p_idx + 1;
         const char_class = pattern[class_start..end];
         const n_char = name[n_idx];
 
-        // Check if char is in class
         var matched = matchCharInClass(char_class, n_char);
-
         if (negated) matched = !matched;
         if (!matched) return false;
 
-        return matchPatternExtended(pattern, name, end + 1, n_idx + 1);
+        return matchPatternExtended(pattern, name, end + 1, n_idx + 1, steps);
     }
 
-    /// Check if a character matches a character class definition
+    /// Check if a character matches a character class definition (with outer `[]` stripped)
     fn matchCharInClass(char_class: []const u8, c: u8) bool {
         var i: usize = 0;
         while (i < char_class.len) {
-            // Check for POSIX character class [[:alpha:]]
+            // Check for POSIX character class `[:alpha:]` inside `[[:alpha:]]`
             if (i + 1 < char_class.len and char_class[i] == '[' and char_class[i + 1] == ':') {
-                // Find closing :]]
-                if (std.mem.indexOf(u8, char_class[i + 2 ..], ":]]")) |end_offset| {
+                if (std.mem.indexOf(u8, char_class[i + 2 ..], ":]")) |end_offset| {
                     const class_name = char_class[i + 2 .. i + 2 + end_offset];
                     if (matchPosixClass(class_name, c)) return true;
-                    i += end_offset + 5; // Skip past :]]
+                    i += end_offset + 4; // Skip past `[:name:]`
                     continue;
                 }
             }
 
             // Check for range a-z
-            if (i + 2 < char_class.len and char_class[i + 1] == '-' and char_class[i + 2] != ']') {
+            if (i + 2 < char_class.len and char_class[i + 1] == '-') {
                 const start = char_class[i];
                 const end_char = char_class[i + 2];
                 if (c >= start and c <= end_char) return true;
@@ -890,24 +935,40 @@ pub const Glob = struct {
         return false;
     }
 
-    /// Simple bubble sort for alphabetical ordering
+    fn lessThanSlice(_: void, a: []const u8, b: []const u8) bool {
+        return std.mem.lessThan(u8, a, b);
+    }
+
+    /// Sort matches alphabetically in O(N log N)
     fn sortMatches(self: *Glob, matches: [][]const u8) void {
         _ = self;
         if (matches.len <= 1) return;
-
-        var i: usize = 0;
-        while (i < matches.len - 1) : (i += 1) {
-            var j: usize = 0;
-            while (j < matches.len - 1 - i) : (j += 1) {
-                if (std.mem.lessThan(u8, matches[j + 1], matches[j])) {
-                    const temp = matches[j];
-                    matches[j] = matches[j + 1];
-                    matches[j + 1] = temp;
-                }
-            }
-        }
+        std.mem.sort([]const u8, matches, {}, lessThanSlice);
     }
 };
+
+test "glob extglob infinite recursion guard, variable-length alts, POSIX classes, and ReDoS" {
+    // Previously caused infinite recursion / stack overflow
+    try std.testing.expect(!Glob.matchGlob("*()a", "b"));
+    try std.testing.expect(Glob.matchGlob("*()a", "a"));
+    try std.testing.expect(!Glob.matchGlob("*(|foo)a", "bar"));
+    try std.testing.expect(Glob.matchGlob("*(|foo)a", "foofooa"));
+
+    // Variable-length extglob alternatives
+    try std.testing.expect(Glob.matchGlob("@(*.txt|*.md)", "readme.md"));
+    try std.testing.expect(Glob.matchGlob("@(*.txt|*.md)", "notes.txt"));
+    try std.testing.expect(!Glob.matchGlob("@(*.txt|*.md)", "code.zig"));
+    try std.testing.expect(Glob.matchGlob("!(*.tmp)", "hello.txt"));
+    try std.testing.expect(!Glob.matchGlob("!(*.tmp)", "hello.tmp"));
+
+    // POSIX character classes
+    try std.testing.expect(Glob.matchGlob("[[:alpha:]][[:digit:]]", "a7"));
+    try std.testing.expect(!Glob.matchGlob("[[:alpha:]][[:digit:]]", "7a"));
+
+    // Immune to exponential backtracking on repeated wildcards
+    const evil: [40]u8 = @splat('a');
+    try std.testing.expect(!Glob.matchGlob("*a*a*a*a*a*a*a*a*a*a*b", &evil));
+}
 
 test "glob pattern matching" {
     const allocator = std.testing.allocator;
