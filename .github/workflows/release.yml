@@ -20,44 +20,44 @@ jobs:
         include:
           - os: ubuntu-latest
             target: x86_64-linux-musl
-            artifact: den-linux-x64
+            platform: linux-x64
             binary: den
-            archive: tar.gz
+            extra_flags: -Dstatic=true
           - os: ubuntu-latest
             target: aarch64-linux-musl
-            artifact: den-linux-arm64
+            platform: linux-arm64
             binary: den
-            archive: tar.gz
+            extra_flags: -Dstatic=true
           - os: macos-latest
             target: x86_64-macos
-            artifact: den-darwin-x64
+            platform: darwin-x64
             binary: den
-            archive: tar.gz
+            extra_flags: ''
           - os: macos-latest
             target: aarch64-macos
-            artifact: den-darwin-arm64
+            platform: darwin-arm64
             binary: den
-            archive: tar.gz
+            extra_flags: ''
           - os: ubuntu-latest
             target: x86_64-windows
-            artifact: den-windows-x64
+            platform: windows-x64
             binary: den.exe
-            archive: zip
+            extra_flags: ''
           - os: ubuntu-latest
             target: aarch64-windows
-            artifact: den-windows-arm64
+            platform: windows-arm64
             binary: den.exe
-            archive: zip
+            extra_flags: ''
           - os: ubuntu-latest
             target: x86_64-freebsd
-            artifact: den-freebsd-x64
+            platform: freebsd-x64
             binary: den
-            archive: tar.gz
+            extra_flags: ''
           - os: ubuntu-latest
             target: aarch64-freebsd
-            artifact: den-freebsd-arm64
+            platform: freebsd-arm64
             binary: den
-            archive: tar.gz
+            extra_flags: ''
 
     steps:
       - name: Checkout code
@@ -72,7 +72,7 @@ jobs:
       # spec as a rolling channel and would resolve it to whatever master is
       # that day, which is not something a release build may depend on.
       - name: Setup Zig
-        uses: pantry-pm/pantry/packages/action@e2bc11fa83e4baff009dea2a12ef04ae6826976c # main
+        uses: pantry-pm/pantry/packages/action@cad6958a0d5c53c968571e142f483d924b037fa4 # main
         with:
           install: 'false'
           packages: ziglang.org@${{ env.ZIG_VERSION }}
@@ -82,29 +82,18 @@ jobs:
         run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
 
       - name: Build release binary
-        run: |
-          echo "Building Den Shell v${{ steps.version.outputs.VERSION }} for ${{ matrix.target }}"
-          zig build release-target -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }}
-
-      - name: Create archive
         shell: bash
         run: |
-          mkdir -p dist
-          cp "zig-out/bin/${{ matrix.binary }}" LICENSE.md dist/
-          cd dist
-          if [[ "${{ matrix.archive }}" == "zip" ]]; then
-            zip "${{ matrix.artifact }}-${{ steps.version.outputs.VERSION }}.zip" "${{ matrix.binary }}" LICENSE.md
-          else
-            tar -czf "${{ matrix.artifact }}-${{ steps.version.outputs.VERSION }}.tar.gz" "${{ matrix.binary }}" LICENSE.md
-          fi
+          echo "Building Den Shell v${{ steps.version.outputs.VERSION }} for ${{ matrix.target }}"
+          zig build release-target -Doptimize=ReleaseSmall -Dtarget=${{ matrix.target }} ${{ matrix.extra_flags }}
+          mkdir -p "zig-out/release/${{ matrix.platform }}"
+          cp "zig-out/bin/${{ matrix.binary }}" "zig-out/release/${{ matrix.platform }}/${{ matrix.binary }}"
 
-      - name: Upload artifact
+      - name: Upload target binary
         uses: actions/upload-artifact@v4
         with:
-          name: ${{ matrix.artifact }}
-          path: |
-            dist/*.tar.gz
-            dist/*.zip
+          name: den-${{ matrix.platform }}
+          path: zig-out/release/${{ matrix.platform }}
           if-no-files-found: error
 
   release:
@@ -120,20 +109,29 @@ jobs:
           # commit range between this tag and the previous one.
           fetch-depth: 0
 
-      - name: Download all artifacts
+      - name: Download all target binaries
         uses: actions/download-artifact@v4
         with:
-          path: dist
-          merge-multiple: true
+          path: zig-out/release
+
+      # Normalize downloaded artifact directories (`den-<platform>` -> `<platform>`)
+      # so Pantry auto-packages `zig-out/release/<platform>` into
+      # `den-<platform>-<version>.{tar.gz,zip}` with LICENSE.md and checksums.txt.
+      - name: Arrange release layout for Pantry
+        shell: bash
+        run: |
+          for dir in zig-out/release/den-*; do
+            [ -d "$dir" ] || continue
+            platform="${dir#zig-out/release/den-}"
+            mv "$dir" "zig-out/release/$platform"
+          done
 
       - name: Create GitHub Release with Pantry
-        uses: pantry-pm/pantry/packages/action@e2bc11fa83e4baff009dea2a12ef04ae6826976c # main
+        uses: pantry-pm/pantry/packages/action@cad6958a0d5c53c968571e142f483d924b037fa4 # main
         with:
           install: 'false'
           release: 'true'
-          release-files: |
-            dist/*.tar.gz
-            dist/*.zip
+          release-files: auto
           # Generated from the tag's commit range at release time. The committed
           # CHANGELOG.md is only rewritten by `bun run changelog:generate`, which
           # the release scripts never call, so extracting from it published the
@@ -154,10 +152,10 @@ jobs:
         uses: actions/checkout@v6
 
       # Reads build.zig.zon, tarballs the paths it declares, and uploads to
-      # registry.pantry.dev. The version comes from the manifest, which bumpx
-      # keeps in step with package.json on every `bun run release:*`.
+      # registry.pantry.dev. The version comes from the manifest, which
+      # `pantry release` keeps in step with package.json, Dockerfile, and Formula.
       - name: Publish with Pantry
-        uses: pantry-pm/pantry/packages/action@e2bc11fa83e4baff009dea2a12ef04ae6826976c # main
+        uses: pantry-pm/pantry/packages/action@cad6958a0d5c53c968571e142f483d924b037fa4 # main
         with:
           install: 'false'
           publish: zig

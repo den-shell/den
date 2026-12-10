@@ -470,7 +470,7 @@ rm -rf ~/.cache/zig
 **Missing artifacts:**
 
 - Check release.yml workflow logs
-- Verify build script (scripts/release.sh)
+- Verify Pantry release packaging (`pantry release --artifacts-only` / `release.yml`)
 - Check file permissions
 
 ---
