@@ -3,6 +3,14 @@ const builtin = @import("builtin");
 const cli = @import("cli.zig");
 const Shell = @import("shell.zig").Shell;
 
+/// Disable the 256 KB per-thread alternate signal stack and Mach-O/ELF stack
+/// trace symbolizer in stripped release builds (kept enabled in Debug builds).
+pub const std_options: std.Options = .{
+    .enable_segfault_handler = builtin.mode == .debug,
+    .signal_stack_size = if (builtin.mode == .debug) (1 << 18) else null,
+    .log_level = if (builtin.mode == .debug) .debug else .err,
+};
+
 // Use the lightweight `Init.Minimal` entry point. The full `std.process.Init`
 // eagerly constructs an arena, a general-purpose allocator, an Io implementation,
 // and an `environ_map` of *every* environment variable before main() runs — about

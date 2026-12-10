@@ -36,11 +36,14 @@ pub fn build(b: *std.Build) void {
     const unicode = b.dependency("zunic", .{ .target = target, .optimize = optimize }).module("zunic");
 
     // Create a module for our source with target
+    const is_release = optimize != .debug;
     const den_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
+        .unwind_tables = if (is_release) .none else null,
+        .omit_frame_pointer = if (is_release) true else null,
     });
 
     // Compat module (Mutex, Condition, Instant replacements for Zig 0.16)
@@ -48,11 +51,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/utils/compat.zig"),
         .target = target,
         .optimize = optimize,
+        .unwind_tables = if (is_release) .none else null,
+        .omit_frame_pointer = if (is_release) true else null,
     });
     const windows_compat_module = b.createModule(.{
         .root_source_file = b.path("src/utils/windows_compat.zig"),
         .target = target,
         .optimize = optimize,
+        .unwind_tables = if (is_release) .none else null,
+        .omit_frame_pointer = if (is_release) true else null,
     });
     compat_module.link_libc = true;
     den_module.addImport("compat", compat_module);
@@ -65,6 +72,11 @@ pub fn build(b: *std.Build) void {
         .name = "den",
         .root_module = den_module,
     });
+    if (is_release) {
+        exe.link_gc_sections = true;
+        exe.discard_local_symbols = true;
+        exe.dead_strip_dylibs = true;
+    }
 
     // Static linking requires not linking libc (or using musl on Linux).
     // Match `release` by defaulting Linux musl targets to static linkage so
@@ -148,17 +160,23 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/main.zig"),
             .target = release_target,
             .optimize = .small,
-            .strip = true, // distributed binaries: smallest + stripped (~1.3MB)
+            .strip = true, // distributed binaries: smallest + stripped
+            .unwind_tables = .none,
+            .omit_frame_pointer = true,
         });
         const release_compat_module = b.createModule(.{
             .root_source_file = b.path("src/utils/compat.zig"),
             .target = release_target,
             .optimize = .small,
+            .unwind_tables = .none,
+            .omit_frame_pointer = true,
         });
         const release_windows_compat_module = b.createModule(.{
             .root_source_file = b.path("src/utils/windows_compat.zig"),
             .target = release_target,
             .optimize = .small,
+            .unwind_tables = .none,
+            .omit_frame_pointer = true,
         });
         release_compat_module.link_libc = true;
         release_module.addImport("compat", release_compat_module);
@@ -170,6 +188,9 @@ pub fn build(b: *std.Build) void {
             .name = "den",
             .root_module = release_module,
         });
+        release_exe.link_gc_sections = true;
+        release_exe.discard_local_symbols = true;
+        release_exe.dead_strip_dylibs = true;
 
         // Linux release binaries are fully static (musl): zero dynamic
         // dependencies and no dynamic linker at launch, which also shaves
