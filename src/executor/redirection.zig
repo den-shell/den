@@ -47,57 +47,97 @@ pub const ExpansionContext = struct {
     assoc_arrays: *std.StringHashMap(std.StringHashMap([]const u8)),
 };
 
+/// Move `src` onto `dst` via dup2 and close `src`, avoiding the self-close
+/// footgun when `open()`/`socket()` happened to return `dst` directly.
+fn moveFd(src: std.posix.fd_t, dst: std.posix.fd_t) !void {
+    if (src == dst) return;
+    if (std.c.dup2(src, dst) < 0) {
+        _ = std.c.close(src);
+        return error.Unexpected;
+    }
+    _ = std.c.close(src);
+}
+
+/// Duplicate `fd` to an unused descriptor >= 10 with FD_CLOEXEC set so saved
+/// stdio descriptors never collide with user-redirected FDs (3..9) and are
+/// never leaked across `exec`.
+pub fn dupHighCloexec(fd: std.posix.fd_t) std.posix.fd_t {
+    if (comptime builtin.os.tag == .windows) return -1;
+    return std.c.fcntl(fd, std.c.F.DUPFD_CLOEXEC, @as(c_int, 10));
+}
+
 fn applyOutputTruncate(allocator: std.mem.Allocator, redir: types.Redirection, noclobber: bool) !void {
     if (comptime builtin.os.tag == .windows) return; // Redirections handled by executor on Windows
+    const target_fd: std.posix.fd_t = @intCast(redir.fd);
     // Check for /dev/tcp or /dev/udp virtual path
     if (networking.openDevNet(redir.target)) |sock| {
-        if (std.c.dup2(sock, @intCast(redir.fd)) < 0) {
-            _ = std.c.close(sock);
-            return error.Unexpected;
-        }
-        _ = std.c.close(sock);
+        try moveFd(sock, target_fd);
     } else {
         const path_z = try allocator.dupeSentinel(u8, redir.target, 0);
         defer allocator.free(path_z);
 
-        // If noclobber is set, check if file exists (skip for /dev/null etc.)
-        if (noclobber and !std.mem.startsWith(u8, redir.target, "/dev/")) {
-            const check_fd = std.c.open(path_z, .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-            if (check_fd >= 0) {
-                _ = std.c.close(check_fd);
-                try IO.eprint("den: {s}: cannot overwrite existing file\n", .{redir.target});
-                return error.CannotOverwriteExistingFile;
+        var fd: std.posix.fd_t = -1;
+        if (noclobber) {
+            // Atomic creation: O_WRONLY | O_CREAT | O_EXCL avoids any TOCTOU window.
+            fd = std.c.open(
+                path_z,
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true },
+                @as(std.c.mode_t, 0o644),
+            );
+            if (fd < 0) {
+                if (std.posix.errno(fd) == .EXIST) {
+                    // POSIX noclobber allows redirecting to existing non-regular files
+                    // (e.g., /dev/null, FIFOs, character devices). Open without TRUNC
+                    // and fstat the opened fd directly so there is no TOCTOU race.
+                    const existing_fd = std.c.open(
+                        path_z,
+                        .{ .ACCMODE = .WRONLY },
+                        @as(std.c.mode_t, 0),
+                    );
+                    if (existing_fd < 0) {
+                        try IO.eprint("den: {s}: cannot overwrite existing file\n", .{redir.target});
+                        return error.CannotOverwriteExistingFile;
+                    }
+                    const file = std.Io.File{ .handle = existing_fd, .flags = .{ .nonblocking = false } };
+                    const st = file.stat(std.Options.debug_io) catch {
+                        _ = std.c.close(existing_fd);
+                        try IO.eprint("den: {s}: cannot overwrite existing file\n", .{redir.target});
+                        return error.CannotOverwriteExistingFile;
+                    };
+                    if (st.kind == .file) {
+                        _ = std.c.close(existing_fd);
+                        try IO.eprint("den: {s}: cannot overwrite existing file\n", .{redir.target});
+                        return error.CannotOverwriteExistingFile;
+                    }
+                    fd = existing_fd;
+                } else {
+                    try IO.eprint("den: {s}: cannot open\n", .{redir.target});
+                    return error.CannotOpenRedirectionTarget;
+                }
+            }
+        } else {
+            // Open file for writing, truncate if exists
+            fd = std.c.open(
+                path_z,
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
+                @as(std.c.mode_t, 0o644),
+            );
+            if (fd < 0) {
+                try IO.eprint("den: {s}: cannot open\n", .{redir.target});
+                return error.CannotOpenRedirectionTarget;
             }
         }
 
-        // Open file for writing, truncate if exists
-        const fd = std.c.open(
-            path_z,
-            .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true },
-            @as(std.c.mode_t, 0o644),
-        );
-        if (fd < 0) {
-            try IO.eprint("den: {s}: cannot open\n", .{redir.target});
-            return error.CannotOpenRedirectionTarget;
-        }
-
-        if (std.c.dup2(fd, @intCast(redir.fd)) < 0) {
-            _ = std.c.close(fd);
-            return error.Unexpected;
-        }
-        _ = std.c.close(fd);
+        try moveFd(fd, target_fd);
     }
 }
 
 fn applyOutputAppend(allocator: std.mem.Allocator, redir: types.Redirection) !void {
     if (comptime builtin.os.tag == .windows) return; // Redirections handled by executor on Windows
+    const target_fd: std.posix.fd_t = @intCast(redir.fd);
     // Check for /dev/tcp or /dev/udp virtual path
     if (networking.openDevNet(redir.target)) |sock| {
-        if (std.c.dup2(sock, @intCast(redir.fd)) < 0) {
-            _ = std.c.close(sock);
-            return error.Unexpected;
-        }
-        _ = std.c.close(sock);
+        try moveFd(sock, target_fd);
     } else {
         // Open file for appending
         const path_z = try allocator.dupeSentinel(u8, redir.target, 0);
@@ -113,23 +153,16 @@ fn applyOutputAppend(allocator: std.mem.Allocator, redir: types.Redirection) !vo
             return error.CannotOpenRedirectionTarget;
         }
 
-        if (std.c.dup2(fd, @intCast(redir.fd)) < 0) {
-            _ = std.c.close(fd);
-            return error.Unexpected;
-        }
-        _ = std.c.close(fd);
+        try moveFd(fd, target_fd);
     }
 }
 
 fn applyInput(allocator: std.mem.Allocator, redir: types.Redirection) !void {
     if (comptime builtin.os.tag == .windows) return; // Redirections handled by executor on Windows
+    const target_fd: std.posix.fd_t = @intCast(redir.fd);
     // Check for /dev/tcp or /dev/udp virtual path
     if (networking.openDevNet(redir.target)) |sock| {
-        if (std.c.dup2(sock, std.posix.STDIN_FILENO) < 0) {
-            _ = std.c.close(sock);
-            return error.Unexpected;
-        }
-        _ = std.c.close(sock);
+        try moveFd(sock, target_fd);
     } else {
         // Open file for reading
         const path_z = try allocator.dupeSentinel(u8, redir.target, 0);
@@ -145,23 +178,16 @@ fn applyInput(allocator: std.mem.Allocator, redir: types.Redirection) !void {
             return error.CannotOpenRedirectionTarget;
         }
 
-        if (std.c.dup2(fd, std.posix.STDIN_FILENO) < 0) {
-            _ = std.c.close(fd);
-            return error.Unexpected;
-        }
-        _ = std.c.close(fd);
+        try moveFd(fd, target_fd);
     }
 }
 
 fn applyInputOutput(allocator: std.mem.Allocator, redir: types.Redirection) !void {
     if (comptime builtin.os.tag == .windows) return; // Redirections handled by executor on Windows
+    const target_fd: std.posix.fd_t = @intCast(redir.fd);
     // <> opens file for both reading and writing
     if (networking.openDevNet(redir.target)) |sock| {
-        if (std.c.dup2(sock, @intCast(redir.fd)) < 0) {
-            _ = std.c.close(sock);
-            return error.Unexpected;
-        }
-        _ = std.c.close(sock);
+        try moveFd(sock, target_fd);
     } else {
         const path_z = try allocator.dupeSentinel(u8, redir.target, 0);
         defer allocator.free(path_z);
@@ -177,11 +203,7 @@ fn applyInputOutput(allocator: std.mem.Allocator, redir: types.Redirection) !voi
             return error.CannotOpenRedirectionTarget;
         }
 
-        if (std.c.dup2(fd, @intCast(redir.fd)) < 0) {
-            _ = std.c.close(fd);
-            return error.Unexpected;
-        }
-        _ = std.c.close(fd);
+        try moveFd(fd, target_fd);
     }
 }
 
@@ -258,13 +280,7 @@ fn applyHeredocOrHerestring(
 
     const content_fd = try createUnlinkedContentFd(content);
     const target_fd: std.posix.fd_t = @intCast(redir.fd);
-    if (content_fd != target_fd) {
-        if (std.c.dup2(content_fd, target_fd) < 0) {
-            _ = std.c.close(content_fd);
-            return error.Unexpected;
-        }
-        _ = std.c.close(content_fd);
-    }
+    try moveFd(content_fd, target_fd);
 }
 
 fn applyFdDuplicate(redir: types.Redirection) !void {
@@ -304,12 +320,14 @@ pub const SavedFds = struct {
         if (comptime builtin.os.tag == .windows) return SavedFds{};
         var saved = SavedFds{};
 
-        // Duplicate stdin, stdout and stderr using C dup
-        const stdin_dup = std.c.dup(std.posix.STDIN_FILENO);
+        // Duplicate stdin, stdout and stderr to high FDs (>= 10) with CLOEXEC
+        // so user redirections (e.g. 3>, 4<) cannot collide with saved slots
+        // and child processes do not inherit them.
+        const stdin_dup = dupHighCloexec(std.posix.STDIN_FILENO);
         saved.stdin_save = if (stdin_dup >= 0) stdin_dup else null;
-        const stdout_dup = std.c.dup(std.posix.STDOUT_FILENO);
+        const stdout_dup = dupHighCloexec(std.posix.STDOUT_FILENO);
         saved.stdout_save = if (stdout_dup >= 0) stdout_dup else null;
-        const stderr_dup = std.c.dup(std.posix.STDERR_FILENO);
+        const stderr_dup = dupHighCloexec(std.posix.STDERR_FILENO);
         saved.stderr_save = if (stderr_dup >= 0) stderr_dup else null;
 
         return saved;

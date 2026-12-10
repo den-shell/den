@@ -737,7 +737,7 @@ pub const Executor = struct {
                     if (shell.option_restricted) {
                         for (command.redirections) |redir| {
                             switch (redir.kind) {
-                                .output_truncate, .output_append, .output_clobber => {
+                                .output_truncate, .output_append, .output_clobber, .input_output => {
                                     IO.eprint("den: output redirection restricted\n", .{}) catch {};
                                     return 1;
                                 },
@@ -747,35 +747,15 @@ pub const Executor = struct {
                     }
                 }
 
-                // Bare redirections: apply them to create/truncate files (POSIX behavior).
+                // Bare redirections: apply through applyRedirections so noclobber,
+                // clobber (>|), read-write (<>), custom FDs, and /dev/tcp all work
+                // consistently, then restore stdio.
                 if (comptime builtin.os.tag != .windows) {
-                    for (command.redirections) |redir| {
-                        switch (redir.kind) {
-                            .output_truncate, .output_clobber => {
-                                const path_z = self.allocator.dupeSentinel(u8, redir.target, 0) catch return 1;
-                                defer self.allocator.free(path_z);
-                                const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(c_uint, 0o644));
-                                if (fd < 0) return 1;
-                                // fd is c_int, std.c.close takes c_int — no cast needed
-                                _ = std.c.close(fd);
-                            },
-                            .output_append => {
-                                const path_z = self.allocator.dupeSentinel(u8, redir.target, 0) catch return 1;
-                                defer self.allocator.free(path_z);
-                                const fd = std.c.open(path_z, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(c_uint, 0o644));
-                                if (fd < 0) return 1;
-                                _ = std.c.close(fd);
-                            },
-                            .input => {
-                                const path_z = self.allocator.dupeSentinel(u8, redir.target, 0) catch return 1;
-                                defer self.allocator.free(path_z);
-                                const fd = std.c.open(path_z, .{}, @as(c_uint, 0));
-                                if (fd < 0) return 1;
-                                _ = std.c.close(fd);
-                            },
-                            else => {},
-                        }
-                    }
+                    var saved = redirection.SavedFds.save();
+                    defer saved.restore();
+                    self.applyRedirections(command.redirections) catch {
+                        return 1;
+                    };
                 }
                 return 0;
             }

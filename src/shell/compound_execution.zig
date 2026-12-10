@@ -551,7 +551,7 @@ const SavedFds = struct {
 
     fn save(self: *SavedFds, fd: u32) void {
         if (fd >= self.saved.len or self.saved[fd] != -1) return;
-        const copy = std.c.dup(@intCast(fd));
+        const copy = redirection.dupHighCloexec(@intCast(fd));
         // An fd that was closed has nothing to restore; mark it so restore()
         // closes whatever the redirection opened there.
         self.saved[fd] = if (copy >= 0) copy else -2;
