@@ -343,7 +343,7 @@ pub const Executor = struct {
     fn executePipeline(self: *Executor, commands: []types.ParsedCommand) !i32 {
         if (commands.len == 0) return 0;
         if (self.shell) |shell| {
-            if (shell.line_editor) |*editor| editor.reportWorkingDirectory(false);
+            if (shell.line_editor) |editor| editor.reportWorkingDirectory(false);
         }
         // Expand every stage up-front (in the parent, before any fork) so each
         // segment sees variables set by earlier segments of the chain.
@@ -802,7 +802,7 @@ pub const Executor = struct {
 
     pub fn executeCommand(self: *Executor, command: *types.ParsedCommand) !i32 {
         if (self.shell) |shell| {
-            if (shell.line_editor) |*editor| editor.reportWorkingDirectory(false);
+            if (shell.line_editor) |editor| editor.reportWorkingDirectory(false);
         }
 
         // Expand this segment now (deferred from the shell for chains) so it
@@ -2003,24 +2003,41 @@ pub const Executor = struct {
     }
 
     fn executeExternalPosix(self: *Executor, command: *types.ParsedCommand) !i32 {
-        // Build argv (command name + args)
+        // Build argv (command name + args), avoiding heap allocations for common small commands
         const argv_len = 1 + command.args.len;
-        var argv = try self.allocator.alloc(?[*:0]const u8, argv_len + 1);
-        defer self.allocator.free(argv);
+        var stack_argv: [32]?[*:0]const u8 = undefined;
+        const heap_argv: ?[]?[*:0]const u8 = if (argv_len + 1 > stack_argv.len)
+            try self.allocator.alloc(?[*:0]const u8, argv_len + 1)
+        else
+            null;
+        defer if (heap_argv) |ha| self.allocator.free(ha);
+        const argv: []?[*:0]const u8 = if (heap_argv) |ha| ha else stack_argv[0 .. argv_len + 1];
 
-        // Allocate command name as null-terminated string
-        const cmd_z = try self.allocator.dupeSentinel(u8, command.name, 0);
-        defer self.allocator.free(cmd_z);
-        argv[0] = cmd_z.ptr;
+        // Null-terminate command name on the stack when <= 255 bytes
+        var stack_cmd: [256]u8 = undefined;
+        var heap_cmd: ?[:0]u8 = null;
+        defer if (heap_cmd) |hc| self.allocator.free(hc);
+        const cmd_ptr: [*:0]const u8 = if (command.name.len < stack_cmd.len) blk_cmd: {
+            @memcpy(stack_cmd[0..command.name.len], command.name);
+            stack_cmd[command.name.len] = 0;
+            break :blk_cmd stack_cmd[0..command.name.len :0].ptr;
+        } else blk_cmd: {
+            heap_cmd = try self.allocator.dupeSentinel(u8, command.name, 0);
+            break :blk_cmd heap_cmd.?.ptr;
+        };
+        argv[0] = cmd_ptr;
 
-        // Allocate args as null-terminated strings
-        var arg_zs = try self.allocator.alloc([:0]u8, command.args.len);
+        // Allocate args as null-terminated strings only when args are present
+        var arg_zs: [][:0]u8 = &.{};
         var arg_zs_filled: usize = 0;
+        if (command.args.len > 0) {
+            arg_zs = try self.allocator.alloc([:0]u8, command.args.len);
+        }
         defer {
             for (arg_zs[0..arg_zs_filled]) |arg_z| {
                 self.allocator.free(arg_z);
             }
-            self.allocator.free(arg_zs);
+            if (arg_zs.len > 0) self.allocator.free(arg_zs);
         }
 
         for (command.args, 0..) |arg, i| {
@@ -2031,6 +2048,48 @@ pub const Executor = struct {
         argv[argv_len] = null;
 
         const is_interactive = if (self.shell) |s| s.is_interactive else false;
+        const has_signal_traps = if (self.shell) |s| s.signal_handlers.count() > 0 else false;
+
+        // Fast path: non-interactive simple external command with no redirections and
+        // no custom signal traps. Uses posix_spawnp() to avoid fork()'s page-table
+        // duplication (especially impactful on macOS, ~2x faster external spawns).
+        if (!is_interactive and command.redirections.len == 0 and !has_signal_traps) {
+            const c_posix_spawnp = struct {
+                extern "c" fn posix_spawnp(
+                    pid: *std.posix.pid_t,
+                    file: [*:0]const u8,
+                    file_actions: ?*const anyopaque,
+                    attrp: ?*const anyopaque,
+                    argv_p: [*:null]const ?[*:0]const u8,
+                    envp_p: [*:null]const ?[*:0]const u8,
+                ) c_int;
+            }.posix_spawnp;
+            const c_environ = @extern(*[*:null]?[*:0]u8, .{ .name = "environ" });
+
+            var spawn_pid: std.posix.pid_t = 0;
+            const spawn_rc = c_posix_spawnp(
+                &spawn_pid,
+                cmd_ptr,
+                null,
+                null,
+                @ptrCast(argv.ptr),
+                c_environ.*,
+            );
+            if (spawn_rc == 0) {
+                var wait_status_spawn: c_int = 0;
+                _ = process.waitpidIntr(spawn_pid, &wait_status_spawn, 0);
+                const raw_s: u32 = @bitCast(wait_status_spawn);
+                if (std.posix.W.IFSIGNALED(raw_s)) {
+                    return 128 + @as(i32, @intCast(@backingInt(std.posix.W.TERMSIG(raw_s))));
+                }
+                return @intCast(std.posix.W.EXITSTATUS(raw_s));
+            } else if (spawn_rc != @backingInt(std.posix.E.NOEXEC)) {
+                // Report ENOENT (127) / EACCES / EISDIR (126) directly without forking.
+                // ENOEXEC falls through to fork()+execvp() so #!-less POSIX scripts run via /bin/sh.
+                return reportUnrunnable(command.name);
+            }
+        }
+
         const shell_pgid: std.posix.pid_t = if (is_interactive) (process.getProcessGroup(0) catch std.c.getpid()) else 0;
 
         // Fork and exec
@@ -2053,7 +2112,7 @@ pub const Executor = struct {
             };
 
             // Use C's environ directly which is updated by setenv/unsetenv
-            _ = c.execvp(cmd_z.ptr, @ptrCast(argv.ptr));
+            _ = c.execvp(cmd_ptr, @ptrCast(argv.ptr));
             // If execvp returns, it failed. Which way it failed matters: a
             // directory or a file without its executable bit is 126, not 127.
             std.c._exit(@intCast(reportUnrunnable(command.name)));
