@@ -18,7 +18,7 @@ All numbers on this page are **measured and reproducible** — there are no aspi
 |---|---|
 | **Machine** | Apple M3 Pro, arm64 |
 | **OS** | macOS 27.2.1 (arm64) |
-| **Den** | v0.3.0, `zig build -Doptimize=ReleaseSmall` (stripped) |
+| **Den** | `main` (post-v0.3.0), `zig build -Doptimize=ReleaseSmall` (stripped, no unwind tables, local symbols discarded) |
 | **Bash** | 3.2.57 (`/bin/bash`) |
 | **Zsh** | 5.9 (`/bin/zsh`) |
 
@@ -26,27 +26,27 @@ All numbers on this page are **measured and reproducible** — there are no aspi
 
 ## Shell comparison
 
-Den is the v0.3.0 stripped `ReleaseSmall` build.
+Den is the stripped `ReleaseSmall` build.
 
-| Metric | Den 0.3.0 | Bash 3.2 | Zsh 5.9 |
+| Metric | Den | Bash 3.2 | Zsh 5.9 |
 |---|---|---|---|
-| **Startup** (`-c true`) | **2.7 ms** | 1.5 ms | 2.7 ms |
-| **Command exec** (per external cmd) | **~1.6 ms** | ~1.5 ms | ~1.6 ms |
-| **Idle memory** (clean config) | 4.0 MB | 2.6 MB | 2.7 MB |
-| **Binary size** | 2.34 MB | 1.96 MB | 2.05 MB |
+| **Startup** (`-c true`) | **2.4 ms** | 1.7 ms | 3.1 ms |
+| **Command exec** (per external cmd) | **~0.9–1.1 ms** | ~1.6 ms | ~1.7–1.9 ms |
+| **Idle memory** (clean config) | **2.5 MiB** (2,592 KiB) | 2.6 MiB (2,656 KiB) | 2.7 MiB (2,736 KiB) |
+| **Binary size** | **1.92 MB** | 1.96 MB | 2.05 MB |
 | **Dynamic libraries** | **1** (libSystem) | 2 | 4 |
 
-(Absolute timings shift with machine load; the relative ordering is stable. The reference run above was taken with clean `HOME` and `DEN_NO_UPDATE_CHECK=1`.)
+(Absolute timings shift with machine load; the relative ordering is stable. Measured with clean `HOME` and `DEN_NO_UPDATE_CHECK=1`.)
 
 ### Honest interpretation
 
-- **Startup** dropped from 3.9 ms (v0.1.0) to **2.7 ms** (v0.3.0) — matching zsh 5.9 and instant to a human. Bash remains ~1 ms faster at bare startup due to smaller fixed init/link overhead.
-- **Command execution** is dominated by the OS `fork`/`exec` syscalls; Den matches zsh (~1.6 ms) and sits right beside bash (~1.5 ms).
-- **Idle memory** dropped from 4.6 MB to **4.0 MB** (after shrinking `LineEditor` and heap-slicing history/undo state) — still higher than bare bash/zsh because Den ships completion, autosuggestions, syntax highlighting, and a git prompt built in with no external plugins.
-- **Binary size** is **2.34 MB** stripped (~1.12 MB `.tar.gz`), reflecting 163 built-in commands, `zunic` Unicode tables, WASM interpreter, LSP server, AI completion, and the SHA-256 self-updater. (System `/bin/bash` and `/bin/zsh` on macOS are multi-architecture universal binaries at ~2.0 MB on disk.)
-- **Dependencies** are where Den wins cleanly: it links only `libSystem` (libc) on macOS and **0** dynamic libraries on static Linux `musl` builds, while bash also links `libncurses` and zsh links `libpcre`, `libiconv`, and `libncurses`.
+- **Startup** dropped from 3.9 ms (v0.1.0) → 2.7 ms (v0.3.0) → **2.4 ms** (skipping `/etc/paths.d` scans on non-login `-c`, pre-sizing `env`, lazy history & `ThreadPool`, and bypassing the compound parser on single commands) — faster than zsh 5.9 and within ~0.7 ms of macOS's trust-cached `/bin/bash`.
+- **Command execution** dropped from ~1.7–2.0 ms to **~0.9–1.1 ms** per external command via a `posix_spawnp()` fast path (with stack-allocated `argv` and zero `fork()` page-table duplication on non-interactive external commands), beating both bash 3.2 (~1.6 ms) and zsh 5.9 (~1.7–1.9 ms).
+- **Idle memory** dropped from 4.6 MB → 4.0 MB → **2.5 MiB** (`1,440 KiB` physical footprint, `36 KiB` heap allocated!) by moving `FunctionManager.call_stack` off the stack, heap-boxing interactive subsystems (`LineEditor`, `PromptRenderer`), lazily allocating & growing history on demand, and disabling Zig's 256 KB per-thread `sigaltstack` in release builds — lower than both bash and zsh.
+- **Binary size** dropped from 2.34 MB to **1.92 MB** stripped (smaller than system `/bin/bash` and `/bin/zsh`) by enabling `link_gc_sections`, `discard_local_symbols`, `dead_strip_dylibs`, `.unwind_tables = .none`, and `.omit_frame_pointer = true` on release builds, while keeping all 163 built-in commands, `zunic` Unicode tables, WASM, LSP, AI, and the SHA-256 self-updater.
+- **Dependencies** remain Den's cleanest win: **1** (`libSystem` / libc) on macOS and **0** on static Linux `musl` builds, vs 2 for bash and 4 for zsh.
 
-Reducing startup time and idle footprint further is tracked on the [roadmap](../.github/ROADMAP.md). If you reproduce materially different numbers, please open an issue with your environment.
+Reducing startup time and footprint further is tracked on the [roadmap](../.github/ROADMAP.md). CI enforces startup, idle memory, command exec, external `posix_spawnp`, and binary size budgets on both Linux and macOS in `.github/workflows/performance.yml`. If you reproduce materially different numbers, please open an issue with your environment.
 
 ## Reproducing
 

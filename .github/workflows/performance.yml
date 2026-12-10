@@ -12,9 +12,11 @@ concurrency:
 
 env:
   ZIG_VERSION: '0.17.1'
-  # Performance budgets
-  MAX_STARTUP_MS: 10
-  MAX_COMMAND_EXEC_MS: 15
+  # Performance budgets (tightened after v0.3.0 memory/startup/spawn/size optimizations)
+  MAX_STARTUP_MS: 8
+  MAX_COMMAND_EXEC_MS: 10
+  MAX_EXT_CMD_MS: 5
+  MAX_BINARY_SIZE_KB: 2560
 
 jobs:
   benchmark:
@@ -29,9 +31,9 @@ jobs:
         include:
           # Linux RSS includes more dynamic-loader overhead on hosted runners.
           - os: ubuntu-latest
-            max_idle_memory_kb: 6656
-          - os: macos-latest
             max_idle_memory_kb: 5120
+          - os: macos-latest
+            max_idle_memory_kb: 3584
 
     steps:
       - name: Checkout code
@@ -191,13 +193,57 @@ jobs:
           fi
           echo "✓ Command execution ${{ steps.exec.outputs.exec_ms }}ms is within budget"
 
+      - name: Measure external command spawn time (posix_spawnp)
+        id: ext_exec
+        run: |
+          python3 - <<'PY'
+          import math
+          import os
+          import subprocess
+          import time
+
+          env = os.environ.copy()
+          env["DEN_NO_UPDATE_CHECK"] = "1"
+          cmd = ["./zig-out/bin/den", "--norc", "-c", "i=0; while [ $i -lt 50 ]; do /usr/bin/true; i=$((i+1)); done"]
+          subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+
+          samples = []
+          for _ in range(5):
+              started = time.perf_counter_ns()
+              subprocess.run(cmd, env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+              samples.append((time.perf_counter_ns() - started) / 50.0)
+
+          avg_ms = math.ceil(sum(samples) / len(samples) / 1_000_000)
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as output:
+              output.write(f"ext_ms={avg_ms}\n")
+          print(f"Average external command spawn: {sum(samples)/len(samples)/1_000_000:.2f}ms (ceil: {avg_ms}ms)")
+          PY
+
+      - name: Check external command spawn budget
+        run: |
+          if [ ${{ steps.ext_exec.outputs.ext_ms }} -gt ${{ env.MAX_EXT_CMD_MS }} ]; then
+            echo "::error::External command spawn ${{ steps.ext_exec.outputs.ext_ms }}ms exceeds budget of ${{ env.MAX_EXT_CMD_MS }}ms"
+            exit 1
+          fi
+          echo "✓ External command spawn ${{ steps.ext_exec.outputs.ext_ms }}ms is within budget"
+
       - name: Measure binary size
         id: size
         run: |
           size=$(stat -f%z ./zig-out/bin/den 2>/dev/null || stat --printf="%s" ./zig-out/bin/den)
-          size_mb=$((size / 1024 / 1024))
+          size_kb=$((size / 1024))
+          size_mb=$(awk "BEGIN{printf \"%.2f\", $size/1000000}")
+          echo "size_kb=$size_kb" >> $GITHUB_OUTPUT
           echo "size_mb=$size_mb" >> $GITHUB_OUTPUT
-          echo "Binary size: ${size_mb}MB"
+          echo "Binary size: ${size_mb}MB (${size_kb}KiB)"
+
+      - name: Check binary size budget
+        run: |
+          if [ ${{ steps.size.outputs.size_kb }} -gt ${{ env.MAX_BINARY_SIZE_KB }} ]; then
+            echo "::error::Binary size ${{ steps.size.outputs.size_kb }}KiB exceeds budget of ${{ env.MAX_BINARY_SIZE_KB }}KiB"
+            exit 1
+          fi
+          echo "✓ Binary size ${{ steps.size.outputs.size_kb }}KiB is within budget"
 
       - name: Run benchmarks
         run: |
@@ -205,7 +251,8 @@ jobs:
           echo "Startup time: ${{ steps.startup.outputs.startup_ms }}ms (budget: ${{ env.MAX_STARTUP_MS }}ms)"
           echo "Idle memory: ${{ steps.memory.outputs.memory_kb }}KiB (budget: ${{ env.MAX_IDLE_MEMORY_KB }}KiB)"
           echo "Command exec: ${{ steps.exec.outputs.exec_ms }}ms (budget: ${{ env.MAX_COMMAND_EXEC_MS }}ms)"
-          echo "Binary size: ${{ steps.size.outputs.size_mb }}MB"
+          echo "External spawn: ${{ steps.ext_exec.outputs.ext_ms }}ms (budget: ${{ env.MAX_EXT_CMD_MS }}ms)"
+          echo "Binary size: ${{ steps.size.outputs.size_mb }}MB / ${{ steps.size.outputs.size_kb }}KiB (budget: ${{ env.MAX_BINARY_SIZE_KB }}KiB)"
 
       - name: Upload benchmark results
         if: always()

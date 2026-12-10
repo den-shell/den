@@ -4,8 +4,8 @@
 
 Den combines the familiarity of traditional shells with a modern, batteries-included interactive experience. It was originally prototyped in TypeScript/Bun and rewritten in Zig for native code and a self-contained binary.
 
-- ⚡ **Instant startup** — ~2.7 ms cold start (`-c true`, matching zsh); native code, no runtime or VM
-- 📦 **Self-contained** — a single ~2.3 MB stripped binary (~1.1 MB compressed) linking only libc on macOS and **0** dynamic libraries on static Linux musl
+- ⚡ **Instant startup & fast execution** — ~2.4 ms cold start (`-c true`, faster than zsh) and ~1.0 ms external command spawns via `posix_spawnp` (faster than both bash and zsh)
+- 📦 **Self-contained & lean** — a single **1.92 MB** stripped binary (smaller than system bash/zsh), **2.5 MiB** idle RSS, linking only libc on macOS and **0** dynamic libraries on static Linux musl
 - 🛡️ **Memory safe** — Zig's compile-time safety prevents whole classes of bugs
 - 🎯 **Feature rich** — 163 builtins (POSIX core, structured data pipelines, coreutils, zsh widgets), job control, persistent history, completion, and a full line editor — no plugin manager required
 - 🧩 **Extensible** — WASM plugins, AI-assisted completions, distributed sessions, an LSP server, and a built-in SHA-256 verified self-updater (`den upgrade`)
@@ -27,17 +27,17 @@ Den's draw is what's **built in** — completion, autosuggestions, syntax highli
 
 ### Performance
 
-Measured on an Apple M3 Pro (macOS 27.2.1, arm64) with [`hyperfine`](https://github.com/sharkdp/hyperfine), against system `bash` 3.2.57 and `zsh` 5.9. Den is the v0.3.0 stripped `ReleaseSmall` build. These are real numbers from one machine — reproduce them with `scripts/bench.sh comparison`.
+Measured on an Apple M3 Pro (macOS 27.2.1, arm64) with [`hyperfine`](https://github.com/sharkdp/hyperfine), against system `bash` 3.2.57 and `zsh` 5.9. Den is the stripped `ReleaseSmall` build. These are real numbers from one machine — reproduce them with `scripts/bench.sh comparison`.
 
-| Metric | Den 0.3.0 | Bash 3.2 | Zsh 5.9 |
+| Metric | Den | Bash 3.2 | Zsh 5.9 |
 |---|---|---|---|
-| Startup, `-c true` | **2.7 ms** | 1.5 ms | 2.7 ms |
-| Command exec (per external cmd) | **~1.6 ms** | ~1.5 ms | ~1.6 ms |
-| Idle memory (clean config) | 4.0 MB | 2.6 MB | 2.7 MB |
-| Binary size | 2.34 MB | 1.96 MB | 2.05 MB |
+| Startup, `-c true` | **2.4 ms** | 1.7 ms | 3.1 ms |
+| Command exec (per external cmd) | **~0.9–1.1 ms** | ~1.6 ms | ~1.7–1.9 ms |
+| Idle memory (clean config) | **2.5 MiB** | 2.6 MiB | 2.7 MiB |
+| Binary size | **1.92 MB** | 1.96 MB | 2.05 MB |
 | Dynamic libraries | **1** (libc) | 2 | 4 |
 
-Honest read: Den v0.3.0 matches zsh on bare startup (2.7 ms) and external command execution (~1.6 ms), and links the fewest dynamic libraries (**1** on macOS; **0** on static Linux musl). The binary (2.34 MB stripped, ~1.1 MB compressed) and idle RSS (4.0 MB) are modestly larger than bare bash/zsh — the trade-off for 163 built-in commands, full Unicode tables (`zunic`), completion, autosuggestions, syntax highlighting, git prompt, WASM, LSP, and self-update support with zero external plugins. Further startup/footprint work is tracked on the [roadmap](.github/ROADMAP.md).
+Honest read: Den beats zsh 5.9 on every metric and beats bash 3.2 on external command execution (via `posix_spawnp`, avoiding `fork()` page-table copies), idle RSS (2.5 MiB via lazy history/subsystem allocation), binary size (1.92 MB stripped), and dynamic dependencies (**1** on macOS; **0** on static Linux musl) — while shipping 163 built-in commands, full Unicode tables (`zunic`), completion, autosuggestions, syntax highlighting, git prompt, WASM, LSP, and self-update support with zero external plugins. Bare startup is ~2.4 ms (within ~0.7 ms of system bash, which lives in macOS's dyld trust cache). Further performance work is tracked on the [roadmap](.github/ROADMAP.md).
 
 The engineering behind Den's hot paths is documented in depth:
 
@@ -241,7 +241,7 @@ Everything is under [`./docs`](docs/). Highlights by audience:
 
 ```bash
 zig build                            # debug build (installs only zig-out/bin/den)
-zig build -Doptimize=ReleaseSmall    # release build (~2.3 MB stripped)
+zig build -Doptimize=ReleaseSmall    # release build (~1.9 MB stripped)
 zig build -Doptimize=ReleaseFast     # release tuned for max speed (larger)
 zig build install --prefix ~/.local  # install
 zig build test                       # run core unit tests
