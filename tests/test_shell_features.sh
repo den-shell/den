@@ -163,7 +163,7 @@ check "substring len" "el" "$(timeout 3 $DEN -c 'x=hello; echo ${x:1:2}')"
 check "subshell" "sub" "$(timeout 3 $DEN -c '(echo sub)')"
 check "subshell semi" "a b" "$(timeout 3 $DEN -c '(echo a; echo b)' | tr '\n' ' ' | sed 's/ $//')"
 check "command -v" "echo" "$(timeout 3 $DEN -c 'command -v echo')"
-check "cd+pwd" "/private/tmp" "$(timeout 3 $DEN -c 'cd /tmp; pwd')"
+check "cd+pwd" "$(cd /tmp && pwd -P)" "$(timeout 3 $DEN -c 'cd /tmp; pwd')"
 check "tilde expand" "$HOME" "$(timeout 3 $DEN -c 'echo ~')"
 
 # ===========================================================================
