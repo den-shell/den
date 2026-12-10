@@ -4,19 +4,36 @@ const std = @import("std");
 pub const BraceExpander = struct {
     allocator: std.mem.Allocator,
 
+    pub const MAX_SEQUENCE_ITEMS: u128 = 1000;
+    pub const MAX_TOTAL_ITEMS: usize = 10_000;
+    pub const MAX_PAD_WIDTH: usize = 4096;
+
     pub fn init(allocator: std.mem.Allocator) BraceExpander {
         return .{ .allocator = allocator };
+    }
+
+    fn returnLiteral(self: *BraceExpander, input: []const u8) error{OutOfMemory}![][]const u8 {
+        const result = try self.allocator.alloc([]const u8, 1);
+        errdefer self.allocator.free(result);
+        result[0] = try self.allocator.dupe(u8, input);
+        return result;
     }
 
     /// Expand brace patterns like {1..10} or {a..z} or {foo,bar,baz}
     /// Supports nested braces like {a,b{1,2},c} -> a, b1, b2, c
     pub fn expand(self: *BraceExpander, input: []const u8) ![][]const u8 {
+        return self.expandBounded(input, MAX_TOTAL_ITEMS) catch |err| switch (err) {
+            error.ExpansionLimitExceeded => try self.returnLiteral(input),
+            error.OutOfMemory => return error.OutOfMemory,
+        };
+    }
+
+    fn expandBounded(self: *BraceExpander, input: []const u8, remaining_budget: usize) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
+        if (remaining_budget == 0) return error.ExpansionLimitExceeded;
+
         // Find the first brace pattern, properly handling nesting
         const brace_info = self.findOutermostBraces(input) orelse {
-            // No braces, return input as-is
-            const result = try self.allocator.alloc([]const u8, 1);
-            result[0] = try self.allocator.dupe(u8, input);
-            return result;
+            return try self.returnLiteral(input);
         };
 
         const brace_start = brace_info.start;
@@ -31,46 +48,32 @@ pub const BraceExpander = struct {
         if (!self.hasNestedBraces(brace_content)) {
             if (std.mem.indexOf(u8, brace_content, "..")) |sep_pos| {
                 // Sequence expansion: {1..10} or {a..z}
-                const expanded = try self.expandSequence(prefix, brace_content, suffix, sep_pos);
+                const expanded = try self.expandSequence(prefix, brace_content, suffix, sep_pos, remaining_budget);
                 // Recursively expand any remaining braces in the results
-                return try self.recurseUnlessUnchanged(input, expanded);
+                return try self.recurseUnlessUnchanged(input, expanded, remaining_budget);
             }
         }
 
         // List expansion (may contain nested braces): {foo,bar,baz} or {a,b{1,2},c}
         if (self.hasCommaAtTopLevel(brace_content)) {
-            const expanded = try self.expandListNested(prefix, brace_content, suffix);
+            const expanded = try self.expandListNested(prefix, brace_content, suffix, remaining_budget);
             // Recursively expand any remaining braces in the results
-            return try self.recurseUnlessUnchanged(input, expanded);
+            return try self.recurseUnlessUnchanged(input, expanded, remaining_budget);
         }
 
         // Not a valid brace pattern, return as-is
-        const result = try self.allocator.alloc([]const u8, 1);
-        errdefer self.allocator.free(result);
-        result[0] = try self.allocator.dupe(u8, input);
-        return result;
+        return try self.returnLiteral(input);
     }
 
     /// Recurse into the results, unless expansion changed nothing.
-    ///
-    /// A pattern that is not a valid expansion comes back with its braces --
-    /// `{o..5}` exceeds the character-range limit, `{1..z}` has no numeric end,
-    /// `{x..}` has no end at all. Recursing on that re-expands the same text,
-    /// which re-expands the same text: `echo {o..5}` ran until the stack gave
-    /// out and den died of a segfault.
-    ///
-    /// Reaching a fixed point means the text is literal, so it is returned as
-    /// it is. The check belongs here, before the descent, rather than inside
-    /// `expandAllRecursive`, where it would be reached only after the recursive
-    /// call it is meant to prevent. Being in one place also means a future
-    /// fallback cannot reintroduce the loop.
     fn recurseUnlessUnchanged(
         self: *BraceExpander,
         input: []const u8,
         expanded: [][]const u8,
-    ) error{OutOfMemory}![][]const u8 {
+        remaining_budget: usize,
+    ) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
         if (expanded.len == 1 and std.mem.eql(u8, expanded[0], input)) return expanded;
-        return self.expandAllRecursive(expanded);
+        return self.expandAllRecursive(expanded, remaining_budget);
     }
 
     /// Find the outermost matching braces, handling nesting
@@ -118,7 +121,7 @@ pub const BraceExpander = struct {
     }
 
     /// Expand a list that may contain nested braces
-    fn expandListNested(self: *BraceExpander, prefix: []const u8, content: []const u8, suffix: []const u8) ![][]const u8 {
+    fn expandListNested(self: *BraceExpander, prefix: []const u8, content: []const u8, suffix: []const u8, remaining_budget: usize) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
         // Split by top-level commas only
         var items = std.ArrayList([]const u8).empty;
         defer items.deinit(self.allocator);
@@ -132,6 +135,7 @@ pub const BraceExpander = struct {
             } else if (c == '}') {
                 if (depth > 0) depth -= 1;
             } else if (c == ',' and depth == 0) {
+                if (items.items.len + 1 > remaining_budget) return error.ExpansionLimitExceeded;
                 // Found a top-level comma - preserve whitespace (bash behavior)
                 const item = content[item_start..i];
                 try items.append(self.allocator, item);
@@ -139,6 +143,7 @@ pub const BraceExpander = struct {
             }
         }
         // Don't forget the last item - preserve whitespace (bash behavior)
+        if (items.items.len + 1 > remaining_budget) return error.ExpansionLimitExceeded;
         const last_item = content[item_start..];
         try items.append(self.allocator, last_item);
 
@@ -155,33 +160,55 @@ pub const BraceExpander = struct {
         return result;
     }
 
-    /// Recursively expand all items in the result array
-    fn expandAllRecursive(self: *BraceExpander, items: [][]const u8) error{OutOfMemory}![][]const u8 {
+    /// Recursively expand all items in the result array, taking ownership of `items`
+    /// even on error so no intermediate strings are leaked.
+    fn expandAllRecursive(self: *BraceExpander, items: [][]const u8, remaining_budget: usize) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
         var all_results = std.ArrayList([]const u8).empty;
-        defer all_results.deinit(self.allocator);
+        var consumed: usize = 0;
+        errdefer {
+            for (all_results.items) |r| self.allocator.free(r);
+            all_results.deinit(self.allocator);
+            for (items[consumed..]) |item| self.allocator.free(item);
+            self.allocator.free(items);
+        }
 
-        for (items) |item| {
+        for (items, 0..) |item, idx| {
+            const left = if (remaining_budget > all_results.items.len)
+                remaining_budget - all_results.items.len
+            else
+                0;
+            if (left == 0) return error.ExpansionLimitExceeded;
+
             // Check if this item still has braces to expand
             if (std.mem.indexOfScalar(u8, item, '{') != null) {
-                const expanded = try self.expand(item);
-                defer self.allocator.free(expanded);
+                const expanded = try self.expandBounded(item, left);
+                // Transfer ownership of expanded items into `all_results`
+                var pushed: usize = 0;
+                errdefer {
+                    for (expanded[pushed..]) |e| self.allocator.free(e);
+                    self.allocator.free(expanded);
+                }
+                if (all_results.items.len + expanded.len > remaining_budget) {
+                    return error.ExpansionLimitExceeded;
+                }
                 for (expanded) |exp_item| {
                     try all_results.append(self.allocator, exp_item);
+                    pushed += 1;
                 }
-                // Free the original item since we expanded it
+                self.allocator.free(expanded);
                 self.allocator.free(item);
+                consumed = idx + 1;
             } else {
                 try all_results.append(self.allocator, item);
+                consumed = idx + 1;
             }
         }
 
-        // Free the original items array
         self.allocator.free(items);
-
         return try all_results.toOwnedSlice(self.allocator);
     }
 
-    fn expandSequence(self: *BraceExpander, prefix: []const u8, content: []const u8, suffix: []const u8, sep_pos: usize) ![][]const u8 {
+    fn expandSequence(self: *BraceExpander, prefix: []const u8, content: []const u8, suffix: []const u8, sep_pos: usize, remaining_budget: usize) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
         const start_str = content[0..sep_pos];
         const rest = content[sep_pos + 2 ..];
 
@@ -198,11 +225,12 @@ pub const BraceExpander = struct {
         const start_num = std.fmt.parseInt(i64, start_str, 10) catch {
             // Try as characters (support step for chars too)
             if (start_str.len == 1 and end_str.len == 1) {
-                return try self.expandCharSequence(prefix, start_str[0], end_str[0], suffix, step_val);
+                return try self.expandCharSequence(prefix, start_str[0], end_str[0], suffix, step_val, remaining_budget);
             }
 
             // Invalid sequence, return as literal (no braces to prevent infinite recursion)
             const result = try self.allocator.alloc([]const u8, 1);
+            errdefer self.allocator.free(result);
             result[0] = try std.fmt.allocPrint(self.allocator, "{s}{{{s}}}{s}", .{ prefix, content, suffix });
             return result;
         };
@@ -210,6 +238,7 @@ pub const BraceExpander = struct {
         const end_num = std.fmt.parseInt(i64, end_str, 10) catch {
             // Invalid sequence, return as literal
             const result = try self.allocator.alloc([]const u8, 1);
+            errdefer self.allocator.free(result);
             result[0] = try std.fmt.allocPrint(self.allocator, "{s}{{{s}}}{s}", .{ prefix, content, suffix });
             return result;
         };
@@ -226,26 +255,24 @@ pub const BraceExpander = struct {
         const end_has_zero_pad = end_digits > 1 and end_str[end_off] == '0';
 
         // Use the maximum digit width from either operand for zero-padding
-        const pad_width: usize = if (start_has_zero_pad or end_has_zero_pad)
+        const raw_pad_width: usize = if (start_has_zero_pad or end_has_zero_pad)
             @max(start_digits, end_digits)
         else
             0;
+        const pad_width: usize = @min(raw_pad_width, MAX_PAD_WIDTH);
 
-        return try self.expandNumericSequence(prefix, start_num, end_num, suffix, pad_width, step_val);
+        return try self.expandNumericSequence(prefix, start_num, end_num, suffix, pad_width, step_val, remaining_budget);
     }
 
-    fn expandNumericSequence(self: *BraceExpander, prefix: []const u8, start: i64, end: i64, suffix: []const u8, pad_width: usize, custom_step: ?i64) ![][]const u8 {
+    fn expandNumericSequence(self: *BraceExpander, prefix: []const u8, start: i64, end: i64, suffix: []const u8, pad_width: usize, custom_step: ?i64, remaining_budget: usize) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
         // Direction is always determined by start/end, step magnitude from user.
-        // Guard against i64.min: @abs(i64.min) doesn't fit in i64 and would panic.
-        const direction: i64 = if (start <= end) 1 else -1;
-        const step: i64 = if (custom_step) |cs| blk: {
+        // Use i128 arithmetic throughout so start/end near i64.min/i64.max never overflow.
+        const direction: i128 = if (start <= end) 1 else -1;
+        const step: i128 = if (custom_step) |cs| blk: {
             if (cs == 0) break :blk direction;
-            const abs_cs: u64 = @abs(cs);
-            const clamped: i64 = if (abs_cs > std.math.maxInt(i64)) std.math.maxInt(i64) else @intCast(abs_cs);
-            break :blk direction * clamped;
+            break :blk direction * @as(i128, @abs(cs));
         } else direction;
         const abs_step: u128 = @abs(step);
-        // Use i128 intermediate so end - start cannot overflow for extreme values.
         const range_i128: i128 = if (end >= start)
             @as(i128, end) - @as(i128, start)
         else
@@ -253,7 +280,7 @@ pub const BraceExpander = struct {
         const range: u128 = @intCast(range_i128);
         const count = range / abs_step + 1;
 
-        if (count > 1000) {
+        if (count > MAX_SEQUENCE_ITEMS) {
             // Limit to prevent abuse
             const result = try self.allocator.alloc([]const u8, 1);
             errdefer self.allocator.free(result);
@@ -261,80 +288,59 @@ pub const BraceExpander = struct {
             result[0] = full;
             return result;
         }
+        if (count > remaining_budget) return error.ExpansionLimitExceeded;
 
-        const result = try self.allocator.alloc([]const u8, @intCast(count));
+        const count_usize: usize = @intCast(count);
+        const result = try self.allocator.alloc([]const u8, count_usize);
         errdefer self.allocator.free(result);
         var filled: usize = 0;
         errdefer for (result[0..filled]) |r| self.allocator.free(r);
-        var i: usize = 0;
-        var current = start;
 
-        while ((step > 0 and current <= end) or (step < 0 and current >= end)) : ({
-            current += step;
-            i += 1;
-        }) {
+        var current: i128 = start;
+        for (0..count_usize) |i| {
+            const val: i64 = @intCast(current);
             if (pad_width > 0) {
-                // Zero-padded output
-                result[i] = try self.formatZeroPadded(prefix, current, suffix, pad_width);
+                result[i] = try self.formatZeroPadded(prefix, val, suffix, pad_width);
             } else {
-                result[i] = try std.fmt.allocPrint(self.allocator, "{s}{d}{s}", .{ prefix, current, suffix });
+                result[i] = try std.fmt.allocPrint(self.allocator, "{s}{d}{s}", .{ prefix, val, suffix });
             }
             filled = i + 1;
+            current += step;
         }
 
         return result;
     }
 
-    /// Format a number with zero-padding
-    fn formatZeroPadded(self: *BraceExpander, prefix: []const u8, num: i64, suffix: []const u8, width: usize) ![]const u8 {
-        // Create a buffer for the number
-        var num_buf: [32]u8 = undefined;
-        var num_str: []const u8 = undefined;
+    /// Format a number with zero-padding (dynamically sized, immune to stack overflow)
+    fn formatZeroPadded(self: *BraceExpander, prefix: []const u8, num: i64, suffix: []const u8, width: usize) error{OutOfMemory}![]const u8 {
+        var digits_buf: [24]u8 = undefined;
+        const is_neg = num < 0;
+        const abs_num: u64 = @abs(num);
+        const digits = std.fmt.bufPrint(&digits_buf, "{d}", .{abs_num}) catch unreachable;
 
-        if (num < 0) {
-            // Handle negative numbers: we need to pad after the minus sign.
-            // Use @abs() to avoid overflow on i64::MIN.
-            const abs_num: u64 = @abs(num);
-            const num_len = std.fmt.count("{d}", .{abs_num});
-            // `width` is the digit count (sign excluded), so pad the magnitude
-            // to `width` digits and prepend the sign separately.
-            const pad_len = if (width > num_len) width - num_len else 0;
+        const pad_len: usize = if (width > digits.len) width - digits.len else 0;
+        const sign_len: usize = if (is_neg) 1 else 0;
+        const total_len = prefix.len + sign_len + pad_len + digits.len + suffix.len;
 
-            var pos: usize = 0;
-            num_buf[pos] = '-';
+        const out = try self.allocator.alloc(u8, total_len);
+        var pos: usize = 0;
+        @memcpy(out[pos .. pos + prefix.len], prefix);
+        pos += prefix.len;
+        if (is_neg) {
+            out[pos] = '-';
             pos += 1;
-
-            // Add leading zeros
-            for (0..pad_len) |_| {
-                num_buf[pos] = '0';
-                pos += 1;
-            }
-
-            // Add the number
-            const formatted = std.fmt.bufPrint(num_buf[pos..], "{d}", .{abs_num}) catch return error.OutOfMemory;
-            num_str = num_buf[0 .. pos + formatted.len];
-        } else {
-            // Positive number
-            const num_len = std.fmt.count("{d}", .{num});
-            const pad_len = if (width > num_len) width - num_len else 0;
-
-            var pos: usize = 0;
-
-            // Add leading zeros
-            for (0..pad_len) |_| {
-                num_buf[pos] = '0';
-                pos += 1;
-            }
-
-            // Add the number
-            const formatted = std.fmt.bufPrint(num_buf[pos..], "{d}", .{num}) catch return error.OutOfMemory;
-            num_str = num_buf[0 .. pos + formatted.len];
         }
-
-        return std.fmt.allocPrint(self.allocator, "{s}{s}{s}", .{ prefix, num_str, suffix });
+        if (pad_len > 0) {
+            @memset(out[pos .. pos + pad_len], '0');
+            pos += pad_len;
+        }
+        @memcpy(out[pos .. pos + digits.len], digits);
+        pos += digits.len;
+        @memcpy(out[pos .. pos + suffix.len], suffix);
+        return out;
     }
 
-    fn expandCharSequence(self: *BraceExpander, prefix: []const u8, start: u8, end: u8, suffix: []const u8, custom_step: ?i64) ![][]const u8 {
+    fn expandCharSequence(self: *BraceExpander, prefix: []const u8, start: u8, end: u8, suffix: []const u8, custom_step: ?i64, remaining_budget: usize) error{ OutOfMemory, ExpansionLimitExceeded }![][]const u8 {
         const direction: i8 = if (start <= end) 1 else -1;
         const step: i8 = if (custom_step) |cs| blk: {
             const abs_cs: i8 = if (cs == 0) 1 else @intCast(@min(@abs(cs), 127));
@@ -352,6 +358,7 @@ pub const BraceExpander = struct {
             result[0] = full;
             return result;
         }
+        if (count > remaining_budget) return error.ExpansionLimitExceeded;
 
         const result = try self.allocator.alloc([]const u8, @intCast(count));
         errdefer self.allocator.free(result);
@@ -742,4 +749,58 @@ test "valid ranges still expand after the fixed-point guard" {
     try std.testing.expectEqual(@as(usize, 6), result.len);
     try std.testing.expectEqualStrings("1a", result[0]);
     try std.testing.expectEqualStrings("3b", result[5]);
+}
+
+test "brace expansion handles wide zero-padding without stack overflow" {
+    const allocator = std.testing.allocator;
+    var expander = BraceExpander.init(allocator);
+
+    const result = try expander.expand("{0000000000000000000000000000000000000001..2}");
+    defer {
+        for (result) |r| allocator.free(r);
+        allocator.free(result);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), result.len);
+    try std.testing.expectEqual(@as(usize, 40), result[0].len);
+    try std.testing.expectEqualStrings("0000000000000000000000000000000000000001", result[0]);
+    try std.testing.expectEqualStrings("0000000000000000000000000000000000000002", result[1]);
+}
+
+test "brace expansion handles i64 extremes without overflow" {
+    const allocator = std.testing.allocator;
+    var expander = BraceExpander.init(allocator);
+
+    const res_max = try expander.expand("{9223372036854775806..9223372036854775807}");
+    defer {
+        for (res_max) |r| allocator.free(r);
+        allocator.free(res_max);
+    }
+    try std.testing.expectEqual(@as(usize, 2), res_max.len);
+    try std.testing.expectEqualStrings("9223372036854775806", res_max[0]);
+    try std.testing.expectEqualStrings("9223372036854775807", res_max[1]);
+
+    const res_min = try expander.expand("{-9223372036854775807..-9223372036854775808}");
+    defer {
+        for (res_min) |r| allocator.free(r);
+        allocator.free(res_min);
+    }
+    try std.testing.expectEqual(@as(usize, 2), res_min.len);
+    try std.testing.expectEqualStrings("-9223372036854775807", res_min[0]);
+    try std.testing.expectEqualStrings("-9223372036854775808", res_min[1]);
+}
+
+test "brace expansion enforces global expansion budget against exponential blowup" {
+    const allocator = std.testing.allocator;
+    var expander = BraceExpander.init(allocator);
+
+    // 100 * 100 * 10 = 100,000 > MAX_TOTAL_ITEMS (10,000) -> falls back to literal without OOM or leaks
+    const input = "{1..100}{1..100}{1..10}";
+    const result = try expander.expand(input);
+    defer {
+        for (result) |r| allocator.free(r);
+        allocator.free(result);
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.len);
+    try std.testing.expectEqualStrings(input, result[0]);
 }

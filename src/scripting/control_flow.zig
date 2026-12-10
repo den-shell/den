@@ -387,14 +387,24 @@ pub const ControlFlowExecutor = struct {
 
                     if (std.fmt.parseInt(i64, start_str, 10)) |range_start| {
                         if (std.fmt.parseInt(i64, end_str, 10)) |range_end| {
-                            const actual_end = if (exclusive) range_end else range_end + 1;
-                            const step: i64 = if (range_start <= actual_end) 1 else -1;
-                            var val = range_start;
-                            while ((step > 0 and val < actual_end) or (step < 0 and val > actual_end)) {
+                            const start128: i128 = range_start;
+                            const end128: i128 = range_end;
+                            const step: i128 = if (start128 <= end128) 1 else -1;
+                            const stop128: i128 = if (exclusive) end128 else end128 + step;
+                            const dist: u128 = if (step > 0)
+                                (if (stop128 > start128) @intCast(stop128 - start128) else 0)
+                            else
+                                (if (start128 > stop128) @intCast(start128 - stop128) else 0);
+                            const max_range_items: u128 = 100_000;
+                            if (dist > max_range_items) {
+                                IO.eprint("den: for range exceeds maximum of {d} items\n", .{max_range_items}) catch {};
+                                return error.OutOfMemory;
+                            }
+                            var val: i128 = start128;
+                            while ((step > 0 and val < stop128) or (step < 0 and val > stop128)) : (val += step) {
                                 var buf: [32]u8 = undefined;
-                                const num_str = std.fmt.bufPrint(&buf, "{d}", .{val}) catch continue;
+                                const num_str = std.fmt.bufPrint(&buf, "{d}", .{@as(i64, @intCast(val))}) catch continue;
                                 try expanded_items.append(self.allocator, try self.allocator.dupe(u8, num_str));
-                                val += step;
                             }
                             continue;
                         } else |_| {}
