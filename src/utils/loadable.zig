@@ -56,15 +56,41 @@ pub const LoadableBuiltins = struct {
         self.builtins.deinit();
     }
 
+    /// Format `<name><suffix>` as a NUL-terminated string inside `buf` without
+    /// risking a 1-byte off-the-end write when the formatted length equals `buf.len`.
+    fn formatSymbolNameZ(buf: []u8, name: []const u8, suffix: []const u8) error{NameTooLong}![:0]const u8 {
+        if (buf.len == 0) return error.NameTooLong;
+        const slice = std.fmt.bufPrint(buf[0 .. buf.len - 1], "{s}{s}", .{ name, suffix }) catch return error.NameTooLong;
+        buf[slice.len] = 0;
+        return buf[0..slice.len :0];
+    }
+
+    fn isValidBuiltinName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        for (name) |c| {
+            if (!std.ascii.isAlphanumeric(c) and c != '_') return false;
+        }
+        return true;
+    }
+
     /// Load a builtin from a shared library
     /// The library should export:
     ///   - int <name>_builtin(int argc, char **argv) - the builtin function
     ///   - int <name>_builtin_init(void) - optional initialization
     ///   - void <name>_builtin_fini(void) - optional cleanup
     pub fn load(self: *LoadableBuiltins, name: []const u8, path: []const u8) !void {
+        if (!isValidBuiltinName(name)) {
+            return error.InvalidName;
+        }
+
         // Check if already loaded
         if (self.builtins.contains(name)) {
             return error.AlreadyLoaded;
+        }
+
+        // Reject empty paths or paths containing embedded NUL bytes
+        if (path.len == 0 or std.mem.indexOfScalar(u8, path, 0) != null) {
+            return error.LoadFailed;
         }
 
         // Open the shared library
@@ -75,34 +101,32 @@ pub const LoadableBuiltins = struct {
 
         // Look up the builtin function
         var fn_name_buf: [256]u8 = undefined;
-        const fn_name = std.fmt.bufPrint(&fn_name_buf, "{s}_builtin", .{name}) catch {
-            return error.NameTooLong;
-        };
-        fn_name_buf[fn_name.len] = 0;
-
-        const builtin_fn = self.lookupSymbol(BuiltinFn, handle, fn_name_buf[0..fn_name.len :0]) orelse {
+        const fn_name_z = try formatSymbolNameZ(&fn_name_buf, name, "_builtin");
+        const builtin_fn = self.lookupSymbol(BuiltinFn, handle, fn_name_z) orelse {
             return error.SymbolNotFound;
         };
 
-        // Look up optional init function
-        const init_fn_name = std.fmt.bufPrint(&fn_name_buf, "{s}_builtin_init", .{name}) catch null;
-        if (init_fn_name) |init_name| {
-            fn_name_buf[init_name.len] = 0;
-            if (self.lookupSymbol(InitFn, handle, fn_name_buf[0..init_name.len :0])) |init_fn| {
+        // Look up optional fini function BEFORE calling init_fn so an OOM or
+        // error after init_fn succeeds can still run fini_fn via errdefer.
+        var fini_fn: ?FiniFn = null;
+        if (formatSymbolNameZ(&fn_name_buf, name, "_builtin_fini")) |fini_name_z| {
+            fini_fn = self.lookupSymbol(FiniFn, handle, fini_name_z);
+        } else |_| {}
+
+        // Look up and run optional init function
+        var init_called = false;
+        errdefer if (init_called) {
+            if (fini_fn) |fini| fini();
+        };
+        if (formatSymbolNameZ(&fn_name_buf, name, "_builtin_init")) |init_name_z| {
+            if (self.lookupSymbol(InitFn, handle, init_name_z)) |init_fn| {
                 const result = init_fn();
                 if (result != 0) {
                     return error.InitFailed;
                 }
+                init_called = true;
             }
-        }
-
-        // Look up optional fini function
-        const fini_name = std.fmt.bufPrint(&fn_name_buf, "{s}_builtin_fini", .{name}) catch null;
-        var fini_fn: ?FiniFn = null;
-        if (fini_name) |f_name| {
-            fn_name_buf[f_name.len] = 0;
-            fini_fn = self.lookupSymbol(FiniFn, handle, fn_name_buf[0..f_name.len :0]);
-        }
+        } else |_| {}
 
         // Store the loaded builtin
         const name_copy = try self.allocator.dupe(u8, name);
@@ -174,8 +198,9 @@ pub const LoadableBuiltins = struct {
 
         // Convert args to C format
         // Allocate argv array (name + args + null terminator)
+        if (args.len >= std.math.maxInt(c_int)) return error.TooManyArguments;
         const argc: c_int = @intCast(args.len + 1);
-        const argv = try allocator.alloc(?[*:0]const u8, @intCast(argc + 1));
+        const argv = try allocator.alloc(?[*:0]const u8, args.len + 2);
         defer allocator.free(argv);
 
         // First arg is the command name (null-terminated)
@@ -184,11 +209,13 @@ pub const LoadableBuiltins = struct {
         @memcpy(name_z, name);
         argv[0] = name_z.ptr;
 
-        // Copy remaining args with null terminators
-        var arg_copies = try allocator.alloc([*:0]const u8, args.len);
+        // Copy remaining args with null terminators, tracking `filled` so a
+        // partial OOM never frees uninitialized slice slots.
+        var arg_copies = try allocator.alloc([:0]u8, args.len);
+        var filled: usize = 0;
         defer {
-            for (arg_copies) |a| {
-                allocator.free(std.mem.span(a));
+            for (arg_copies[0..filled]) |a| {
+                allocator.free(a);
             }
             allocator.free(arg_copies);
         }
@@ -196,10 +223,11 @@ pub const LoadableBuiltins = struct {
         for (args, 0..) |arg, i| {
             const arg_z = try allocator.allocSentinel(u8, arg.len, 0);
             @memcpy(arg_z, arg);
-            arg_copies[i] = arg_z.ptr;
+            arg_copies[i] = arg_z;
+            filled = i + 1;
             argv[i + 1] = arg_z.ptr;
         }
-        argv[@intCast(argc)] = null; // null terminator
+        argv[args.len + 1] = null; // null terminator
 
         // Call the builtin function - need to cast argv
         const argv_ptr: [*]const [*:0]const u8 = @ptrCast(argv.ptr);
@@ -238,3 +266,24 @@ pub const LoadableBuiltins = struct {
         return @ptrCast(@alignCast(sym));
     }
 };
+
+test "formatSymbolNameZ rejects exact-fit overflow and preserves NUL sentinel" {
+    var buf: [256]u8 = undefined;
+    const ok_name: [247]u8 = @splat('a'); // 247 + 8 ("_builtin") = 255 + NUL = 256
+    const sym = try LoadableBuiltins.formatSymbolNameZ(&buf, &ok_name, "_builtin");
+    try std.testing.expectEqual(@as(usize, 255), sym.len);
+    try std.testing.expectEqual(@as(u8, 0), sym[sym.len]);
+
+    const overflow_name: [248]u8 = @splat('a'); // 248 + 8 = 256, no room for NUL
+    try std.testing.expectError(error.NameTooLong, LoadableBuiltins.formatSymbolNameZ(&buf, &overflow_name, "_builtin"));
+
+    const init_overflow: [243]u8 = @splat('a'); // 243 + 13 ("_builtin_init") = 256, no room for NUL
+    try std.testing.expectError(error.NameTooLong, LoadableBuiltins.formatSymbolNameZ(&buf, &init_overflow, "_builtin_init"));
+}
+
+test "LoadableBuiltins validates builtin names and handles partial OOM cleanly" {
+    try std.testing.expect(LoadableBuiltins.isValidBuiltinName("my_builtin_1"));
+    try std.testing.expect(!LoadableBuiltins.isValidBuiltinName(""));
+    try std.testing.expect(!LoadableBuiltins.isValidBuiltinName("../evil"));
+    try std.testing.expect(!LoadableBuiltins.isValidBuiltinName("bad\x00name"));
+}
