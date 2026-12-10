@@ -343,6 +343,11 @@ pub const Shell = struct {
     // Interactive mode
     is_interactive: bool,
     line_editor: ?LineEditor,
+    /// Tracked process substitution handles (`<(...)` / `>(...)`) so parent
+    /// pipe FDs are closed and forked children are reaped when the owning
+    /// command finishes (eliminating FD exhaustion and zombie leaks).
+    process_subs: std.ArrayList(ProcessSub),
+
     /// Widgets defined by `zle -N`. Append-only while a binding may hold an
     /// index into it; removing one clears its name rather than shifting the rest.
     user_widgets: std.ArrayList(UserWidget),
@@ -736,6 +741,7 @@ pub const Shell = struct {
             .call_stack_depth = 0,
             .loadable_builtins = LoadableBuiltins.init(allocator),
             .keymaps = keymap.KeymapSet.init(),
+            .process_subs = .empty,
             .user_widgets = .empty,
             .zstyles = .{},
             .autoloads = std.StringHashMap(void).init(allocator),
@@ -856,6 +862,8 @@ pub const Shell = struct {
         for (self.multiline_buffer[0..self.multiline_count]) |maybe_line| {
             if (maybe_line) |line| self.allocator.free(line);
         }
+        self.reapProcessSubsFrom(0, true);
+        self.process_subs.deinit(self.allocator);
         for (self.user_widgets.items) |w| {
             self.allocator.free(w.name);
             self.allocator.free(w.func);
@@ -2259,6 +2267,12 @@ pub const Shell = struct {
         const is_background = chain.operators.len > 0 and
             chain.operators[chain.operators.len - 1] == .background;
 
+        // Track any process substitutions `<(...)` / `>(...)` created while
+        // expanding/executing this command so their FDs and children are
+        // cleaned up as soon as the command finishes.
+        const proc_sub_mark = self.process_subs.items.len;
+        defer self.reapProcessSubsFrom(proc_sub_mark, is_background);
+
         // Expand variables/braces/globs.
         //
         // For a foreground chain with more than one segment, expansion is
@@ -3556,6 +3570,32 @@ pub const Shell = struct {
         name: []u8,
         func: []u8,
     };
+
+    pub const ProcessSub = struct {
+        fd: if (builtin.os.tag == .windows) void else std.posix.fd_t,
+        pid: if (builtin.os.tag == .windows) void else std.posix.pid_t,
+    };
+
+    pub fn registerProcessSub(self: *Shell, ps: ProcessSub) !void {
+        try self.process_subs.append(self.allocator, ps);
+    }
+
+    pub fn reapProcessSubsFrom(self: *Shell, mark: usize, nonblocking: bool) void {
+        if (mark >= self.process_subs.items.len) return;
+        if (comptime builtin.os.tag != .windows) {
+            const flags: c_int = if (nonblocking) std.c.W.NOHANG else 0;
+            for (self.process_subs.items[mark..]) |ps| {
+                _ = std.c.close(ps.fd);
+                var status: c_int = 0;
+                while (true) {
+                    const waited = std.c.waitpid(ps.pid, &status, flags);
+                    if (waited < 0 and std.c._errno().* == @intFromEnum(std.posix.E.INTR)) continue;
+                    break;
+                }
+            }
+        }
+        self.process_subs.shrinkRetainingCapacity(mark);
+    }
 
     /// Index of the user widget called `name`, if there is one.
     pub fn findUserWidget(self: *Shell, name: []const u8) ?u16 {

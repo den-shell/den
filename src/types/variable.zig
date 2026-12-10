@@ -114,7 +114,6 @@ pub const IndexedArray = struct {
     /// `unset arr[i]` does not renumber). No-op if the subscript is unset.
     pub fn removeIndex(self: *IndexedArray, allocator: std.mem.Allocator, idx: usize) !void {
         const s = self.slotOf(idx) orelse return;
-        allocator.free(self.values[s]);
         const n = self.values.len;
         const new_vals = try allocator.alloc([]const u8, n - 1);
         errdefer allocator.free(new_vals);
@@ -124,6 +123,9 @@ pub const IndexedArray = struct {
         @memcpy(new_idx[0..s], self.indices[0..s]);
         @memcpy(new_vals[s..], self.values[s + 1 ..]);
         @memcpy(new_idx[s..], self.indices[s + 1 ..]);
+        // Only free the removed value and old backing slices after all
+        // allocations succeed so OOM never leaves a dangling pointer.
+        allocator.free(self.values[s]);
         allocator.free(self.values);
         allocator.free(self.indices);
         self.values = new_vals;

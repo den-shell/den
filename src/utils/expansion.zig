@@ -486,12 +486,13 @@ pub const Expansion = struct {
         return self.environment.get(resolved_name);
     }
 
+    const MAX_EXPANSION_BYTES: usize = 16 * 1024 * 1024;
+
     /// Expand all variables in a string
     /// Returns a newly allocated string with variables expanded
     pub fn expand(self: *Expansion, input: []const u8) ![]u8 {
-        // Use fixed buffer approach (16KB for large expansions)
-        var result_buffer: [16384]u8 = undefined;
-        var result_len: usize = 0;
+        var result_buf: std.ArrayList(u8) = .empty;
+        errdefer result_buf.deinit(self.allocator);
 
         var i: usize = 0;
         while (i < input.len) {
@@ -512,12 +513,10 @@ pub const Expansion = struct {
                     const expansion_result = try self.expandTilde(input[i..]);
                     defer if (expansion_result.owned) self.allocator.free(@constCast(expansion_result.value));
 
-                    // Copy expansion result to buffer
-                    if (result_len + expansion_result.value.len > result_buffer.len) {
+                    if (result_buf.items.len + expansion_result.value.len > MAX_EXPANSION_BYTES) {
                         return error.ExpansionTooLong;
                     }
-                    @memcpy(result_buffer[result_len .. result_len + expansion_result.value.len], expansion_result.value);
-                    result_len += expansion_result.value.len;
+                    try result_buf.appendSlice(self.allocator, expansion_result.value);
 
                     i += expansion_result.consumed;
                     continue;
@@ -530,20 +529,17 @@ pub const Expansion = struct {
                     const expansion_result = try self.expandProcessSubstitution(input[i..], char == '<');
                     defer if (expansion_result.owned) self.allocator.free(@constCast(expansion_result.value));
 
-                    // Copy expansion result to buffer
-                    if (result_len + expansion_result.value.len > result_buffer.len) {
+                    if (result_buf.items.len + expansion_result.value.len > MAX_EXPANSION_BYTES) {
                         return error.ExpansionTooLong;
                     }
-                    @memcpy(result_buffer[result_len .. result_len + expansion_result.value.len], expansion_result.value);
-                    result_len += expansion_result.value.len;
+                    try result_buf.appendSlice(self.allocator, expansion_result.value);
 
                     i += expansion_result.consumed;
                     continue;
                 }
                 // Not process substitution - treat as literal
-                if (result_len >= result_buffer.len) return error.ExpansionTooLong;
-                result_buffer[result_len] = char;
-                result_len += 1;
+                if (result_buf.items.len >= MAX_EXPANSION_BYTES) return error.ExpansionTooLong;
+                try result_buf.append(self.allocator, char);
                 i += 1;
             } else if (char == '`') {
                 // An escaped backtick is a literal one, the same rule the `$`
@@ -551,10 +547,8 @@ pub const Expansion = struct {
                 // these escapes by the tokenizer, so without this `echo '`x`'`
                 // printed the backslashes it had added.
                 if (i > 0 and input[i - 1] == '\\') {
-                    if (result_len > 0) result_len -= 1;
-                    if (result_len >= result_buffer.len) return error.ExpansionTooLong;
-                    result_buffer[result_len] = '`';
-                    result_len += 1;
+                    if (result_buf.items.len > 0) result_buf.items.len -= 1;
+                    try result_buf.append(self.allocator, '`');
                     i += 1;
                     continue;
                 }
@@ -563,22 +557,18 @@ pub const Expansion = struct {
                 const expansion_result = try self.expandBacktick(input[i..]);
                 defer if (expansion_result.owned) self.allocator.free(@constCast(expansion_result.value));
 
-                // Copy expansion result to buffer
-                if (result_len + expansion_result.value.len > result_buffer.len) {
+                if (result_buf.items.len + expansion_result.value.len > MAX_EXPANSION_BYTES) {
                     return error.ExpansionTooLong;
                 }
-                @memcpy(result_buffer[result_len .. result_len + expansion_result.value.len], expansion_result.value);
-                result_len += expansion_result.value.len;
+                try result_buf.appendSlice(self.allocator, expansion_result.value);
 
                 i += expansion_result.consumed;
             } else if (char == '$') {
                 // Check if this is an escape sequence
                 if (i > 0 and input[i - 1] == '\\') {
                     // Remove the backslash, keep the $
-                    if (result_len > 0) result_len -= 1;
-                    if (result_len >= result_buffer.len) return error.ExpansionTooLong;
-                    result_buffer[result_len] = '$';
-                    result_len += 1;
+                    if (result_buf.items.len > 0) result_buf.items.len -= 1;
+                    try result_buf.append(self.allocator, '$');
                     i += 1;
                     continue;
                 }
@@ -588,11 +578,10 @@ pub const Expansion = struct {
                     const interp_result = try self.expandStringInterpolation(input[i..]);
                     defer if (interp_result.owned) self.allocator.free(@constCast(interp_result.value));
 
-                    if (result_len + interp_result.value.len > result_buffer.len) {
+                    if (result_buf.items.len + interp_result.value.len > MAX_EXPANSION_BYTES) {
                         return error.ExpansionTooLong;
                     }
-                    @memcpy(result_buffer[result_len .. result_len + interp_result.value.len], interp_result.value);
-                    result_len += interp_result.value.len;
+                    try result_buf.appendSlice(self.allocator, interp_result.value);
 
                     i += interp_result.consumed;
                     continue;
@@ -602,24 +591,20 @@ pub const Expansion = struct {
                 const expansion_result = try self.expandVariable(input[i..]);
                 defer if (expansion_result.owned) self.allocator.free(@constCast(expansion_result.value));
 
-                // Copy expansion result to buffer
-                if (result_len + expansion_result.value.len > result_buffer.len) {
+                if (result_buf.items.len + expansion_result.value.len > MAX_EXPANSION_BYTES) {
                     return error.ExpansionTooLong;
                 }
-                @memcpy(result_buffer[result_len .. result_len + expansion_result.value.len], expansion_result.value);
-                result_len += expansion_result.value.len;
+                try result_buf.appendSlice(self.allocator, expansion_result.value);
 
                 i += expansion_result.consumed;
             } else {
-                if (result_len >= result_buffer.len) return error.ExpansionTooLong;
-                result_buffer[result_len] = char;
-                result_len += 1;
+                if (result_buf.items.len >= MAX_EXPANSION_BYTES) return error.ExpansionTooLong;
+                try result_buf.append(self.allocator, char);
                 i += 1;
             }
         }
 
-        // Allocate and return final result
-        return try self.allocator.dupe(u8, result_buffer[0..result_len]);
+        return try result_buf.toOwnedSlice(self.allocator);
     }
 
     const ExpansionResult = struct {
@@ -779,13 +764,54 @@ pub const Expansion = struct {
         }
     }
 
-    /// Helper to expand a value, breaking circular error set inference
-    fn expandNested(self: *Expansion, value: []const u8) []u8 {
+    /// Helper to expand a nested value, breaking circular error set inference
+    /// while still propagating fatal shell expansion errors (`set -u`, `${x:?}`).
+    fn expandNested(self: *Expansion, value: []const u8) error{ OutOfMemory, ParameterNullOrNotSet, UnboundVariable, ExpansionTooLong }![]u8 {
         const expand_fn = @as(*const fn (*Expansion, []const u8) anyerror![]u8, @ptrCast(&Expansion.expand));
-        return expand_fn(self, value) catch self.allocator.dupe(u8, value) catch
-            // Allocate a proper empty slice instead of @constCast on a string literal,
-            // which would cause UB if the caller tries to free it.
-            (self.allocator.alloc(u8, 0) catch &.{});
+        return expand_fn(self, value) catch |err| switch (err) {
+            error.ParameterNullOrNotSet => return error.ParameterNullOrNotSet,
+            error.UnboundVariable => return error.UnboundVariable,
+            error.ExpansionTooLong => return error.ExpansionTooLong,
+            error.OutOfMemory => return error.OutOfMemory,
+            else => try self.allocator.dupe(u8, value),
+        };
+    }
+
+    /// Assign `value` into `self.environment[var_name]` without leaking the
+    /// previous key/value when `var_name` already exists (e.g., `FOO=""; ${FOO:=bar}`).
+    fn assignEnvVar(self: *Expansion, var_name: []const u8, value: []const u8) !void {
+        const value_copy = try self.allocator.dupe(u8, value);
+        errdefer self.allocator.free(value_copy);
+        if (self.environment.getPtr(var_name)) |existing_val| {
+            self.allocator.free(existing_val.*);
+            existing_val.* = value_copy;
+            return;
+        }
+        const name_copy = try self.allocator.dupe(u8, var_name);
+        errdefer self.allocator.free(name_copy);
+        try self.environment.put(name_copy, value_copy);
+    }
+
+    /// Parse the parameter name prefix at the start of `${content}` per POSIX:
+    /// special 1-char parameters (`@`, `*`, `#`, `?`, `-`, `$`, `!`), numeric
+    /// positional parameters (`[0-9]+`), or shell identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+    fn parameterNameLen(content: []const u8) usize {
+        if (content.len == 0) return 0;
+        const c0 = content[0];
+        if (c0 == '@' or c0 == '*' or c0 == '#' or c0 == '?' or c0 == '-' or c0 == '$' or c0 == '!') {
+            return 1;
+        }
+        if (std.ascii.isDigit(c0)) {
+            var idx: usize = 1;
+            while (idx < content.len and std.ascii.isDigit(content[idx])) : (idx += 1) {}
+            return idx;
+        }
+        if (std.ascii.isAlphabetic(c0) or c0 == '_') {
+            var idx: usize = 1;
+            while (idx < content.len and (std.ascii.isAlphanumeric(content[idx]) or content[idx] == '_')) : (idx += 1) {}
+            return idx;
+        }
+        return 0;
     }
 
     /// Expand ${VAR} or ${VAR:-default} form
@@ -998,7 +1024,7 @@ pub const Expansion = struct {
                         const arr_len: i64 = @intCast(array.values.len);
                         const effective_offset = if (slice_offset < 0) @max(arr_len + slice_offset, 0) else slice_offset;
                         const start: usize = @intCast(@min(effective_offset, arr_len));
-                        const end_idx = if (slice_len) |sl| @min(start + sl, array.values.len) else array.values.len;
+                        const end_idx = if (slice_len) |sl| @min(start +| sl, array.values.len) else array.values.len;
                         const sliced = array.values[start..end_idx];
 
                         if (sliced.len == 0) {
@@ -1397,142 +1423,102 @@ pub const Expansion = struct {
         // These must be checked first because patterns like ${VAR%,} could be confused
         // with case conversion operators (${VAR,} lowercases first char).
 
-        // ${VAR##pattern} - remove longest prefix match (greedy)
-        if (std.mem.indexOf(u8, content, "##")) |sep_pos| {
-            if (sep_pos > 0 and sep_pos < content.len - 2) {
-                const var_name_pp = content[0..sep_pos];
-                const raw_pp_pattern = content[sep_pos + 2 ..];
+        // Parse the parameter name first, then dispatch strictly on the operator
+        // immediately following it so characters inside a default/word operand
+        // (e.g. `${FOO:-a#b}`, `${FOO:-100%}`, `${FOO:-hello,}`) are never
+        // misread as prefix/suffix/case operators.
+        const pname_len = parameterNameLen(content);
+        if (pname_len > 0 and pname_len < content.len) {
+            const var_name = content[0..pname_len];
+            const op_rest = content[pname_len..];
+
+            if (std.mem.startsWith(u8, op_rest, "##")) {
+                // ${VAR##pattern} - remove longest prefix match (greedy)
+                const raw_pp_pattern = op_rest[2..];
                 const expanded_pp = self.expandVarRefs(raw_pp_pattern) catch null;
                 defer if (expanded_pp) |ep| self.allocator.free(ep);
                 const pp_pattern = expanded_pp orelse raw_pp_pattern;
 
-                if (self.getVariableValue(var_name_pp)) |value| {
+                if (self.getVariableValue(var_name)) |value| {
                     const result = try self.removePrefix(value, pp_pattern, true);
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // ${VAR#pattern} - remove shortest prefix match
-        // But NOT ${VAR/#pat/rep} which is prefix substitution (# after /)
-        if (std.mem.indexOf(u8, content, "#")) |sep_pos| {
-            if (sep_pos > 0 and sep_pos < content.len - 1 and std.mem.indexOfScalar(u8, content[0..sep_pos], '/') == null) {
-                const var_name_pp = content[0..sep_pos];
-                const raw_pp_pattern = content[sep_pos + 1 ..];
+            } else if (op_rest[0] == '#') {
+                // ${VAR#pattern} - remove shortest prefix match
+                const raw_pp_pattern = op_rest[1..];
                 const expanded_pp = self.expandVarRefs(raw_pp_pattern) catch null;
                 defer if (expanded_pp) |ep| self.allocator.free(ep);
                 const pp_pattern = expanded_pp orelse raw_pp_pattern;
 
-                if (self.getVariableValue(var_name_pp)) |value| {
+                if (self.getVariableValue(var_name)) |value| {
                     const result = try self.removePrefix(value, pp_pattern, false);
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // ${VAR%%pattern} - remove longest suffix match (greedy)
-        if (std.mem.indexOf(u8, content, "%%")) |sep_pos| {
-            if (sep_pos > 0 and sep_pos < content.len - 2 and std.mem.indexOfScalar(u8, content[0..sep_pos], '/') == null) {
-                const var_name_pp = content[0..sep_pos];
-                const raw_pp_pattern = content[sep_pos + 2 ..];
+            } else if (std.mem.startsWith(u8, op_rest, "%%")) {
+                // ${VAR%%pattern} - remove longest suffix match (greedy)
+                const raw_pp_pattern = op_rest[2..];
                 const expanded_pp = self.expandVarRefs(raw_pp_pattern) catch null;
                 defer if (expanded_pp) |ep| self.allocator.free(ep);
                 const pp_pattern = expanded_pp orelse raw_pp_pattern;
 
-                if (self.getVariableValue(var_name_pp)) |value| {
+                if (self.getVariableValue(var_name)) |value| {
                     const result = try self.removeSuffix(value, pp_pattern, true);
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // ${VAR%pattern} - remove shortest suffix match
-        // But NOT ${VAR/%pat/rep} which is suffix substitution (% after /)
-        if (std.mem.indexOf(u8, content, "%")) |sep_pos| {
-            if (sep_pos > 0 and sep_pos < content.len - 1 and std.mem.indexOfScalar(u8, content[0..sep_pos], '/') == null) {
-                const var_name_pp = content[0..sep_pos];
-                const raw_pp_pattern = content[sep_pos + 1 ..];
+            } else if (op_rest[0] == '%') {
+                // ${VAR%pattern} - remove shortest suffix match
+                const raw_pp_pattern = op_rest[1..];
                 const expanded_pp = self.expandVarRefs(raw_pp_pattern) catch null;
                 defer if (expanded_pp) |ep| self.allocator.free(ep);
                 const pp_pattern = expanded_pp orelse raw_pp_pattern;
 
-                if (self.getVariableValue(var_name_pp)) |value| {
+                if (self.getVariableValue(var_name)) |value| {
                     const result = try self.removeSuffix(value, pp_pattern, false);
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // Check for case conversion: ${VAR^^} (uppercase all), ${VAR,,} (lowercase all),
-        // ${VAR^} (uppercase first), ${VAR,} (lowercase first)
-        if (std.mem.indexOf(u8, content, "^^")) |sep_pos| {
-            if (sep_pos > 0) {
-                const var_name_cc = content[0..sep_pos];
-                if (self.getVariableValue(var_name_cc)) |value| {
+            } else if (std.mem.startsWith(u8, op_rest, "^^")) {
+                // ${VAR^^} - uppercase all
+                if (self.getVariableValue(var_name)) |value| {
                     const result = try self.allocator.alloc(u8, value.len);
-                    for (value, 0..) |c, ci| {
-                        result[ci] = std.ascii.toUpper(c);
-                    }
+                    for (value, 0..) |c, ci| result[ci] = std.ascii.toUpper(c);
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-        if (std.mem.indexOf(u8, content, ",,")) |sep_pos| {
-            if (sep_pos > 0) {
-                const var_name_cc = content[0..sep_pos];
-                if (self.getVariableValue(var_name_cc)) |value| {
-                    const result = try self.allocator.alloc(u8, value.len);
-                    for (value, 0..) |c, ci| {
-                        result[ci] = std.ascii.toLower(c);
-                    }
-                    return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
-                }
-                return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-        // ${VAR^} - uppercase first character only
-        if (content.len > 1 and content[content.len - 1] == '^') {
-            const var_name_cc = content[0 .. content.len - 1];
-            // Make sure it's not ^^ (already handled above)
-            if (var_name_cc.len > 0 and var_name_cc[var_name_cc.len - 1] != '^') {
-                if (self.getVariableValue(var_name_cc)) |value| {
+            } else if (op_rest[0] == '^') {
+                // ${VAR^} - uppercase first character only
+                if (self.getVariableValue(var_name)) |value| {
                     if (value.len > 0) {
                         const result = try self.allocator.dupe(u8, value);
                         result[0] = std.ascii.toUpper(value[0]);
                         return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                     }
-                    return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-        // ${VAR,} - lowercase first character only
-        if (content.len > 1 and content[content.len - 1] == ',') {
-            const var_name_cc = content[0 .. content.len - 1];
-            // Make sure it's not ,, (already handled above)
-            if (var_name_cc.len > 0 and var_name_cc[var_name_cc.len - 1] != ',') {
-                if (self.getVariableValue(var_name_cc)) |value| {
+            } else if (std.mem.startsWith(u8, op_rest, ",,")) {
+                // ${VAR,,} - lowercase all
+                if (self.getVariableValue(var_name)) |value| {
+                    const result = try self.allocator.alloc(u8, value.len);
+                    for (value, 0..) |c, ci| result[ci] = std.ascii.toLower(c);
+                    return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+                }
+                return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
+            } else if (op_rest[0] == ',') {
+                // ${VAR,} - lowercase first character only
+                if (self.getVariableValue(var_name)) |value| {
                     if (value.len > 0) {
                         const result = try self.allocator.dupe(u8, value);
                         result[0] = std.ascii.toLower(value[0]);
                         return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                     }
-                    return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // ${VAR~~} - toggle case of all characters
-        if (std.mem.indexOf(u8, content, "~~")) |sep_pos| {
-            if (sep_pos > 0) {
-                const var_name_cc = content[0..sep_pos];
-                if (self.getVariableValue(var_name_cc)) |value| {
+            } else if (std.mem.startsWith(u8, op_rest, "~~")) {
+                // ${VAR~~} - toggle case of all characters
+                if (self.getVariableValue(var_name)) |value| {
                     const result = try self.allocator.alloc(u8, value.len);
                     for (value, 0..) |c, ci| {
                         result[ci] = if (std.ascii.isUpper(c)) std.ascii.toLower(c) else std.ascii.toUpper(c);
@@ -1540,57 +1526,27 @@ pub const Expansion = struct {
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-        // ${VAR~} - toggle case of first character only
-        if (content.len > 1 and content[content.len - 1] == '~') {
-            const var_name_cc = content[0 .. content.len - 1];
-            // Make sure it's not ~~ (already handled above)
-            if (var_name_cc.len > 0 and var_name_cc[var_name_cc.len - 1] != '~') {
-                if (self.getVariableValue(var_name_cc)) |value| {
+            } else if (op_rest[0] == '~') {
+                // ${VAR~} - toggle case of first character only
+                if (self.getVariableValue(var_name)) |value| {
                     if (value.len > 0) {
                         const result = try self.allocator.dupe(u8, value);
                         result[0] = if (std.ascii.isUpper(value[0])) std.ascii.toLower(value[0]) else std.ascii.toUpper(value[0]);
                         return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                     }
-                    return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // Check for replacement: ${VAR/pattern/replacement} or ${VAR//pattern/replacement}
-        // Also handles ${VAR/#pattern/rep} (prefix) and ${VAR/%pattern/rep} (suffix)
-        // But NOT when :- := :? :+ appear before the / (those are default/assign operators with / in value)
-        if (std.mem.indexOf(u8, content, "/")) |slash_pos| {
-            const before_slash = content[0..slash_pos];
-            const has_default_op = std.mem.indexOf(u8, before_slash, ":-") != null or
-                std.mem.indexOf(u8, before_slash, ":=") != null or
-                std.mem.indexOf(u8, before_slash, ":?") != null or
-                std.mem.indexOf(u8, before_slash, ":+") != null or
-                // Also check non-colon variants: ${VAR-/path}, ${VAR=/path}, ${VAR?/path}, ${VAR+/path}
-                std.mem.indexOfScalar(u8, before_slash, '-') != null or
-                std.mem.indexOfScalar(u8, before_slash, '=') != null or
-                std.mem.indexOfScalar(u8, before_slash, '?') != null or
-                std.mem.indexOfScalar(u8, before_slash, '+') != null;
-            if (slash_pos > 0 and !has_default_op) {
-                const var_name = content[0..slash_pos];
-                const rest = content[slash_pos..];
-
-                // Check if it's // (replace all), /# (prefix), /% (suffix), or / (replace first)
-                const replace_all = rest.len > 1 and rest[1] == '/';
-                const anchor_prefix = rest.len > 1 and rest[1] == '#';
-                const anchor_suffix = rest.len > 1 and rest[1] == '%';
+            } else if (op_rest[0] == '/') {
+                // ${VAR/pat/repl}, ${VAR//pat/repl}, ${VAR/#pat/repl}, ${VAR/%pat/repl}
+                const replace_all = op_rest.len > 1 and op_rest[1] == '/';
+                const anchor_prefix = op_rest.len > 1 and op_rest[1] == '#';
+                const anchor_suffix = op_rest.len > 1 and op_rest[1] == '%';
                 const pattern_start: usize = if (replace_all or anchor_prefix or anchor_suffix) 2 else 1;
 
-                // Find the second slash for the replacement
-                if (std.mem.indexOf(u8, rest[pattern_start..], "/")) |second_slash| {
-                    const raw_pattern = rest[pattern_start .. pattern_start + second_slash];
-                    const raw_replacement = rest[pattern_start + second_slash + 1 ..];
+                if (std.mem.indexOf(u8, op_rest[pattern_start..], "/")) |second_slash| {
+                    const raw_pattern = op_rest[pattern_start .. pattern_start + second_slash];
+                    const raw_replacement = op_rest[pattern_start + second_slash + 1 ..];
 
-                    // Both halves are subject to expansion, so ${PATH//"$dir"/}
-                    // removes the directory the variable names rather than
-                    // looking for the literal characters `$dir`.
                     const expanded_pattern = self.expandVarRefs(raw_pattern) catch null;
                     defer if (expanded_pattern) |ep| self.allocator.free(ep);
                     const pattern = expanded_pattern orelse raw_pattern;
@@ -1600,7 +1556,6 @@ pub const Expansion = struct {
 
                     if (self.getVariableValue(var_name)) |value| {
                         if (anchor_prefix) {
-                            // ${VAR/#pattern/replacement} - replace at start
                             if (std.mem.startsWith(u8, value, pattern)) {
                                 const result = try self.allocator.alloc(u8, replacement.len + value.len - pattern.len);
                                 @memcpy(result[0..replacement.len], replacement);
@@ -1610,7 +1565,6 @@ pub const Expansion = struct {
                             const result = try self.allocator.dupe(u8, value);
                             return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                         } else if (anchor_suffix) {
-                            // ${VAR/%pattern/replacement} - replace at end
                             if (std.mem.endsWith(u8, value, pattern)) {
                                 const result = try self.allocator.alloc(u8, value.len - pattern.len + replacement.len);
                                 @memcpy(result[0 .. value.len - pattern.len], value[0 .. value.len - pattern.len]);
@@ -1625,8 +1579,10 @@ pub const Expansion = struct {
                         }
                     }
                 } else {
-                    // No second slash - replacement is empty string (deletion)
-                    const pattern = rest[pattern_start..];
+                    const raw_pattern = op_rest[pattern_start..];
+                    const expanded_pattern = self.expandVarRefs(raw_pattern) catch null;
+                    defer if (expanded_pattern) |ep| self.allocator.free(ep);
+                    const pattern = expanded_pattern orelse raw_pattern;
 
                     if (self.getVariableValue(var_name)) |value| {
                         const result = try self.replaceInString(value, pattern, "", replace_all);
@@ -1634,131 +1590,71 @@ pub const Expansion = struct {
                     }
                 }
                 return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-            }
-        }
-
-        // Check for default value syntax: ${VAR:-default}
-        if (std.mem.indexOf(u8, content, ":-")) |sep_pos| {
-            const var_name = content[0..sep_pos];
-            const default_value = content[sep_pos + 2 ..];
-
-            if (try self.positionalScalar(var_name)) |joined| {
-                return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
-            }
-            if (self.getVariableValue(var_name)) |value| {
-                if (value.len > 0) {
-                    const result = try self.allocator.dupe(u8, value);
-                    return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+            } else if (std.mem.startsWith(u8, op_rest, ":-")) {
+                const default_value = op_rest[2..];
+                if (try self.positionalScalar(var_name)) |joined| {
+                    return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
                 }
-            }
-
-            // Use default value - expand it first (supports nested ${...})
-            const result = self.expandNested(default_value);
-            return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
-        }
-
-        // Check for assign default syntax: ${VAR:=default}
-        if (std.mem.indexOf(u8, content, ":=")) |sep_pos| {
-            const var_name = content[0..sep_pos];
-            const default_value = content[sep_pos + 2 ..];
-
-            // bash will not assign to `$@`, but with parameters set it never gets
-            // that far: the existing value is the answer.
-            if (try self.positionalScalar(var_name)) |joined| {
-                return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
-            }
-            if (self.getVariableValue(var_name)) |value| {
-                if (value.len > 0) {
-                    const result = try self.allocator.dupe(u8, value);
-                    return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+                if (self.getVariableValue(var_name)) |value| {
+                    if (value.len > 0) {
+                        const result = try self.allocator.dupe(u8, value);
+                        return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+                    }
                 }
-            }
-
-            // Assign and use default value - expand first
-            const expanded = self.expandNested(default_value);
-            const name_copy = try self.allocator.dupe(u8, var_name);
-            errdefer self.allocator.free(name_copy);
-            const value_copy = try self.allocator.dupe(u8, expanded);
-            errdefer self.allocator.free(value_copy);
-            self.environment.put(name_copy, value_copy) catch {
-                // Free on put failure to avoid leaking both allocations.
-                self.allocator.free(name_copy);
-                self.allocator.free(value_copy);
-            };
-            return ExpansionResult{ .value = expanded, .consumed = end + 1, .owned = true };
-        }
-
-        // Check for error if unset syntax: ${VAR:?message}
-        if (std.mem.indexOf(u8, content, ":?")) |sep_pos| {
-            const var_name = content[0..sep_pos];
-            const error_msg = content[sep_pos + 2 ..];
-
-            // Parameters present means `$@` is set, so there is nothing to report.
-            if (try self.positionalScalar(var_name)) |joined| {
-                return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
-            }
-            if (self.getVariableValue(var_name)) |value| {
-                if (value.len > 0) {
-                    const result = try self.allocator.dupe(u8, value);
-                    return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
-                }
-            }
-
-            // Print error message and return empty (shell should exit)
-            var buf: [512]u8 = undefined;
-            const msg = if (error_msg.len > 0)
-                std.fmt.bufPrint(&buf, "den: {s}: {s}\n", .{ var_name, error_msg }) catch "den: parameter null or not set\n"
-            else
-                std.fmt.bufPrint(&buf, "den: {s}: parameter null or not set\n", .{var_name}) catch "den: parameter null or not set\n";
-            const IO = @import("../utils/io.zig").IO;
-            IO.eprint("{s}", .{msg}) catch {};
-            return error.ParameterNullOrNotSet;
-        }
-
-        // Check for use alternative value syntax: ${VAR:+value}
-        if (std.mem.indexOf(u8, content, ":+")) |sep_pos| {
-            const var_name = content[0..sep_pos];
-            const alt_value = content[sep_pos + 2 ..];
-
-            if (self.positionalIsSet(var_name)) {
-                const result = self.expandNested(alt_value);
+                const result = try self.expandNested(default_value);
                 return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
-            }
-            if (self.getVariableValue(var_name)) |value| {
-                if (value.len > 0) {
-                    // Variable is set and non-empty, use alternative value
-                    const result = self.expandNested(alt_value);
+            } else if (std.mem.startsWith(u8, op_rest, ":=")) {
+                const default_value = op_rest[2..];
+                if (try self.positionalScalar(var_name)) |joined| {
+                    return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
+                }
+                if (self.getVariableValue(var_name)) |value| {
+                    if (value.len > 0) {
+                        const result = try self.allocator.dupe(u8, value);
+                        return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+                    }
+                }
+                const expanded = try self.expandNested(default_value);
+                errdefer self.allocator.free(expanded);
+                self.assignEnvVar(var_name, expanded) catch {};
+                return ExpansionResult{ .value = expanded, .consumed = end + 1, .owned = true };
+            } else if (std.mem.startsWith(u8, op_rest, ":?")) {
+                const error_msg = op_rest[2..];
+                if (try self.positionalScalar(var_name)) |joined| {
+                    return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
+                }
+                if (self.getVariableValue(var_name)) |value| {
+                    if (value.len > 0) {
+                        const result = try self.allocator.dupe(u8, value);
+                        return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+                    }
+                }
+                var buf: [512]u8 = undefined;
+                const msg = if (error_msg.len > 0)
+                    std.fmt.bufPrint(&buf, "den: {s}: {s}\n", .{ var_name, error_msg }) catch "den: parameter null or not set\n"
+                else
+                    std.fmt.bufPrint(&buf, "den: {s}: parameter null or not set\n", .{var_name}) catch "den: parameter null or not set\n";
+                const IO = @import("../utils/io.zig").IO;
+                IO.eprint("{s}", .{msg}) catch {};
+                return error.ParameterNullOrNotSet;
+            } else if (std.mem.startsWith(u8, op_rest, ":+")) {
+                const alt_value = op_rest[2..];
+                if (self.positionalIsSet(var_name)) {
+                    const result = try self.expandNested(alt_value);
                     return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                 }
-            }
-
-            // Variable is unset or empty, return empty string
-            return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
-        }
-
-        // Non-colon parameter operators: ${VAR-word} ${VAR=word} ${VAR?msg}
-        // ${VAR+word}. Unlike the colon forms above, these act only when VAR is
-        // truly *unset* (an empty value counts as set). A variable name never
-        // contains -, +, ?, or =, so the first such character is the operator.
-        // (The colon forms :- := :? :+ already returned above.)
-        {
-            var op_pos: ?usize = null;
-            for (content, 0..) |c, i| {
-                if (i == 0) continue;
-                if (c == '-' or c == '+' or c == '?' or c == '=') {
-                    op_pos = i;
-                    break;
+                if (self.getVariableValue(var_name)) |value| {
+                    if (value.len > 0) {
+                        const result = try self.expandNested(alt_value);
+                        return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
+                    }
                 }
-            }
-            if (op_pos) |sep_pos| {
-                const var_name = content[0..sep_pos];
-                const word = content[sep_pos + 1 ..];
+                return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
+            } else if (op_rest[0] == '-' or op_rest[0] == '=' or op_rest[0] == '?' or op_rest[0] == '+') {
+                const word = op_rest[1..];
                 const existing = self.getVariableValue(var_name);
-                switch (content[sep_pos]) {
+                switch (op_rest[0]) {
                     '-' => {
-                        // `${@-word}` / `${*-word}`: the parameters, joined, when
-                        // there are any. The quoted form is intercepted earlier so
-                        // it can yield one field each; this is the scalar path.
                         if (try self.positionalScalar(var_name)) |joined| {
                             return ExpansionResult{ .value = joined, .consumed = end + 1, .owned = true };
                         }
@@ -1766,8 +1662,7 @@ pub const Expansion = struct {
                             const result = try self.allocator.dupe(u8, value);
                             return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                         }
-                        // Default value — expand it (supports nested ${...}).
-                        const result = self.expandNested(word);
+                        const result = try self.expandNested(word);
                         return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                     },
                     '=' => {
@@ -1775,14 +1670,9 @@ pub const Expansion = struct {
                             const result = try self.allocator.dupe(u8, value);
                             return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                         }
-                        // Assign the (expanded) default to VAR, then use it.
-                        const expanded = self.expandNested(word);
-                        const name_copy = try self.allocator.dupe(u8, var_name);
-                        const value_copy = try self.allocator.dupe(u8, expanded);
-                        self.environment.put(name_copy, value_copy) catch {
-                            self.allocator.free(name_copy);
-                            self.allocator.free(value_copy);
-                        };
+                        const expanded = try self.expandNested(word);
+                        errdefer self.allocator.free(expanded);
+                        self.assignEnvVar(var_name, expanded) catch {};
                         return ExpansionResult{ .value = expanded, .consumed = end + 1, .owned = true };
                     },
                     '?' => {
@@ -1800,10 +1690,8 @@ pub const Expansion = struct {
                         return error.ParameterNullOrNotSet;
                     },
                     '+' => {
-                        // Use word only if VAR is set (even if empty). `@` and `*`
-                        // count as set whenever there is a parameter.
                         if (existing != null or self.positionalIsSet(var_name)) {
-                            const result = self.expandNested(word);
+                            const result = try self.expandNested(word);
                             return ExpansionResult{ .value = result, .consumed = end + 1, .owned = true };
                         }
                         return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
@@ -2188,23 +2076,42 @@ pub const Expansion = struct {
         var result = std.ArrayList(u8).empty;
         errdefer result.deinit(self.allocator);
 
+        // O(N) literal fast-path when pattern contains no glob metacharacters
+        const has_glob = std.mem.indexOfAny(u8, pattern, "*?[") != null;
+        if (!has_glob) {
+            var pos: usize = 0;
+            while (pos < value.len) {
+                if (std.mem.indexOfPos(u8, value, pos, pattern)) |found| {
+                    try result.appendSlice(self.allocator, value[pos..found]);
+                    try result.appendSlice(self.allocator, replacement);
+                    pos = found + pattern.len;
+                    if (!replace_all) {
+                        try result.appendSlice(self.allocator, value[pos..]);
+                        break;
+                    }
+                } else {
+                    try result.appendSlice(self.allocator, value[pos..]);
+                    break;
+                }
+            }
+            return try result.toOwnedSlice(self.allocator);
+        }
+
         var i: usize = 0;
         var replaced = false;
 
         while (i < value.len) {
-            // Check if pattern matches at current position
+            // Check if pattern matches at current position (longest match per POSIX)
             var match_len: usize = 0;
             if (self.findPatternMatch(value[i..], pattern)) |len| {
                 match_len = len;
             }
 
             if (match_len > 0 and (replace_all or !replaced)) {
-                // Pattern matches - add replacement instead
                 try result.appendSlice(self.allocator, replacement);
                 i += match_len;
                 replaced = true;
             } else {
-                // No match - copy character
                 try result.append(self.allocator, value[i]);
                 i += 1;
             }
@@ -2213,12 +2120,12 @@ pub const Expansion = struct {
         return try result.toOwnedSlice(self.allocator);
     }
 
-    /// Find pattern match at start of string, return length of match or null
+    /// Find longest pattern match at start of string (POSIX greedy semantics),
+    /// returning length of match or null.
     fn findPatternMatch(self: *Expansion, str: []const u8, pattern: []const u8) ?usize {
         _ = self;
-        // Try matching pattern at different lengths
-        var len: usize = 1;
-        while (len <= str.len) : (len += 1) {
+        var len: usize = str.len;
+        while (len >= 1) : (len -= 1) {
             if (matchPattern(pattern, str[0..len])) {
                 return len;
             }
@@ -2637,9 +2544,9 @@ pub const Expansion = struct {
         const raw_expr = input[3 .. end - 1];
 
         // Pre-expand ${...} parameter expansions within the arithmetic expression
-        // Uses direct environment lookups to avoid recursive error set issues
-        var arith_buf: [4096]u8 = undefined;
-        var arith_len: usize = 0;
+        // using dynamic buffers (no 4 KB truncation).
+        var arith_buf: std.ArrayList(u8) = .empty;
+        defer arith_buf.deinit(self.allocator);
         var arith_expanded = false;
         if (std.mem.indexOf(u8, raw_expr, "${") != null) {
             var ri: usize = 0;
@@ -2684,34 +2591,25 @@ pub const Expansion = struct {
                         }
 
                         if (replacement) |repl| {
-                            if (arith_len + repl.len <= arith_buf.len) {
-                                @memcpy(arith_buf[arith_len..][0..repl.len], repl);
-                                arith_len += repl.len;
-                            }
+                            try arith_buf.appendSlice(self.allocator, repl);
                             arith_expanded = true;
                         }
                         ri = bi + 1;
                     } else {
-                        if (arith_len < arith_buf.len) {
-                            arith_buf[arith_len] = raw_expr[ri];
-                            arith_len += 1;
-                        }
+                        try arith_buf.append(self.allocator, raw_expr[ri]);
                         ri += 1;
                     }
                 } else {
-                    if (arith_len < arith_buf.len) {
-                        arith_buf[arith_len] = raw_expr[ri];
-                        arith_len += 1;
-                    }
+                    try arith_buf.append(self.allocator, raw_expr[ri]);
                     ri += 1;
                 }
             }
         }
-        var expr_after_vars: []const u8 = if (arith_expanded) arith_buf[0..arith_len] else raw_expr;
+        const expr_after_vars: []const u8 = if (arith_expanded) arith_buf.items else raw_expr;
 
         // Pre-expand $(...) command substitutions (but NOT $((...)) arithmetic)
-        var cmd_buf: [4096]u8 = undefined;
-        var cmd_len: usize = 0;
+        var cmd_buf: std.ArrayList(u8) = .empty;
+        defer cmd_buf.deinit(self.allocator);
         var cmd_expanded = false;
         if (std.mem.indexOf(u8, expr_after_vars, "$(") != null) {
             var ci: usize = 0;
@@ -2719,7 +2617,6 @@ pub const Expansion = struct {
                 if (ci + 1 < expr_after_vars.len and expr_after_vars[ci] == '$' and expr_after_vars[ci + 1] == '(') {
                     // Check if it's $(( — skip nested arithmetic (handled by Arithmetic evaluator)
                     if (ci + 2 < expr_after_vars.len and expr_after_vars[ci + 2] == '(') {
-                        // It's $(( — copy as-is, find matching ))
                         var ad: u32 = 2;
                         var ai: usize = ci + 3;
                         while (ai < expr_after_vars.len and ad > 0) {
@@ -2727,14 +2624,9 @@ pub const Expansion = struct {
                             if (expr_after_vars[ai] == ')') ad -= 1;
                             ai += 1;
                         }
-                        const chunk = expr_after_vars[ci..ai];
-                        if (cmd_len + chunk.len <= cmd_buf.len) {
-                            @memcpy(cmd_buf[cmd_len..][0..chunk.len], chunk);
-                            cmd_len += chunk.len;
-                        }
+                        try cmd_buf.appendSlice(self.allocator, expr_after_vars[ci..ai]);
                         ci = ai;
                     } else {
-                        // It's $(...) — find matching ) respecting nesting
                         var pd: u32 = 1;
                         var pi: usize = ci + 2;
                         while (pi < expr_after_vars.len and pd > 0) {
@@ -2747,36 +2639,23 @@ pub const Expansion = struct {
                             const output = self.executeCommandForSubstitution(cmd_str) catch "";
                             defer if (output.len > 0) self.allocator.free(output);
 
-                            // Trim trailing newlines
                             var trimmed = output.len;
                             while (trimmed > 0 and output[trimmed - 1] == '\n') trimmed -= 1;
-                            const trimmed_output = output[0..trimmed];
-
-                            if (cmd_len + trimmed_output.len <= cmd_buf.len) {
-                                @memcpy(cmd_buf[cmd_len..][0..trimmed_output.len], trimmed_output);
-                                cmd_len += trimmed_output.len;
-                            }
+                            try cmd_buf.appendSlice(self.allocator, output[0..trimmed]);
                             cmd_expanded = true;
                             ci = pi + 1;
                         } else {
-                            // Unmatched — copy as-is
-                            if (cmd_len < cmd_buf.len) {
-                                cmd_buf[cmd_len] = expr_after_vars[ci];
-                                cmd_len += 1;
-                            }
+                            try cmd_buf.append(self.allocator, expr_after_vars[ci]);
                             ci += 1;
                         }
                     }
                 } else {
-                    if (cmd_len < cmd_buf.len) {
-                        cmd_buf[cmd_len] = expr_after_vars[ci];
-                        cmd_len += 1;
-                    }
+                    try cmd_buf.append(self.allocator, expr_after_vars[ci]);
                     ci += 1;
                 }
             }
         }
-        const expr: []const u8 = if (cmd_expanded) cmd_buf[0..cmd_len] else expr_after_vars;
+        const expr: []const u8 = if (cmd_expanded) cmd_buf.items else expr_after_vars;
 
         // Evaluate arithmetic expression with variable support
         var arith = Arithmetic.initWithVariables(self.allocator, self.environment);
@@ -2803,8 +2682,8 @@ pub const Expansion = struct {
 
         // Skip $"
         var pos: usize = 2;
-        var result_buf: [16384]u8 = undefined;
-        var result_len: usize = 0;
+        var result_buf: std.ArrayList(u8) = .empty;
+        errdefer result_buf.deinit(self.allocator);
 
         while (pos < input.len) {
             const c = input[pos];
@@ -2816,20 +2695,15 @@ pub const Expansion = struct {
             }
 
             if (c == '\\' and pos + 1 < input.len) {
-                // Escape sequence
                 const next = input[pos + 1];
                 if (next == '{' or next == '}' or next == '"' or next == '\\') {
-                    if (result_len < result_buf.len) {
-                        result_buf[result_len] = next;
-                        result_len += 1;
-                    }
+                    try result_buf.append(self.allocator, next);
                     pos += 2;
                     continue;
                 }
             }
 
             if (c == '{') {
-                // Find matching }
                 var depth: usize = 1;
                 var expr_end = pos + 1;
                 while (expr_end < input.len and depth > 0) {
@@ -2843,19 +2717,12 @@ pub const Expansion = struct {
 
                 if (depth == 0) {
                     const expr = input[pos + 1 .. expr_end];
-                    // Expand the expression using expandVariable for $ expressions
                     if (expr.len > 0 and expr[0] == '$') {
                         const var_result = try self.expandVariable(expr);
                         defer if (var_result.owned) self.allocator.free(@constCast(var_result.value));
-
-                        const copy_len = @min(var_result.value.len, result_buf.len - result_len);
-                        @memcpy(result_buf[result_len .. result_len + copy_len], var_result.value[0..copy_len]);
-                        result_len += copy_len;
+                        try result_buf.appendSlice(self.allocator, var_result.value);
                     } else {
-                        // Copy expression as literal text
-                        const copy_len = @min(expr.len, result_buf.len - result_len);
-                        @memcpy(result_buf[result_len .. result_len + copy_len], expr[0..copy_len]);
-                        result_len += copy_len;
+                        try result_buf.appendSlice(self.allocator, expr);
                     }
 
                     pos = expr_end + 1; // skip past }
@@ -2864,27 +2731,19 @@ pub const Expansion = struct {
             }
 
             if (c == '$') {
-                // Expand $var or $(cmd) inline
                 const var_result = try self.expandVariable(input[pos..]);
                 defer if (var_result.owned) self.allocator.free(@constCast(var_result.value));
-
-                const copy_len = @min(var_result.value.len, result_buf.len - result_len);
-                @memcpy(result_buf[result_len .. result_len + copy_len], var_result.value[0..copy_len]);
-                result_len += copy_len;
+                try result_buf.appendSlice(self.allocator, var_result.value);
 
                 pos += var_result.consumed;
                 continue;
             }
 
-            // Regular character
-            if (result_len < result_buf.len) {
-                result_buf[result_len] = c;
-                result_len += 1;
-            }
+            try result_buf.append(self.allocator, c);
             pos += 1;
         }
 
-        const value = try self.allocator.dupe(u8, result_buf[0..result_len]);
+        const value = try result_buf.toOwnedSlice(self.allocator);
         return ExpansionResult{ .value = value, .consumed = pos, .owned = true };
     }
 
@@ -3099,8 +2958,24 @@ pub const Expansion = struct {
         // Format the /dev/fd/N path
         const fd_path = std.fmt.allocPrint(self.allocator, "/dev/fd/{d}", .{parent_fd}) catch {
             _ = std.c.close(parent_fd);
+            var st: c_int = 0;
+            _ = std.c.waitpid(fork_result, &st, 0);
             return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
         };
+
+        // Register (parent_fd, fork_result) on Shell so the parent FD is closed
+        // and the child is reaped as soon as the owning command completes.
+        if (self.shell) |shell_opaque| {
+            const Shell = @import("../shell.zig").Shell;
+            const shell: *Shell = @ptrCast(@alignCast(shell_opaque));
+            shell.registerProcessSub(.{ .fd = parent_fd, .pid = fork_result }) catch {
+                self.allocator.free(fd_path);
+                _ = std.c.close(parent_fd);
+                var st: c_int = 0;
+                _ = std.c.waitpid(fork_result, &st, 0);
+                return ExpansionResult{ .value = "", .consumed = end + 1, .owned = false };
+            };
+        }
 
         return ExpansionResult{ .value = fd_path, .consumed = end + 1, .owned = true };
     }
@@ -3261,15 +3136,17 @@ pub const WordSplitter = struct {
         defer self.allocator.free(raw_words);
 
         var result = try self.allocator.alloc([]const u8, raw_words.len);
+        var filled: usize = 0;
         errdefer {
-            for (result) |word| {
-                if (word.len > 0) self.allocator.free(word);
+            for (result[0..filled]) |word| {
+                self.allocator.free(word);
             }
             self.allocator.free(result);
         }
 
         for (raw_words, 0..) |word, idx| {
             result[idx] = try removeQuotes(self.allocator, word);
+            filled = idx + 1;
         }
 
         return result;
