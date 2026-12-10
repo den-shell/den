@@ -59,18 +59,18 @@ run_test() {
         echo ""
         if eval "$cmd"; then
             echo -e "${GREEN}PASSED${NC}"
-            ((TESTS_PASSED++))
+            TESTS_PASSED=$((TESTS_PASSED + 1))
         else
             echo -e "${RED}FAILED${NC}"
-            ((TESTS_FAILED++))
+            TESTS_FAILED=$((TESTS_FAILED + 1))
         fi
     else
         if eval "$cmd" > /dev/null 2>&1; then
             echo -e "${GREEN}PASSED${NC}"
-            ((TESTS_PASSED++))
+            TESTS_PASSED=$((TESTS_PASSED + 1))
         else
             echo -e "${RED}FAILED${NC}"
-            ((TESTS_FAILED++))
+            TESTS_FAILED=$((TESTS_FAILED + 1))
         fi
     fi
 }
@@ -80,21 +80,14 @@ echo "--- Build Verification ---"
 run_test "Debug build" "zig build"
 run_test "Release build" "zig build -Doptimize=ReleaseFast"
 
-# 2. Unit tests
+# 2. Full Zig test suite (unit, module, parser, builtins, scripting, integration)
 echo ""
-echo "--- Unit Tests ---"
-run_test "Unit tests" "zig build test"
-
-# 3. Module tests
-echo ""
-echo "--- Module Tests ---"
-
-# Test individual modules
-for module in parser executor types utils; do
-    if [ -f "src/$module/mod.zig" ]; then
-        run_test "$module module" "zig test src/$module/mod.zig 2>/dev/null || true"
-    fi
-done
+echo "--- Zig Test Suites ---"
+if [ "$QUICK_MODE" = true ]; then
+    run_test "Unit tests" "zig build test"
+else
+    run_test "All Zig test suites" "zig build test-all"
+fi
 
 # 4. Integration tests (unless quick mode)
 if [ "$QUICK_MODE" = false ]; then
