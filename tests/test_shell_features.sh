@@ -8,6 +8,19 @@
 
 DEN="${DEN:-./zig-out/bin/den}"
 
+# Portable timeout fallback for systems without GNU coreutils `timeout` (e.g. vanilla macOS)
+if ! command -v timeout >/dev/null 2>&1; then
+    if command -v gtimeout >/dev/null 2>&1; then
+        timeout() { gtimeout "$@"; }
+    else
+        timeout() {
+            local secs="$1"
+            shift
+            perl -e 'alarm shift; exec @ARGV' "$secs" "$@"
+        }
+    fi
+fi
+
 # Verify den binary exists
 if [ ! -x "$DEN" ]; then
     echo "Error: den binary not found at '$DEN'"
@@ -1986,7 +1999,7 @@ rm -f /tmp/den_test_source_fn.sh
 # ===========================================================================
 # 264. exec with redirections (no args)
 # ===========================================================================
-check 'exec >file redirect' "hello" "$(timeout 3 $DEN -c 'exec > /tmp/den_test_exec_redir.txt; echo hello; exec > /dev/stdout; cat /tmp/den_test_exec_redir.txt; rm /tmp/den_test_exec_redir.txt' 2>/dev/null)"
+check 'exec >file redirect' "hello" "$(timeout 3 $DEN -c 'exec 3>&1; exec > /tmp/den_test_exec_redir.txt; echo hello; exec 1>&3 3>&-; cat /tmp/den_test_exec_redir.txt; rm /tmp/den_test_exec_redir.txt' 2>/dev/null)"
 
 # ===========================================================================
 # 265. Array assignment key leak fix (functional test)

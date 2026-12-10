@@ -50,20 +50,51 @@ jobs:
       - name: Build
         run: zig build
 
-      - name: Run all tests
+      - name: Run unit tests
         run: zig build test
 
-      - name: Run tokenizer tests
-        run: zig build test-tokenizer
+      - name: Run tokenizer, parser, and expansion tests
+        run: |
+          zig build test-tokenizer
+          zig build test-parser
+          zig build test-expansion
 
-      - name: Run parser tests
-        run: zig build test-parser
+      - name: Run subsystem unit tests (LSP, prompt, modules, terminal, completion, hooks, plugins, concurrency, profiler)
+        run: |
+          zig build test-lsp
+          zig build test-prompt
+          zig build test-modules
+          zig build test-system-modules
+          zig build test-terminal
+          zig build test-history-store
+          zig build test-history-expansion
+          zig build test-context-completion
+          zig build test-completion-unit
+          zig build test-tab-completion
+          zig build test-spawn
+          zig build test-all-hooks
+          zig build test-all-plugins
+          zig build test-concurrency
+          zig build test-profiler
+          zig build test-cli
+          zig build test-utils
 
-      - name: Run expander tests
-        run: zig build test-expansion
+      - name: Run integration tests (builtins, history, compound, scripting, shell options, operators)
+        run: |
+          zig build test-builtins
+          zig build test-history
+          zig build test-compound
+          zig build test-scripting
+          zig build test-shell-options
+          zig build test-operators
+          zig build test-alias
+          zig build test-suffix-alias
 
       - name: Run new-feature subsystem tests (zsh/AI/sessions/wasm)
         run: zig build test-features
+
+      - name: Run shell feature integration script
+        run: ./tests/test_shell_features.sh
 
       - name: Test shell startup
         run: |

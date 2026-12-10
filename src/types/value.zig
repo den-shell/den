@@ -596,7 +596,7 @@ pub const Value = union(enum) {
             return orderFloat(self_num.?, other_num.?);
         }
 
-        return std.math.order(@intFromEnum(self_tag), @intFromEnum(other_tag));
+        return std.math.order(@backingInt(self_tag), @backingInt(other_tag));
     }
 
     /// Create a Value from a Variable (bridge)

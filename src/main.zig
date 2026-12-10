@@ -35,4 +35,8 @@ test {
     _ = @import("parser/compound.zig");
     _ = @import("utils/syntax_highlight.zig");
     _ = @import("utils/typo_correction.zig");
+    _ = @import("upgrade.zig");
+    _ = @import("utils/signals.zig");
+    _ = @import("utils/terminal/escape.zig");
+    _ = @import("types/config.zig");
 }

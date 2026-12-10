@@ -10,7 +10,6 @@ const std = @import("std");
 /// - `*`, `+`, `?` - Quantifiers on literals, `.`, escaped chars, and `[...]` classes
 /// - `\x` - Escaped characters
 /// - `^`, `$` - Start/end anchors (in `matchesRegex`)
-
 const MAX_ATOMS: usize = 256;
 
 const Quantifier = enum { one, star, plus, optional };

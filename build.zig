@@ -66,8 +66,12 @@ pub fn build(b: *std.Build) void {
         .root_module = den_module,
     });
 
-    // Static linking requires not linking libc (or using musl on Linux)
-    if (static_build) {
+    // Static linking requires not linking libc (or using musl on Linux).
+    // Match `release` by defaulting Linux musl targets to static linkage so
+    // `zig build release-target -Dtarget=x86_64-linux-musl` produces a fully
+    // self-contained static binary.
+    const use_static = static_build or (target.result.os.tag == .linux and target.result.abi == .musl);
+    if (use_static) {
         exe.linkage = .static;
         // Only link libc if we're not doing static build, or if target supports it
         if (target.result.os.tag == .linux) {
@@ -218,19 +222,20 @@ pub fn build(b: *std.Build) void {
         .name = "den-test",
         .root_module = test_runner_module,
     });
-    b.installArtifact(test_runner_exe);
+    const install_test_runner = b.addInstallArtifact(test_runner_exe, .{});
 
     const test_runner_cmd = b.addRunArtifact(test_runner_exe);
-    test_runner_cmd.step.dependOn(b.getInstallStep());
+    test_runner_cmd.step.dependOn(&install_den.step);
 
     forwardRunArgs(b, test_runner_cmd);
 
     const test_runner_step = b.step("test-runner", "Run the test runner");
+    test_runner_step.dependOn(&install_test_runner.step);
     test_runner_step.dependOn(&test_runner_cmd.step);
 
     // Run step
     const run_cmd = b.addRunArtifact(exe);
-    run_cmd.step.dependOn(b.getInstallStep());
+    run_cmd.step.dependOn(&install_den.step);
 
     forwardRunArgs(b, run_cmd);
 
@@ -244,6 +249,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     test_module.addImport("compat", compat_module);
+    test_module.addImport("windows_compat", windows_compat_module);
     test_module.addImport("zunic", unicode);
     test_module.addOptions("build_options", build_options);
     const unit_tests = b.addTest(.{
@@ -340,6 +346,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     api_test_module.addImport("compat", compat_module);
+    api_test_module.addImport("windows_compat", windows_compat_module);
     // plugins/api.zig reaches src/shell.zig, which reads its version from
     // build_options -- same reason expansion_test_module needs it below.
     api_test_module.addImport("zunic", unicode);
@@ -422,6 +429,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     prompt_test_module.addImport("compat", compat_module);
+    prompt_test_module.addImport("zunic", unicode);
 
     const prompt_tests = b.addTest(.{
         .root_module = prompt_test_module,
@@ -516,6 +524,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     expansion_test_module.addImport("compat", compat_module);
+    expansion_test_module.addImport("windows_compat", windows_compat_module);
     // src/shell.zig reads the version from build_options.
     expansion_test_module.addImport("zunic", unicode);
     expansion_test_module.addOptions("build_options", build_options);
@@ -693,6 +702,7 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
     terminal_test_module.addImport("zunic", unicode);
+    terminal_test_module.addImport("windows_compat", windows_compat_module);
     terminal_test_module.link_libc = true;
 
     const terminal_tests = b.addTest(.{
@@ -831,6 +841,7 @@ pub fn build(b: *std.Build) void {
         .target = target,
         .optimize = optimize,
     });
+    history_store_test_module.addImport("windows_compat", windows_compat_module);
     history_store_test_module.link_libc = true;
     const history_store_tests = b.addTest(.{
         .root_module = history_store_test_module,
@@ -948,7 +959,6 @@ pub fn build(b: *std.Build) void {
 
     const run_compound_tests = b.addRunArtifact(compound_tests);
     bindDenBinary(run_compound_tests, install_den, den_bin);
-    run_compound_tests.step.dependOn(b.getInstallStep());
     const compound_test_step = b.step("test-compound", "Run compound command integration tests (den -c)");
     compound_test_step.dependOn(&run_compound_tests.step);
 
@@ -1006,8 +1016,23 @@ pub fn build(b: *std.Build) void {
     });
 
     const run_performance_tests = b.addRunArtifact(performance_tests);
+    bindDenBinary(run_performance_tests, install_den, den_bin);
     const performance_test_step = b.step("test-performance", "Run performance benchmark tests");
     performance_test_step.dependOn(&run_performance_tests.step);
+
+    // LSP server, completion, hover, and diagnostics tests
+    const lsp_test_module = b.createModule(.{
+        .root_source_file = b.path("src/test_lsp_root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    lsp_test_module.addImport("windows_compat", windows_compat_module);
+    const lsp_tests = b.addTest(.{
+        .root_module = lsp_test_module,
+    });
+    const run_lsp_tests = b.addRunArtifact(lsp_tests);
+    const lsp_test_step = b.step("test-lsp", "Run LSP server, completion, hover, and diagnostics tests");
+    lsp_test_step.dependOn(&run_lsp_tests.step);
 
     // All tests combined (main test suite)
     const all_tests_step = b.step("test-all", "Run all test suites");
@@ -1053,6 +1078,7 @@ pub fn build(b: *std.Build) void {
     all_tests_step.dependOn(&run_fuzzing_tests.step);
     all_tests_step.dependOn(&run_terminal_tests.step);
     all_tests_step.dependOn(&run_performance_tests.step);
+    all_tests_step.dependOn(&run_lsp_tests.step);
 
     // New-feature subsystems (zsh compat, AI, sessions, WebAssembly)
     const features_test_module = b.createModule(.{
@@ -1093,10 +1119,13 @@ pub fn build(b: *std.Build) void {
         .name = "den-profile",
         .root_module = profiling_cli_module,
     });
-    b.installArtifact(profiling_cli);
+    const install_profiling_cli = b.addInstallArtifact(profiling_cli, .{});
+    const profile_cli_step = b.step("profile-cli", "Build the den-profile CLI tool");
+    profile_cli_step.dependOn(&install_profiling_cli.step);
 
     // Benchmark executables
     const bench_step = b.step("bench", "Build all benchmarks");
+    bench_step.dependOn(&install_profiling_cli.step);
 
     // Profiling module for benchmarks
     const profiling_module = b.createModule(.{
@@ -1118,8 +1147,7 @@ pub fn build(b: *std.Build) void {
         .name = "startup_bench",
         .root_module = startup_bench_module,
     });
-    b.installArtifact(startup_bench);
-    bench_step.dependOn(&startup_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(startup_bench, .{}).step);
 
     // Command execution benchmark
     const command_bench_module = b.createModule(.{
@@ -1133,8 +1161,7 @@ pub fn build(b: *std.Build) void {
         .name = "command_exec_bench",
         .root_module = command_bench_module,
     });
-    b.installArtifact(command_bench);
-    bench_step.dependOn(&command_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(command_bench, .{}).step);
 
     // Completion benchmark
     const completion_bench_module = b.createModule(.{
@@ -1148,8 +1175,7 @@ pub fn build(b: *std.Build) void {
         .name = "completion_bench",
         .root_module = completion_bench_module,
     });
-    b.installArtifact(completion_bench);
-    bench_step.dependOn(&completion_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(completion_bench, .{}).step);
 
     // History benchmark
     const history_bench_module = b.createModule(.{
@@ -1163,8 +1189,7 @@ pub fn build(b: *std.Build) void {
         .name = "history_bench",
         .root_module = history_bench_module,
     });
-    b.installArtifact(history_bench);
-    bench_step.dependOn(&history_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(history_bench, .{}).step);
 
     // Prompt rendering benchmark
     const prompt_bench_module = b.createModule(.{
@@ -1178,8 +1203,7 @@ pub fn build(b: *std.Build) void {
         .name = "prompt_bench",
         .root_module = prompt_bench_module,
     });
-    b.installArtifact(prompt_bench);
-    bench_step.dependOn(&prompt_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(prompt_bench, .{}).step);
 
     // Memory optimization benchmark
     const memory_module = b.createModule(.{
@@ -1200,8 +1224,7 @@ pub fn build(b: *std.Build) void {
         .name = "memory_bench",
         .root_module = memory_bench_module,
     });
-    b.installArtifact(memory_bench);
-    bench_step.dependOn(&memory_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(memory_bench, .{}).step);
 
     // CPU optimization benchmark
     const cpu_opt_module = b.createModule(.{
@@ -1229,8 +1252,7 @@ pub fn build(b: *std.Build) void {
         .name = "cpu_bench",
         .root_module = cpu_bench_module,
     });
-    b.installArtifact(cpu_bench);
-    bench_step.dependOn(&cpu_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(cpu_bench, .{}).step);
 
     // Concurrency benchmark
     const concurrency_module = b.createModule(.{
@@ -1261,8 +1283,7 @@ pub fn build(b: *std.Build) void {
         .name = "concurrency_bench",
         .root_module = concurrency_bench_module,
     });
-    b.installArtifact(concurrency_bench);
-    bench_step.dependOn(&concurrency_bench.step);
+    bench_step.dependOn(&b.addInstallArtifact(concurrency_bench, .{}).step);
 
     // Profiler tests
     const profiler_test_module = b.createModule(.{
@@ -1352,6 +1373,7 @@ pub fn build(b: *std.Build) void {
     const utils_module = b.createModule(.{
         .root_source_file = b.path("src/utils.zig"),
         .target = target,
+        .optimize = optimize,
     });
     utils_module.addImport("compat", compat_module);
 
@@ -1367,7 +1389,6 @@ pub fn build(b: *std.Build) void {
         .name = "logging_example",
         .root_module = logging_example_module,
     });
-    b.installArtifact(logging_example);
 
     const run_logging_example = b.addRunArtifact(logging_example);
     const logging_example_step = b.step("example-logging", "Run logging example");
@@ -1385,7 +1406,6 @@ pub fn build(b: *std.Build) void {
         .name = "ansi_example",
         .root_module = ansi_example_module,
     });
-    b.installArtifact(ansi_example);
 
     const run_ansi_example = b.addRunArtifact(ansi_example);
     const ansi_example_step = b.step("example-ansi", "Run ANSI/Terminal example");

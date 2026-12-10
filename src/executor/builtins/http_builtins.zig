@@ -185,7 +185,7 @@ pub fn httpCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32
 
         // Follow redirects only for bodiless GET/HEAD requests, validating target scheme
         if (response.head.location) |loc| {
-            const status_code = @intFromEnum(response.head.status);
+            const status_code = @backingInt(response.head.status);
             if (status_code >= 300 and status_code < 400 and body == null and redirects < max_redirects) {
                 const next_url = resolveRedirectUrl(allocator, current_uri, loc) catch {
                     try IO.eprint("http: invalid redirect location '{s}'\n", .{loc});
@@ -212,7 +212,7 @@ pub fn httpCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32
         };
         try IO.print("{s} {d} {s}\n", .{
             version_str,
-            @intFromEnum(response.head.status),
+            @backingInt(response.head.status),
             response.head.reason,
         });
         var hdr_iter = response.head.iterateHeaders();
@@ -259,7 +259,7 @@ pub fn httpCmd(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32
             }
         }
 
-        const code = @intFromEnum(response.head.status);
+        const code = @backingInt(response.head.status);
         return if (code >= 400) 1 else 0;
     }
 }
