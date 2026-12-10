@@ -26,22 +26,41 @@ def fib [n] {
 
 # Greatest common divisor
 def gcd [a, b] {
-    if [ "$b" -eq 0 ]; then
-        echo $a
+    let x = "$a"
+    let y = "$b"
+    if [ "$x" -lt 0 ]; then
+        x=$(expr 0 - $x)
+    fi
+    if [ "$y" -lt 0 ]; then
+        y=$(expr 0 - $y)
+    fi
+    if [ "$y" -eq 0 ]; then
+        echo $x
     else
-        gcd $b $(expr $a % $b)
+        gcd $y $(expr $x % $y)
     fi
 }
 
 # Least common multiple
 def lcm [a, b] {
     let g = $(gcd $a $b)
-    expr $a \* $b / $g
+    if [ "$g" -eq 0 ]; then
+        echo 0
+        return 0
+    fi
+    let prod = $(expr $a \* $b)
+    if [ "$prod" -lt 0 ]; then
+        prod=$(expr 0 - $prod)
+    fi
+    expr $prod / $g
 }
 
-# Power function
+# Power function (non-negative integer exponents)
 def pow [base, exp] {
-    if [ "$exp" -eq 0 ]; then
+    if [ "$exp" -lt 0 ]; then
+        echo "pow: negative exponent not supported for integer arithmetic" >&2
+        return 1
+    elif [ "$exp" -eq 0 ]; then
         echo 1
     else
         let prev = $(pow $base $(expr $exp - 1))

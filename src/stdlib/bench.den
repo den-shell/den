@@ -1,11 +1,29 @@
 # Den Standard Library: Benchmarking utilities
 # Usage: use std/bench
 
+# Return monotonic/wall timestamp in nanoseconds, handling BSD `date` (macOS)
+# where `date +%s%N` prints a literal trailing `N` instead of failing.
+def _bench_now_ns [] {
+    let raw = $(date +%s%N 2>/dev/null)
+    case "$raw" in
+        ''|*[!0-9]*)
+            python3 -c 'import time; print(time.monotonic_ns())' 2>/dev/null || echo "$(date +%s)000000000"
+            ;;
+        *)
+            echo "$raw"
+            ;;
+    esac
+}
+
 # Benchmark a command with N iterations
 def benchmark [cmd, rounds] {
     let n = "${rounds:-10}"
+    if [ "$n" -le 0 ]; then
+        echo "benchmark: rounds must be a positive integer" >&2
+        return 1
+    fi
     let total = 0
-    let min = 999999
+    let min = -1
     let max = 0
 
     echo "Benchmarking: $cmd"
@@ -14,13 +32,13 @@ def benchmark [cmd, rounds] {
 
     let i = 0
     while [ $i -lt $n ]; do
-        let start = $(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
+        let start = $(_bench_now_ns)
         eval "$cmd" > /dev/null 2>&1
-        let end = $(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
+        let end = $(_bench_now_ns)
         let elapsed = $(expr $end - $start)
         let total = $(expr $total + $elapsed)
 
-        if [ $elapsed -lt $min ]; then
+        if [ $min -lt 0 ] || [ $elapsed -lt $min ]; then
             min=$elapsed
         fi
         if [ $elapsed -gt $max ]; then
@@ -53,10 +71,10 @@ def compare [cmd1, cmd2, rounds] {
 
 # Measure single command with detailed output
 def measure [cmd] {
-    let start = $(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
+    let start = $(_bench_now_ns)
     eval "$cmd"
     let status = $?
-    let end = $(date +%s%N 2>/dev/null || python3 -c 'import time; print(int(time.time()*1e9))')
+    let end = $(_bench_now_ns)
     let elapsed_ns = $(expr $end - $start)
     let elapsed_ms = $(expr $elapsed_ns / 1000000)
     echo "Time: ${elapsed_ms}ms (exit: $status)" >&2

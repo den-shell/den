@@ -43,6 +43,7 @@ pub fn splitQualifier(word: []const u8) SplitPattern {
                     const pattern = word[0..i];
                     const qualifier = word[i + 1 .. word.len - 1];
                     if (qualifier.len == 0) return .{ .pattern = word, .qualifier = null };
+                    if (std.mem.indexOfAny(u8, pattern, "*?[") == null) return .{ .pattern = word, .qualifier = null };
                     if (!looksLikeQualifier(qualifier)) return .{ .pattern = word, .qualifier = null };
                     return .{ .pattern = pattern, .qualifier = qualifier };
                 }
@@ -200,7 +201,8 @@ fn shortHost(host: []const u8) []const u8 {
 fn lastComponent(path: []const u8) []const u8 {
     if (path.len == 0) return path;
     var end = path.len;
-    if (path[end - 1] == '/' and end > 1) end -= 1;
+    while (end > 1 and path[end - 1] == '/') end -= 1;
+    if (end == 1 and path[0] == '/') return "/";
     const slash = std.mem.lastIndexOfScalar(u8, path[0..end], '/') orelse return path[0..end];
     return path[slash + 1 .. end];
 }
@@ -208,9 +210,11 @@ fn lastComponent(path: []const u8) []const u8 {
 fn appendTildeDir(allocator: std.mem.Allocator, out: *std.ArrayList(u8), ctx: *const PromptContext) !void {
     if (ctx.home_dir) |home| {
         if (home.len > 0 and std.mem.startsWith(u8, ctx.current_dir, home)) {
-            try out.append(allocator, '~');
-            try out.appendSlice(allocator, ctx.current_dir[home.len..]);
-            return;
+            if (ctx.current_dir.len == home.len or ctx.current_dir[home.len] == '/' or home[home.len - 1] == '/') {
+                try out.append(allocator, '~');
+                try out.appendSlice(allocator, ctx.current_dir[home.len..]);
+                return;
+            }
         }
     }
     try out.appendSlice(allocator, ctx.current_dir);
