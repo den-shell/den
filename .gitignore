@@ -10,7 +10,7 @@ logs
 node_modules
 temp
 docs/.vitepress/cache
-bin/krusty
+/main
 /.zig-cache
 /zig-out
 /zig-pkg
