@@ -122,7 +122,7 @@ pub const ParallelFileProcessor = struct {
         }
 
         // Parallel processing for many files
-        const chunk_size = @max(1, files.len / self.thread_pool.threads.len);
+        const chunk_size = @max(1, files.len / @max(1, self.thread_pool.workerCount()));
         var start: usize = 0;
 
         while (start < files.len) {
@@ -297,7 +297,7 @@ pub const BatchProcessor = struct {
     }
 
     pub fn processBatch(self: *Self) !void {
-        const chunk_size = @max(1, self.work_queue.items.len / self.thread_pool.threads.len);
+        const chunk_size = @max(1, self.work_queue.items.len / @max(1, self.thread_pool.workerCount()));
         var start: usize = 0;
 
         while (start < self.work_queue.items.len) {

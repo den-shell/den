@@ -7,7 +7,7 @@ const CompletionFn = interface_mod.CompletionFn;
 /// Suggests commands based on history and available commands
 pub const AutoSuggestPlugin = struct {
     allocator: std.mem.Allocator,
-    history: *[1000]?[]const u8,
+    history: []?[]const u8,
     history_count: *usize,
     environment: *std.StringHashMap([]const u8),
     enabled: bool,
@@ -15,7 +15,7 @@ pub const AutoSuggestPlugin = struct {
 
     pub fn init(
         allocator: std.mem.Allocator,
-        history: *[1000]?[]const u8,
+        history: []?[]const u8,
         history_count: *usize,
         environment: *std.StringHashMap([]const u8),
     ) AutoSuggestPlugin {
@@ -41,10 +41,10 @@ pub const AutoSuggestPlugin = struct {
         defer seen.deinit();
 
         // Search history for matching commands (most recent first)
-        var i: usize = self.history_count.*;
+        var i: usize = @min(self.history_count.*, self.history.len);
         while (i > 0 and suggestions_count < self.max_suggestions) {
             i -= 1;
-            if (self.history.*[i]) |cmd| {
+            if (self.history[i]) |cmd| {
                 if (std.mem.startsWith(u8, cmd, input)) {
                     // Avoid duplicates
                     const contains = seen.contains(cmd);

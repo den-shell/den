@@ -346,6 +346,116 @@ pub const History = struct {
         }
     }
 
+    /// Dynamically-sized variant of `load`: allocates only as many slots as
+    /// actually needed (up to `history_max`, or 0 bytes when the history file
+    /// does not exist or has no valid entries) instead of pre-allocating a
+    /// full `history_max` buffer at shell startup.
+    pub fn loadDynamic(
+        allocator: std.mem.Allocator,
+        history: *[]?[]const u8,
+        history_count: *usize,
+        history_max: usize,
+        history_file_path: []const u8,
+    ) !void {
+        const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, history_file_path, .{}) catch |err| {
+            if (err == error.FileNotFound) return;
+            return err;
+        };
+        defer file.close(std.Options.debug_io);
+
+        if (history_count.* >= history_max) return;
+
+        const buffer = try readTail(allocator, file, MAX_READ_SIZE);
+        defer allocator.free(buffer);
+        if (buffer.len == 0) return;
+
+        var seen = std.StringHashMap(void).init(allocator);
+        defer seen.deinit();
+        for (history.*[0..history_count.*]) |maybe_existing| {
+            if (maybe_existing) |existing| {
+                try seen.put(existing, {});
+            }
+        }
+
+        var logical_cmds = std.ArrayList([]u8).empty;
+        defer {
+            for (logical_cmds.items) |cmd| allocator.free(cmd);
+            logical_cmds.deinit(allocator);
+        }
+
+        var current_cmd = std.ArrayList(u8).empty;
+        defer current_cmd.deinit(allocator);
+        var continuing = false;
+
+        var line_iter = std.mem.splitScalar(u8, buffer, '\n');
+        while (line_iter.next()) |raw_line| {
+            const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                raw_line[0 .. raw_line.len - 1]
+            else
+                raw_line;
+
+            if (hasUnescapedTrailingBackslash(line)) {
+                try current_cmd.appendSlice(allocator, line[0 .. line.len - 1]);
+                try current_cmd.append(allocator, '\n');
+                continuing = true;
+            } else if (continuing) {
+                try current_cmd.appendSlice(allocator, line);
+                continuing = false;
+                if (sanitizeEntry(current_cmd.items)) |sanitized| {
+                    try logical_cmds.append(allocator, try allocator.dupe(u8, sanitized));
+                }
+                current_cmd.clearRetainingCapacity();
+            } else {
+                if (sanitizeEntry(line)) |sanitized| {
+                    try logical_cmds.append(allocator, try allocator.dupe(u8, sanitized));
+                }
+            }
+        }
+        if (continuing and current_cmd.items.len > 0) {
+            if (sanitizeEntry(current_cmd.items)) |sanitized| {
+                try logical_cmds.append(allocator, try allocator.dupe(u8, sanitized));
+            }
+        }
+
+        const remaining = history_max - history_count.*;
+        var newest_first = std.array_list.Managed([]const u8).init(allocator);
+        defer newest_first.deinit();
+
+        var r_idx = logical_cmds.items.len;
+        while (r_idx > 0) {
+            r_idx -= 1;
+            if (newest_first.items.len >= remaining) break;
+            const entry = logical_cmds.items[r_idx];
+            if (seen.contains(entry)) continue;
+            try seen.put(entry, {});
+            try newest_first.append(entry);
+        }
+
+        if (newest_first.items.len == 0) return;
+
+        const needed = history_count.* + newest_first.items.len;
+        if (needed > history.*.len) {
+            const target_cap = @min(history_max, @max(needed + 64, @as(usize, 256)));
+            const new_buf = try allocator.alloc(?[]const u8, target_cap);
+            @memset(new_buf, null);
+            if (history_count.* > 0) {
+                @memcpy(new_buf[0..history_count.*], history.*[0..history_count.*]);
+            }
+            if (history.*.len > 0) {
+                allocator.free(history.*);
+            }
+            history.* = new_buf;
+        }
+
+        var idx = newest_first.items.len;
+        while (idx > 0) {
+            idx -= 1;
+            const cmd_copy = try allocator.dupe(u8, newest_first.items[idx]);
+            history.*[history_count.*] = cmd_copy;
+            history_count.* += 1;
+        }
+    }
+
     /// Save the entire history buffer to the history file with 0o600 permissions.
     ///
     /// Written to a sibling temp file and renamed into place: a half-written

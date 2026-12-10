@@ -55,17 +55,19 @@ const WindowsEnvCache = struct {
     }
 };
 
-/// Thread-local cache for Windows environment variables
-threadlocal var windows_env_cache: WindowsEnvCache = .{};
+/// Thread-local cache for Windows environment variables (not emitted on POSIX)
+const WindowsTls = if (builtin.os.tag == .windows) struct {
+    threadlocal var cache: WindowsEnvCache = .{};
+} else struct {};
 
 /// Cross-platform environment variable access (returns pointer to static data - don't free)
 /// On POSIX: returns pointer to static env data
 /// On Windows: uses thread-local storage to cache values (still don't free - managed internally)
 pub fn getEnv(key: []const u8) ?[]const u8 {
-    if (builtin.os.tag == .windows) {
+    if (comptime builtin.os.tag == .windows) {
         // Windows: use thread-local cache to avoid memory leaks
         // The cache manages its own memory and reuses slots
-        return windows_env_cache.get(key);
+        return WindowsTls.cache.get(key);
     }
     // POSIX: use libc getenv (posix.getenv removed in Zig 0.16)
     var buf: [512]u8 = undefined;

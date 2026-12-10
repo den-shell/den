@@ -5,6 +5,10 @@ const Completion = @import("utils/completion.zig").Completion;
 const ShellCompletion = @import("shell_completion.zig").ShellCompletion;
 const env_utils = @import("utils/env.zig");
 const IO = @import("utils/io.zig").IO;
+
+fn eprint(comptime fmt: []const u8, args: anytype) void {
+    IO.eprint(fmt, args) catch {};
+}
 const LspServer = @import("lsp/server.zig").LspServer;
 const function_definition = @import("shell/function_definition.zig");
 const net_session = @import("net/session.zig");
@@ -145,7 +149,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
                 i += 2;
                 continue;
             } else {
-                std.debug.print("Error: --config requires a path argument\n", .{});
+                eprint("Error: --config requires a path argument\n", .{});
                 return error.MissingConfigPath;
             }
         } else if (std.mem.startsWith(u8, arg, "--config=")) {
@@ -420,10 +424,9 @@ fn runLspServer(allocator: std.mem.Allocator) !void {
 
 /// Start interactive shell
 fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
-    var den_shell = if (norc)
-        try shell.Shell.initNoConfig(allocator)
-    else
-        try shell.Shell.initWithConfig(allocator, config_path);
+    const den_shell = try allocator.create(shell.Shell);
+    defer allocator.destroy(den_shell);
+    den_shell.* = try shell.Shell.initWithMode(allocator, config_path, norc, mode);
     defer den_shell.deinit();
     if (restricted) den_shell.option_restricted = true;
 
@@ -437,8 +440,8 @@ fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, n
 /// Execute a single command
 fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
     if (args.len == 0) {
-        std.debug.print("Error: 'exec' requires a command argument\n", .{});
-        std.debug.print("Usage: den exec <command>\n", .{});
+        eprint("Error: 'exec' requires a command argument\n", .{});
+        eprint("Usage: den exec <command>\n", .{});
         return error.MissingCommand;
     }
 
@@ -451,13 +454,10 @@ fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_pa
     }
     const command = cmd_list.items;
 
-    var den_shell = if (norc)
-        try shell.Shell.initNoConfig(allocator)
-    else
-        try shell.Shell.initWithConfig(allocator, config_path);
+    const den_shell = try allocator.create(shell.Shell);
+    defer allocator.destroy(den_shell);
+    den_shell.* = try shell.Shell.initWithMode(allocator, config_path, norc, mode);
     defer den_shell.deinit();
-    den_shell.is_interactive = mode.interactive;
-    den_shell.job_manager.interactive = mode.interactive;
     if (restricted) den_shell.option_restricted = true;
 
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
@@ -467,7 +467,7 @@ fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_pa
     // Execute the command
     den_shell.executeCommand(command) catch |err| {
         den_shell.executeExitTrap();
-        std.debug.print("Error executing command: {}\n", .{err});
+        eprint("Error executing command: {}\n", .{err});
         return err;
     };
     den_shell.executeExitTrap();
@@ -477,8 +477,8 @@ fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_pa
 /// Get completions for input (JSON output)
 fn getCompletions(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len == 0) {
-        std.debug.print("Error: 'complete' requires input argument\n", .{});
-        std.debug.print("Usage: den complete <input>\n", .{});
+        eprint("Error: 'complete' requires input argument\n", .{});
+        eprint("Usage: den complete <input>\n", .{});
         return error.MissingInput;
     }
 
@@ -562,12 +562,12 @@ fn formatShellWrapperScript(allocator: std.mem.Allocator, exe_path: []const u8) 
 /// Generate shell completion script
 fn generateCompletion(allocator: std.mem.Allocator, args: []const []const u8) !void {
     if (args.len == 0) {
-        std.debug.print("Error: 'completion' requires shell type argument\n", .{});
-        std.debug.print("Usage: den completion <bash|zsh|fish>\n", .{});
-        std.debug.print("\nExamples:\n", .{});
-        std.debug.print("  den completion bash > ~/.local/share/bash-completion/completions/den\n", .{});
-        std.debug.print("  den completion zsh > ~/.zsh/completions/_den\n", .{});
-        std.debug.print("  den completion fish > ~/.config/fish/completions/den.fish\n", .{});
+        eprint("Error: 'completion' requires shell type argument\n", .{});
+        eprint("Usage: den completion <bash|zsh|fish>\n", .{});
+        eprint("\nExamples:\n", .{});
+        eprint("  den completion bash > ~/.local/share/bash-completion/completions/den\n", .{});
+        eprint("  den completion zsh > ~/.zsh/completions/_den\n", .{});
+        eprint("  den completion fish > ~/.config/fish/completions/den.fish\n", .{});
         return error.MissingShellType;
     }
 
@@ -578,8 +578,8 @@ fn generateCompletion(allocator: std.mem.Allocator, args: []const []const u8) !v
         !std.mem.eql(u8, shell_type, "zsh") and
         !std.mem.eql(u8, shell_type, "fish"))
     {
-        std.debug.print("Error: Unsupported shell type '{s}'\n", .{shell_type});
-        std.debug.print("Supported shells: bash, zsh, fish\n", .{});
+        eprint("Error: Unsupported shell type '{s}'\n", .{shell_type});
+        eprint("Supported shells: bash, zsh, fish\n", .{});
         return error.UnsupportedShell;
     }
 
@@ -591,7 +591,7 @@ fn generateCompletion(allocator: std.mem.Allocator, args: []const []const u8) !v
 
 /// Create development shim
 fn devSetup(allocator: std.mem.Allocator) !void {
-    std.debug.print("Creating development shim...\n", .{});
+    eprint("Creating development shim...\n", .{});
 
     // Get current executable path
     var exe_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -600,7 +600,7 @@ fn devSetup(allocator: std.mem.Allocator) !void {
 
     // Create shim in ~/.local/bin/den
     const home = env_utils.getEnv("HOME") orelse {
-        std.debug.print("Error: HOME environment variable not set\n", .{});
+        eprint("Error: HOME environment variable not set\n", .{});
         return error.NoHomeDir;
     };
 
@@ -628,15 +628,15 @@ fn devSetup(allocator: std.mem.Allocator) !void {
         try shim_file.setPermissions(std.Options.debug_io, std.Io.File.Permissions.fromMode(0o755));
     }
 
-    std.debug.print("Development shim created at: {s}\n", .{shim_path});
-    std.debug.print("Make sure ~/.local/bin is in your PATH\n", .{});
+    eprint("Development shim created at: {s}\n", .{shim_path});
+    eprint("Make sure ~/.local/bin is in your PATH\n", .{});
 }
 
 /// Install wrapper script
 fn setup(allocator: std.mem.Allocator) !void {
     // Using std.debug.print instead
 
-    std.debug.print("Installing Den shell wrapper...\n", .{});
+    eprint("Installing Den shell wrapper...\n", .{});
 
     // Get current executable path
     var exe_path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -644,7 +644,7 @@ fn setup(allocator: std.mem.Allocator) !void {
     const exe_path = exe_path_buf[0..exe_path_len];
 
     const home = env_utils.getEnv("HOME") orelse {
-        std.debug.print("Error: HOME environment variable not set\n", .{});
+        eprint("Error: HOME environment variable not set\n", .{});
         return error.NoHomeDir;
     };
 
@@ -670,20 +670,20 @@ fn setup(allocator: std.mem.Allocator) !void {
         try wrapper_file.setPermissions(std.Options.debug_io, std.Io.File.Permissions.fromMode(0o755));
     }
 
-    std.debug.print("Wrapper installed at: {s}\n", .{wrapper_path});
-    std.debug.print("\nTo use Den shell:\n", .{});
-    std.debug.print("  1. Make sure ~/.local/bin is in your PATH\n", .{});
-    std.debug.print("  2. Run 'den set-shell' to set it as your default shell\n", .{});
+    eprint("Wrapper installed at: {s}\n", .{wrapper_path});
+    eprint("\nTo use Den shell:\n", .{});
+    eprint("  1. Make sure ~/.local/bin is in your PATH\n", .{});
+    eprint("  2. Run 'den set-shell' to set it as your default shell\n", .{});
 }
 
 /// Set Den as default shell
 fn setShell(_: std.mem.Allocator) !void {
     // Using std.debug.print instead
 
-    std.debug.print("Setting Den as default shell...\n", .{});
+    eprint("Setting Den as default shell...\n", .{});
 
     const home = env_utils.getEnv("HOME") orelse {
-        std.debug.print("Error: HOME environment variable not set\n", .{});
+        eprint("Error: HOME environment variable not set\n", .{});
         return error.NoHomeDir;
     };
 
@@ -692,24 +692,24 @@ fn setShell(_: std.mem.Allocator) !void {
 
     // Check if den wrapper exists
     std.Io.Dir.cwd().access(std.Options.debug_io, den_path, .{}) catch {
-        std.debug.print("Error: Den wrapper not found. Run 'den setup' first.\n", .{});
+        eprint("Error: Den wrapper not found. Run 'den setup' first.\n", .{});
         return error.WrapperNotFound;
     };
 
-    std.debug.print("\nTo set Den as your default shell, run:\n", .{});
-    std.debug.print("  chsh -s {s}\n", .{den_path});
-    std.debug.print("\nNote: You may need to add the shell path to /etc/shells first:\n", .{});
-    std.debug.print("  echo '{s}' | sudo tee -a /etc/shells\n", .{den_path});
+    eprint("\nTo set Den as your default shell, run:\n", .{});
+    eprint("  chsh -s {s}\n", .{den_path});
+    eprint("\nNote: You may need to add the shell path to /etc/shells first:\n", .{});
+    eprint("  echo '{s}' | sudo tee -a /etc/shells\n", .{den_path});
 }
 
 /// Uninstall Den wrapper
 fn uninstall(_: std.mem.Allocator) !void {
     // Using std.debug.print instead
 
-    std.debug.print("Uninstalling Den shell wrapper...\n", .{});
+    eprint("Uninstalling Den shell wrapper...\n", .{});
 
     const home = env_utils.getEnv("HOME") orelse {
-        std.debug.print("Error: HOME environment variable not set\n", .{});
+        eprint("Error: HOME environment variable not set\n", .{});
         return error.NoHomeDir;
     };
 
@@ -719,15 +719,15 @@ fn uninstall(_: std.mem.Allocator) !void {
     // Remove wrapper
     std.Io.Dir.cwd().deleteFile(std.Options.debug_io, wrapper_path) catch |err| {
         if (err == error.FileNotFound) {
-            std.debug.print("Wrapper not found (already uninstalled?)\n", .{});
+            eprint("Wrapper not found (already uninstalled?)\n", .{});
             return;
         }
         return err;
     };
 
-    std.debug.print("Wrapper removed from: {s}\n", .{wrapper_path});
-    std.debug.print("\nIf Den was your default shell, remember to change it back:\n", .{});
-    std.debug.print("  chsh -s /bin/bash  # or your preferred shell\n", .{});
+    eprint("Wrapper removed from: {s}\n", .{wrapper_path});
+    eprint("\nIf Den was your default shell, remember to change it back:\n", .{});
+    eprint("  chsh -s /bin/bash  # or your preferred shell\n", .{});
 }
 
 /// Show version (stdout remains exact `Den Shell vX.Y.Z` for scripts and
@@ -801,20 +801,17 @@ fn showHelp() !void {
 /// Run script file
 fn runScript(allocator: std.mem.Allocator, args: []const []const u8, config_path: ?[]const u8, norc: bool, restricted: bool, mode: shell.StartupMode) !u8 {
     if (args.len == 0) {
-        std.debug.print("Error: script file required\n", .{});
+        eprint("Error: script file required\n", .{});
         return error.MissingScriptFile;
     }
 
     const script_path = args[0];
     const script_args = if (args.len > 1) args[1..] else &[_][]const u8{};
 
-    var den_shell = if (norc)
-        try shell.Shell.initNoConfig(allocator)
-    else
-        try shell.Shell.initWithConfig(allocator, config_path);
+    const den_shell = try allocator.create(shell.Shell);
+    defer allocator.destroy(den_shell);
+    den_shell.* = try shell.Shell.initWithMode(allocator, config_path, norc, mode);
     defer den_shell.deinit();
-    den_shell.is_interactive = mode.interactive;
-    den_shell.job_manager.interactive = mode.interactive;
     if (restricted) den_shell.option_restricted = true;
 
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
@@ -833,7 +830,7 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
         if (json_output) {
             try IO.print("{{\"error\":\"missing command string\",\"exit_code\":1}}\n", .{});
         } else {
-            std.debug.print("Error: -c requires a command string\n", .{});
+            eprint("Error: -c requires a command string\n", .{});
         }
         return error.MissingCommandString;
     }
@@ -873,13 +870,10 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
     }
     const command = cmd_list.items;
 
-    var den_shell = if (norc)
-        try shell.Shell.initNoConfig(allocator)
-    else
-        try shell.Shell.initWithConfig(allocator, config_path);
+    const den_shell = try allocator.create(shell.Shell);
+    defer allocator.destroy(den_shell);
+    den_shell.* = try shell.Shell.initWithMode(allocator, config_path, norc, mode);
     defer den_shell.deinit();
-    den_shell.is_interactive = mode.interactive;
-    den_shell.job_manager.interactive = mode.interactive;
     if (restricted) den_shell.option_restricted = true;
 
     if (args.len > 1) try den_shell.setPositionalArguments(args[1], args[2..]);

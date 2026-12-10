@@ -42,7 +42,8 @@ fn getenv(key: [*:0]const u8) ?[]const u8 {
 
 /// Builtin: history - show command history
 pub fn builtinHistory(shell: *Shell, cmd: *types.ParsedCommand) !void {
-    try History.printBuiltin(shell.history[0..shell.history_max], shell.history_count, cmd);
+    shell.ensureHistoryLoaded();
+    try History.printBuiltin(shell.history, shell.history_count, cmd);
 }
 
 // ============================================

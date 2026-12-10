@@ -34,8 +34,11 @@ pub fn getPromptString(self: *Shell) ![]const u8 {
             .transient_enabled = pcfg.transient,
             .transient_format = null,
         };
-        self.prompt_renderer = try PromptRenderer.init(self.allocator, template);
-        self.prompt_renderer.?.zsh_escapes = self.config.zsh.enabled and self.config.zsh.prompt_escapes;
+        const renderer = try self.allocator.create(PromptRenderer);
+        errdefer self.allocator.destroy(renderer);
+        renderer.* = try PromptRenderer.init(self.allocator, template);
+        renderer.zsh_escapes = self.config.zsh.enabled and self.config.zsh.prompt_escapes;
+        self.prompt_renderer = renderer;
     }
 
     // Update prompt context with current information

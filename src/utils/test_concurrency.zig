@@ -29,8 +29,8 @@ test "ThreadPool: auto CPU detection" {
     var pool = try concurrency.ThreadPool.init(std.testing.allocator, 0);
     defer pool.deinit();
 
-    try std.testing.expect(pool.threads.len > 0);
-    try std.testing.expect(pool.threads.len <= 64); // Reasonable upper bound
+    try std.testing.expect(pool.workerCount() > 0);
+    try std.testing.expect(pool.workerCount() <= 64); // Reasonable upper bound
 }
 
 // Test atomic counter operations

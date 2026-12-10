@@ -8,6 +8,7 @@ pub const ThreadPool = struct {
     const Job = *const fn (*anyopaque) void;
 
     allocator: std.mem.Allocator,
+    requested_count: usize,
     threads: []std.Thread,
     spawned_count: usize,
     queue: JobQueue,
@@ -15,15 +16,13 @@ pub const ThreadPool = struct {
     active_jobs: std.atomic.Value(usize),
     started: bool,
 
+    /// Lazily initializes the pool without querying CPU count or allocating
+    /// thread storage until `start()` / first `submit()` is called.
     pub fn init(allocator: std.mem.Allocator, thread_count: usize) !Self {
-        const actual_count = if (thread_count == 0)
-            try std.Thread.getCpuCount()
-        else
-            thread_count;
-
         return Self{
             .allocator = allocator,
-            .threads = try allocator.alloc(std.Thread, actual_count),
+            .requested_count = thread_count,
+            .threads = &.{},
             .spawned_count = 0,
             .queue = JobQueue.init(allocator),
             .shutdown = std.atomic.Value(bool).init(false),
@@ -32,9 +31,23 @@ pub const ThreadPool = struct {
         };
     }
 
+    /// Number of worker threads configured (resolves CPU count lazily if not yet started).
+    pub fn workerCount(self: *const Self) usize {
+        if (self.threads.len > 0) return self.threads.len;
+        if (self.requested_count > 0) return self.requested_count;
+        return std.Thread.getCpuCount() catch 1;
+    }
+
     /// Start the worker threads. Must be called after the pool is in its final memory location.
     pub fn start(self: *Self) !void {
         if (self.started) return;
+        if (self.threads.len == 0) {
+            const actual_count = if (self.requested_count == 0)
+                try std.Thread.getCpuCount()
+            else
+                self.requested_count;
+            self.threads = try self.allocator.alloc(std.Thread, actual_count);
+        }
         while (self.spawned_count < self.threads.len) {
             self.threads[self.spawned_count] = try std.Thread.spawn(.{}, workerThread, .{self});
             self.spawned_count += 1;
@@ -45,15 +58,19 @@ pub const ThreadPool = struct {
     pub fn deinit(self: *Self) void {
         // Signal shutdown and wake all threads (under queue mutex to prevent lost wakeup)
         self.shutdown.store(true, .release);
-        self.queue.notifyAll();
-
-        // Always join every worker that was actually spawned, even if start() failed partway
-        for (self.threads[0..self.spawned_count]) |thread| {
-            thread.join();
+        if (self.spawned_count > 0) {
+            self.queue.notifyAll();
+            // Always join every worker that was actually spawned, even if start() failed partway
+            for (self.threads[0..self.spawned_count]) |thread| {
+                thread.join();
+            }
+            self.spawned_count = 0;
         }
-        self.spawned_count = 0;
 
-        self.allocator.free(self.threads);
+        if (self.threads.len > 0) {
+            self.allocator.free(self.threads);
+            self.threads = &.{};
+        }
         self.queue.deinit();
     }
 
@@ -360,7 +377,8 @@ pub fn parallelForEach(
         return;
     }
 
-    const chunk_size = @max(1, items.len / pool.threads.len);
+    if (!pool.started) try pool.start();
+    const chunk_size = @max(1, items.len / @max(1, pool.threads.len));
     var start: usize = 0;
 
     while (start < items.len) {
@@ -408,7 +426,8 @@ pub fn parallelMap(
         return results;
     }
 
-    const chunk_size = @max(1, items.len / pool.threads.len);
+    if (!pool.started) try pool.start();
+    const chunk_size = @max(1, items.len / @max(1, pool.threads.len));
     var start: usize = 0;
 
     while (start < items.len) {

@@ -267,15 +267,17 @@ pub const BuiltinContext = struct {
 
     // ============ History Operations ============
 
-    /// Get history count
+    /// Get history count (loads history lazily on first access)
     pub fn historyCount(self: *const BuiltinContext) usize {
         const shell_ref = self.shell orelse return 0;
+        shell_ref.ensureHistoryLoaded();
         return shell_ref.history_count;
     }
 
-    /// Get history entry at index
+    /// Get history entry at index (loads history lazily on first access)
     pub fn getHistoryAt(self: *const BuiltinContext, index: usize) ?[]const u8 {
         const shell_ref = self.shell orelse return null;
+        shell_ref.ensureHistoryLoaded();
         if (index >= shell_ref.history_count) return null;
         return shell_ref.history[index];
     }

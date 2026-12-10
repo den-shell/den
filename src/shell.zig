@@ -288,12 +288,14 @@ pub const Shell = struct {
     suffix_aliases: std.StringHashMap([]const u8), // extension -> command (zsh-style suffix aliases)
     last_exit_code: i32,
     job_manager: JobManager,
-    // Dynamically sized history buffer honoring config.history.max_entries
+    // Lazily allocated, geometrically growing history buffer capped at history_max
     history: []?[]const u8,
     history_count: usize,
     history_max: usize,
+    history_loaded: bool = false,
+    history_dirty: bool = false,
     history_file_path: []const u8,
-    structured_history: ?StructuredHistory,
+    structured_history: ?*StructuredHistory,
     history_expander: HistoryExpansion,
     dir_stack: [32]?[]const u8,
     dir_stack_count: usize,
@@ -339,9 +341,9 @@ pub const Shell = struct {
     script_suggester: ?ScriptSuggesterPlugin,
     // Concurrency
     thread_pool: concurrency.ThreadPool,
-    // Interactive mode
+    // Interactive mode (heap-boxed so non-interactive shells pay zero stack/struct cost)
     is_interactive: bool,
-    line_editor: ?LineEditor,
+    line_editor: ?*LineEditor,
     /// Tracked process substitution handles (`<(...)` / `>(...)`) so parent
     /// pipe FDs are closed and forked children are reaped when the owning
     /// command finishes (eliminating FD exhaustion and zombie leaks).
@@ -369,8 +371,8 @@ pub const Shell = struct {
     /// never creates one at all. The editor borrows a pointer to this, so a
     /// `bindkey` typed at the prompt takes effect on the next keystroke.
     keymaps: keymap.KeymapSet,
-    // Prompt rendering
-    prompt_renderer: ?PromptRenderer,
+    // Prompt rendering (heap-boxed on demand)
+    prompt_renderer: ?*PromptRenderer,
     prompt_context: PromptContext,
     // Async git fetcher for non-blocking prompts
     async_git: AsyncGitFetcher,
@@ -443,7 +445,25 @@ pub const Shell = struct {
         return initWithConfigResult(allocator, config_loader.ConfigLoadResult{
             .config = types.DenConfig{},
             .source = .{ .path = null, .source_type = .default },
-        });
+        }, null);
+    }
+
+    /// Initialize shell knowing upfront whether this is a login / interactive
+    /// session (or non-interactive `-c` / script), allowing startup to skip
+    /// interactive-only I/O such as `/etc/paths.d` scans and keybinding setup.
+    pub fn initWithMode(allocator: std.mem.Allocator, config_path: ?[]const u8, norc: bool, mode: StartupMode) !Shell {
+        if (norc) {
+            return initWithConfigResult(allocator, config_loader.ConfigLoadResult{
+                .config = types.DenConfig{},
+                .source = .{ .path = null, .source_type = .default },
+            }, mode);
+        }
+        dropPrivilegesIfElevated();
+        const config_result = config_loader.loadConfigWithPathAndSource(allocator, config_path) catch config_loader.ConfigLoadResult{
+            .config = types.DenConfig{},
+            .source = .{ .path = null, .source_type = .default },
+        };
+        return initWithConfigResult(allocator, config_result, mode);
     }
 
     /// Drop setgid/setuid privileges immediately and fail closed if the OS
@@ -481,11 +501,11 @@ pub const Shell = struct {
             .config = types.DenConfig{},
             .source = .{ .path = null, .source_type = .default },
         };
-        return initWithConfigResult(allocator, config_result);
+        return initWithConfigResult(allocator, config_result, null);
     }
 
     /// Internal: initialize shell with a pre-resolved config result
-    fn initWithConfigResult(allocator: std.mem.Allocator, config_result: config_loader.ConfigLoadResult) !Shell {
+    fn initWithConfigResult(allocator: std.mem.Allocator, config_result: config_loader.ConfigLoadResult, startup_mode: ?StartupMode) !Shell {
         dropPrivilegesIfElevated();
         var owned_config = config_result;
         errdefer owned_config.deinit(allocator);
@@ -508,9 +528,13 @@ pub const Shell = struct {
             env.deinit();
         }
 
-        // Inherit all environment variables from parent process
+        // Inherit all environment variables from parent process (pre-size map to avoid rehashes)
         if (builtin.os.tag != .windows) {
             const c_environ = @extern(*[*:null]?[*:0]u8, .{ .name = "environ" });
+            var env_count: u32 = 0;
+            while (c_environ.*[env_count] != null) : (env_count += 1) {}
+            try env.ensureTotalCapacity(env_count + 16);
+
             var i: usize = 0;
             while (c_environ.*[i]) |entry| : (i += 1) {
                 const entry_str = std.mem.span(@as([*:0]const u8, @ptrCast(entry)));
@@ -539,7 +563,8 @@ pub const Shell = struct {
         };
         defer allocator.free(home);
 
-        if (!env.contains("PATH")) {
+        const had_inherited_path = env.contains("PATH");
+        if (!had_inherited_path) {
             const path_key = try allocator.dupe(u8, "PATH");
             errdefer allocator.free(path_key);
             const path_val = try allocator.dupe(u8, "/usr/bin:/bin");
@@ -602,10 +627,19 @@ pub const Shell = struct {
             }
         }
 
-        // On macOS, build the full system PATH from /etc/paths(.d) so commands
-        // installed by Homebrew, cargo, npm, ~/.local/bin, etc. resolve even when
-        // a GUI terminal launches us with only a minimal PATH. No-op elsewhere.
-        applySystemPaths(allocator, &env) catch {};
+        // On macOS, only read /etc/paths(.d) for login shells or when PATH is
+        // missing/bare (e.g. a GUI terminal launch). Non-login `den -c` / script
+        // invocations already inherit the caller's PATH and skip ~10 syscalls.
+        const is_login = if (startup_mode) |m| m.login else false;
+        const need_sys_paths = if (comptime builtin.os.tag == .macos) blk_sp: {
+            if (is_login or !had_inherited_path) break :blk_sp true;
+            const cur_path = env.get("PATH") orelse break :blk_sp true;
+            break :blk_sp std.mem.eql(u8, cur_path, "/usr/bin:/bin:/usr/sbin:/sbin") or
+                std.mem.eql(u8, cur_path, "/usr/bin:/bin");
+        } else false;
+        if (need_sys_paths) {
+            applySystemPaths(allocator, &env) catch {};
+        }
 
         // Load default environment variables from config
         if (config.environment.enabled) {
@@ -658,9 +692,6 @@ pub const Shell = struct {
         // retain default OS SIGINT/SIGTERM termination behavior.
 
         const effective_history_max = @max(@as(usize, 1), @min(@as(usize, config.history.max_entries), HISTORY_HARD_LIMIT));
-        const history_buf = try allocator.alloc(?[]const u8, effective_history_max);
-        @memset(history_buf, null);
-        errdefer allocator.free(history_buf);
 
         var shell = Shell{
             .allocator = allocator,
@@ -672,9 +703,11 @@ pub const Shell = struct {
             .suffix_aliases = std.StringHashMap([]const u8).init(allocator),
             .last_exit_code = 0,
             .job_manager = JobManager.init(allocator),
-            .history = history_buf,
+            .history = &.{},
             .history_count = 0,
             .history_max = effective_history_max,
+            .history_loaded = false,
+            .history_dirty = false,
             .history_file_path = history_path_owned,
             .structured_history = null,
             .history_expander = HistoryExpansion.init(allocator),
@@ -753,34 +786,43 @@ pub const Shell = struct {
             .autoloads = std.StringHashMap(void).init(allocator),
         };
 
-        // Detect if stdin is a TTY
-        if (comptime builtin.os.tag != .windows) {
+        // Determine interactivity: respect explicit non-interactive mode (-c / script)
+        if (startup_mode) |m| {
+            if (!m.interactive) {
+                shell.is_interactive = false;
+            } else if (comptime builtin.os.tag != .windows) {
+                shell.is_interactive = (std.Io.File{ .handle = std.posix.STDIN_FILENO, .flags = .{ .nonblocking = false } }).isTty(std.Options.debug_io) catch false;
+            }
+            shell.job_manager.interactive = shell.is_interactive;
+        } else if (comptime builtin.os.tag != .windows) {
             shell.is_interactive = (std.Io.File{ .handle = std.posix.STDIN_FILENO, .flags = .{ .nonblocking = false } }).isTty(std.Options.debug_io) catch false;
             shell.job_manager.interactive = shell.is_interactive;
         }
 
-        // Load history from file
-        shell.loadHistory() catch {
-            // Ignore errors loading history (file might not exist yet)
-        };
+        // History is loaded lazily on first use (interactive REPL start, `history`
+        // builtin, `!` expansion, or plugin API) so `den -c` and clean idle
+        // sessions pay zero heap memory and zero history file I/O.
 
         // Load aliases from config
         shell.loadAliasesFromConfig() catch {
             // Ignore errors loading aliases
         };
 
-        // Keybindings from config. This runs before ~/.denrc is sourced, so a
-        // `bindkey` in the rc file overrides a config binding for the same key.
-        shell.loadKeybindingsFromConfig() catch {};
+        // Keybindings from config (only needed when interactive or config specifies custom bindings).
+        if (shell.is_interactive or config.keybindings.custom != null or config.keybindings.mode != .emacs) {
+            shell.loadKeybindingsFromConfig() catch {};
+        }
 
-        // Execute shell_init hooks
-        var init_context = HookContext{
-            .hook_type = .shell_init,
-            .data = null,
-            .user_data = null,
-            .allocator = allocator,
-        };
-        shell.plugin_registry.executeHooks(.shell_init, &init_context) catch {};
+        // Execute shell_init hooks only if any are registered
+        if (shell.plugin_registry.hooks[@backingInt(HookType.shell_init)].items.len > 0) {
+            var init_context = HookContext{
+                .hook_type = .shell_init,
+                .data = null,
+                .user_data = null,
+                .allocator = allocator,
+            };
+            shell.plugin_registry.executeHooks(.shell_init, &init_context) catch {};
+        }
 
         // Set global completion config for tabCompletionFn
         shell_mod.setCompletionConfig(config.completion);
@@ -807,13 +849,15 @@ pub const Shell = struct {
         self.async_git.deinit();
 
         // Clean up prompt renderer
-        if (self.prompt_renderer) |*renderer| {
+        if (self.prompt_renderer) |renderer| {
             renderer.deinit();
+            self.allocator.destroy(renderer);
+            self.prompt_renderer = null;
         }
         self.prompt_context.deinit();
 
         // Clean up line editor
-        if (self.line_editor) |*editor| {
+        if (self.line_editor) |editor| {
             // Free the prompt string we allocated via getPromptString
             if (editor.prompt.len > 0) {
                 self.allocator.free(editor.prompt);
@@ -822,21 +866,25 @@ pub const Shell = struct {
                 self.allocator.free(tp);
             }
             editor.deinit();
+            self.allocator.destroy(editor);
+            self.line_editor = null;
         }
 
-        // Execute shell_exit hooks
-        var exit_context = HookContext{
-            .hook_type = .shell_exit,
-            .data = null,
-            .user_data = null,
-            .allocator = self.allocator,
-        };
-        self.plugin_registry.executeHooks(.shell_exit, &exit_context) catch {};
+        // Execute shell_exit hooks only if any are registered
+        if (self.plugin_registry.hooks[@backingInt(HookType.shell_exit)].items.len > 0) {
+            var exit_context = HookContext{
+                .hook_type = .shell_exit,
+                .data = null,
+                .user_data = null,
+                .allocator = self.allocator,
+            };
+            self.plugin_registry.executeHooks(.shell_exit, &exit_context) catch {};
+        }
 
-        // Save history before cleanup
-        self.saveHistory() catch {
-            // Ignore errors saving history
-        };
+        // Compact history on exit only if this session actually wrote to history
+        if (self.history_dirty) {
+            self.saveHistory() catch {};
+        }
 
         // Clean up builtin plugins
         if (self.script_suggester) |*suggester| {
@@ -937,13 +985,18 @@ pub const Shell = struct {
         // Clean up job manager (kills and frees all background jobs)
         self.job_manager.deinit();
 
-        // Clean up history (only clean up entries that were actually used)
+        // Clean up history (only clean up entries that were actually allocated)
         // Drop completion's borrow of the buffer before the entries are freed.
         shell_mod.clearHistorySource();
-        History.deinit(self.allocator, self.history[0..self.history_max], self.history_file_path);
-        self.allocator.free(self.history);
-        if (self.structured_history) |*sh| {
+        History.deinit(self.allocator, self.history, self.history_file_path);
+        if (self.history.len > 0) {
+            self.allocator.free(self.history);
+            self.history = &.{};
+        }
+        if (self.structured_history) |sh| {
             sh.deinit();
+            self.allocator.destroy(sh);
+            self.structured_history = null;
         }
 
         // Clean up directory stack
@@ -1002,6 +1055,7 @@ pub const Shell = struct {
 
     /// Initialize AutoSuggest plugin
     pub fn initAutoSuggest(self: *Shell) void {
+        self.ensureHistoryLoaded();
         if (self.auto_suggest == null) {
             self.auto_suggest = AutoSuggestPlugin.init(
                 self.allocator,
@@ -1114,6 +1168,7 @@ pub const Shell = struct {
 
     pub fn run(self: *Shell) !void {
         self.running = true;
+        self.ensureHistoryLoaded();
         if (self.is_interactive) {
             signals.installHandlers() catch |err| {
                 IO.eprint("den: warning: failed to install signal handlers: {}\n", .{err}) catch {};
@@ -1195,10 +1250,12 @@ pub const Shell = struct {
             // Read line from stdin
             const line = blk: {
                 if (self.is_interactive) {
-                    // Initialize line editor on first use
+                    // Initialize line editor on first use (heap-boxed)
                     if (self.line_editor == null) {
                         const prompt_str = try self.getPromptString();
-                        var editor = LineEditor.init(self.allocator, prompt_str);
+                        const editor = try self.allocator.create(LineEditor);
+                        errdefer self.allocator.destroy(editor);
+                        editor.* = LineEditor.init(self.allocator, prompt_str);
                         editor.shell_integration = shell_integration;
                         editor.terminal_prompt_anchor = shell_integration and
                             std.mem.eql(u8, getenv("DEN_TERMINAL_PROMPT_ANCHOR") orelse "", "1");
@@ -1222,7 +1279,7 @@ pub const Shell = struct {
                         editor.user_data = @ptrCast(self);
                         // Set transient prompt if enabled in config
                         if (self.config.prompt.transient) {
-                            if (self.prompt_renderer) |*renderer| {
+                            if (self.prompt_renderer) |renderer| {
                                 const transient_str = renderer.renderTransient(&self.prompt_context) catch null;
                                 if (transient_str) |ts| {
                                     editor.setTransientPrompt(ts);
@@ -1246,7 +1303,7 @@ pub const Shell = struct {
                                 self.allocator.free(old_transient);
                                 self.line_editor.?.transient_prompt = null;
                             }
-                            if (self.prompt_renderer) |*renderer| {
+                            if (self.prompt_renderer) |renderer| {
                                 const transient_str = renderer.renderTransient(&self.prompt_context) catch null;
                                 if (transient_str) |ts| {
                                     self.line_editor.?.setTransientPrompt(ts);
@@ -1287,7 +1344,7 @@ pub const Shell = struct {
             };
 
             if (line == null) {
-                if (self.line_editor) |*editor| editor.markCommandEnd(null);
+                if (self.line_editor) |editor| editor.markCommandEnd(null);
                 // EOF (Ctrl+D) - graceful shutdown
                 if (std.c.getenv("DEN_BANNER") != null) try IO.print("\nGoodbye from Den!\n", .{});
                 self.running = false;
@@ -1305,7 +1362,7 @@ pub const Shell = struct {
             const trimmed = std.mem.trim(u8, line.?, &std.ascii.whitespace);
 
             if (trimmed.len == 0) {
-                if (self.line_editor) |*editor| editor.markCommandEnd(null);
+                if (self.line_editor) |editor| editor.markCommandEnd(null);
                 continue;
             }
 
@@ -1313,13 +1370,13 @@ pub const Shell = struct {
             if (self.multiline_mode != .none) {
                 // Continue collecting lines for multiline construct
                 try self.handleMultilineContinuation(trimmed);
-                if (self.line_editor) |*editor| editor.markCommandEnd(null);
+                if (self.line_editor) |editor| editor.markCommandEnd(null);
                 continue;
             }
 
             // Check if this line starts a function definition
             if (try self.checkFunctionDefinitionStart(trimmed)) {
-                if (self.line_editor) |*editor| editor.markCommandEnd(null);
+                if (self.line_editor) |editor| editor.markCommandEnd(null);
                 // handleMultilineStart was called and either:
                 // - Function was defined (single-line) and we continue
                 // - We're now in multiline mode and will continue on next iteration
@@ -1329,7 +1386,7 @@ pub const Shell = struct {
             // Expand history references (!, !!, !N, !-N, !string, ^old^new).
             // Pasted text is literal input and is left alone: a `!` in a
             // pasted command is part of the command, not a history reference.
-            const was_pasted = if (self.line_editor) |*editor| self.is_interactive and editor.pasted else false;
+            const was_pasted = if (self.line_editor) |editor| self.is_interactive and editor.pasted else false;
             const history_source: []const ?[]const u8 = if (was_pasted) &.{} else self.history;
             const maybe_expanded = self.history_expander.expand(trimmed, history_source, if (was_pasted) 0 else self.history_count) catch |err| {
                 IO.eprint("History expansion error: {}\n", .{err}) catch {};
@@ -1353,7 +1410,7 @@ pub const Shell = struct {
 
             // Handle exit command
             if (std.mem.eql(u8, command, "exit")) {
-                if (self.line_editor) |*editor| {
+                if (self.line_editor) |editor| {
                     editor.markCommandStart();
                     editor.markCommandEnd(0);
                 }
@@ -1395,12 +1452,12 @@ pub const Shell = struct {
     }
 
     fn executePromptCommand(self: *Shell, command: []const u8) !void {
-        if (self.line_editor) |*editor| editor.markCommandStart();
+        if (self.line_editor) |editor| editor.markCommandStart();
         self.executeCommand(command) catch |err| {
-            if (self.line_editor) |*editor| editor.markCommandEnd(1);
+            if (self.line_editor) |editor| editor.markCommandEnd(1);
             return err;
         };
-        if (self.line_editor) |*editor| editor.markCommandEnd(self.last_exit_code);
+        if (self.line_editor) |editor| editor.markCommandEnd(self.last_exit_code);
     }
 
     /// Replace the shell's owned $0 and positional parameters.
@@ -1476,7 +1533,7 @@ pub const Shell = struct {
     }
 
     pub fn executeCommand(self: *Shell, input: []const u8) !void {
-        if (self.line_editor) |*editor| editor.reportWorkingDirectory(false);
+        if (self.line_editor) |editor| editor.reportWorkingDirectory(false);
 
         // Preprocess heredocs: convert <<DELIM\ncontent\nDELIM to herestring
         if (std.mem.indexOf(u8, input, "<<") != null and std.mem.indexOfScalar(u8, input, '\n') != null) {
@@ -1488,9 +1545,19 @@ pub const Shell = struct {
 
         // Lists, and-or lists and pipelines that contain compound commands
         // (`cd x && for ...; done`, `for ...; done | sort`, `if ...; fi > f`),
-        // and every list separated by `;` or newlines. Plain commands fall
-        // through to the paths below.
-        if (try compound_exec.tryExecute(self, input)) return;
+        // and every list separated by `;` or newlines. Plain single commands
+        // without compound/list syntax skip the compound parser completely.
+        const maybe_compound = std.mem.indexOfAny(u8, input, ";\n|&({") != null or
+            std.mem.startsWith(u8, input, "if ") or std.mem.startsWith(u8, input, "if\t") or
+            std.mem.startsWith(u8, input, "for ") or std.mem.startsWith(u8, input, "for\t") or
+            std.mem.startsWith(u8, input, "while ") or std.mem.startsWith(u8, input, "while\t") or
+            std.mem.startsWith(u8, input, "until ") or std.mem.startsWith(u8, input, "until\t") or
+            std.mem.startsWith(u8, input, "case ") or std.mem.startsWith(u8, input, "case\t") or
+            std.mem.startsWith(u8, input, "select ") or std.mem.startsWith(u8, input, "select\t") or
+            std.mem.startsWith(u8, input, "!");
+        if (maybe_compound) {
+            if (try compound_exec.tryExecute(self, input)) return;
+        }
 
         // `!` used to be handled here, by stripping it and negating whatever the
         // rest of the line returned. That negated the entire and-or list, so
@@ -3349,23 +3416,60 @@ pub const Shell = struct {
         try shell_mod.expandCommand(self, cmd);
     }
 
+    /// Lazily load history from disk once, allocating only what is needed.
+    pub fn ensureHistoryLoaded(self: *Shell) void {
+        if (self.history_loaded) return;
+        self.history_loaded = true;
+        self.loadHistory() catch {};
+    }
+
+    /// Grow the in-memory history buffer geometrically up to `history_max`,
+    /// keeping `line_editor`, `tabCompletion`, and `auto_suggest` in sync.
+    fn ensureHistoryCapacity(self: *Shell, min_cap: usize) !void {
+        const capped = @min(min_cap, self.history_max);
+        if (capped <= self.history.len) return;
+        var new_cap: usize = if (self.history.len == 0) 64 else self.history.len * 2;
+        while (new_cap < capped) : (new_cap *= 2) {}
+        new_cap = @min(new_cap, self.history_max);
+        const new_buf = try self.allocator.alloc(?[]const u8, new_cap);
+        @memset(new_buf, null);
+        if (self.history_count > 0) {
+            @memcpy(new_buf[0..self.history_count], self.history[0..self.history_count]);
+        }
+        if (self.history.len > 0) {
+            self.allocator.free(self.history);
+        }
+        self.history = new_buf;
+        if (self.line_editor) |editor| {
+            editor.setHistory(self.history, &self.history_count);
+            shell_mod.setHistorySource(self.history, &self.history_count);
+        }
+        if (self.auto_suggest) |*as| {
+            as.history = self.history;
+        }
+    }
+
     /// Add command to history (respects config.history.max_entries)
     fn addToHistory(self: *Shell, command: []const u8) !void {
+        self.ensureHistoryLoaded();
+        try self.ensureHistoryCapacity(self.history_count + 1);
         try History.add(
             self.allocator,
-            self.history[0..self.history_max],
+            self.history,
             &self.history_count,
             self.history_file_path,
             command,
         );
+        self.history_dirty = true;
     }
 
-    /// Load history from file (respects config.history.max_entries)
+    /// Load history from file (respects config.history.max_entries, demand-sized)
     fn loadHistory(self: *Shell) !void {
-        try History.load(
+        try History.loadDynamic(
             self.allocator,
-            self.history[0..self.history_max],
+            &self.history,
             &self.history_count,
+            self.history_max,
             self.history_file_path,
         );
     }

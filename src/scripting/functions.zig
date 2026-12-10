@@ -84,16 +84,18 @@ pub const CallFrame = struct {
 
 /// Function manager - handles function storage and execution
 pub const FunctionManager = struct {
+    pub const max_call_depth: usize = 64;
+
     allocator: std.mem.Allocator,
     functions: std.StringHashMap(Function),
-    call_stack: [64]CallFrame, // Max 64 nested calls
+    call_stack: std.ArrayListUnmanaged(CallFrame), // Lazily allocated, capped at max_call_depth
     call_stack_depth: usize,
 
     pub fn init(allocator: std.mem.Allocator) FunctionManager {
         return .{
             .allocator = allocator,
             .functions = std.StringHashMap(Function).init(allocator),
-            .call_stack = undefined,
+            .call_stack = .empty,
             .call_stack_depth = 0,
         };
     }
@@ -110,10 +112,11 @@ pub const FunctionManager = struct {
         self.functions.deinit();
 
         // Clean up any remaining call frames
-        var i: usize = 0;
-        while (i < self.call_stack_depth) : (i += 1) {
-            self.call_stack[i].deinit();
+        for (self.call_stack.items) |*frame| {
+            frame.deinit();
         }
+        self.call_stack.deinit(self.allocator);
+        self.call_stack_depth = 0;
     }
 
     /// Define a new function
@@ -169,7 +172,7 @@ pub const FunctionManager = struct {
 
     /// Push a new call frame onto the stack
     pub fn pushFrame(self: *FunctionManager, function_name: []const u8, args: []const []const u8) !void {
-        if (self.call_stack_depth >= self.call_stack.len) {
+        if (self.call_stack.items.len >= max_call_depth) {
             return error.CallStackOverflow;
         }
 
@@ -188,22 +191,23 @@ pub const FunctionManager = struct {
             frame.positional_params_count = i + 1;
         }
 
-        self.call_stack[self.call_stack_depth] = frame;
-        self.call_stack_depth += 1;
+        try self.call_stack.append(self.allocator, frame);
+        self.call_stack_depth = self.call_stack.items.len;
     }
 
     /// Pop the current call frame
     pub fn popFrame(self: *FunctionManager) void {
-        if (self.call_stack_depth == 0) return;
+        if (self.call_stack.items.len == 0) return;
 
-        self.call_stack_depth -= 1;
-        self.call_stack[self.call_stack_depth].deinit();
+        var frame = self.call_stack.pop().?;
+        frame.deinit();
+        self.call_stack_depth = self.call_stack.items.len;
     }
 
     /// Get the current call frame
     pub fn currentFrame(self: *FunctionManager) ?*CallFrame {
-        if (self.call_stack_depth == 0) return null;
-        return &self.call_stack[self.call_stack_depth - 1];
+        if (self.call_stack.items.len == 0) return null;
+        return &self.call_stack.items[self.call_stack.items.len - 1];
     }
 
     /// Execute a function

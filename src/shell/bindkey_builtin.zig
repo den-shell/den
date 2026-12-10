@@ -86,7 +86,7 @@ fn selectMode(self: *Shell, vi: bool) void {
     self.keymaps.current = if (vi) .viins else .emacs;
     // Also move a running editor, so `bindkey -v` at the prompt takes effect
     // without waiting for a restart.
-    if (self.line_editor) |*editor| editor.setEditingMode(if (vi) .vi else .emacs);
+    if (self.line_editor) |editor| editor.setEditingMode(if (vi) .vi else .emacs);
 }
 
 pub fn builtinBindkey(self: *Shell, cmd: *types.ParsedCommand) !void {
@@ -387,7 +387,7 @@ pub fn builtinZle(self: *Shell, cmd: *types.ParsedCommand) !void {
         self.last_exit_code = 1;
         return;
     }
-    const editor = if (self.line_editor) |*e| e else {
+    const editor = self.line_editor orelse {
         self.last_exit_code = 1;
         return;
     };

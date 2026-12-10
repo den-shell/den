@@ -292,20 +292,16 @@ pub const PluginAPI = struct {
         const shell = self.shell orelse {
             return try self.allocator.alloc([]const u8, 0);
         };
+        shell.ensureHistoryLoaded();
 
-        var history_buffer: [1000][]const u8 = undefined;
-        var count: usize = 0;
-
+        var list: std.ArrayListUnmanaged([]const u8) = .empty;
+        errdefer list.deinit(self.allocator);
         for (shell.history[0..shell.history_count]) |maybe_entry| {
             if (maybe_entry) |entry| {
-                history_buffer[count] = entry;
-                count += 1;
+                try list.append(self.allocator, entry);
             }
         }
-
-        const result = try self.allocator.alloc([]const u8, count);
-        @memcpy(result, history_buffer[0..count]);
-        return result;
+        return list.toOwnedSlice(self.allocator);
     }
 
     /// Get last exit code
