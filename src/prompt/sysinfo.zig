@@ -97,14 +97,17 @@ pub const SystemInfo = struct {
         return null;
     }
 
-    /// Abbreviate path with home directory (~)
+    /// Abbreviate path with home directory (~), enforcing a '/' component
+    /// boundary so `/home/username` is never corrupted to `~name` when `HOME=/home/user`.
     pub fn abbreviatePath(self: *SystemInfo, path: []const u8) ![]const u8 {
         const home = try self.getHomeDir() orelse return try self.allocator.dupe(u8, path);
         defer self.allocator.free(home);
 
-        if (std.mem.startsWith(u8, path, home)) {
-            const rest = path[home.len..];
-            return try std.fmt.allocPrint(self.allocator, "~{s}", .{rest});
+        if (home.len > 0 and std.mem.startsWith(u8, path, home)) {
+            if (path.len == home.len or path[home.len] == '/' or home[home.len - 1] == '/') {
+                const rest = path[home.len..];
+                return try std.fmt.allocPrint(self.allocator, "~{s}", .{rest});
+            }
         }
 
         return try self.allocator.dupe(u8, path);
@@ -196,6 +199,10 @@ pub const SystemInfo = struct {
             .stdout = .pipe,
             .stderr = .ignore,
         }) catch return error.CommandNotFound;
+        var waited = false;
+        defer if (!waited) {
+            _ = child.wait(std.Options.debug_io) catch {};
+        };
 
         var stdout_read_buf: [1024]u8 = undefined;
         var stdout_reader = child.stdout.?.readerStreaming(std.Options.debug_io, &stdout_read_buf);
@@ -203,6 +210,7 @@ pub const SystemInfo = struct {
         defer self.allocator.free(stdout);
 
         _ = try child.wait(std.Options.debug_io);
+        waited = true;
 
         // Extract version number from output
         const trimmed = std.mem.trim(u8, stdout, &std.ascii.whitespace);
@@ -235,10 +243,6 @@ pub const RuntimeModules = struct {
     }
 };
 
-const FILE = opaque {};
-extern "c" fn popen(command: [*:0]const u8, mode: [*:0]const u8) ?*FILE;
-extern "c" fn pclose(stream: *FILE) c_int;
-
 test "hostname file read treats EOF as successful completion" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -257,41 +261,63 @@ test "hostname file read treats EOF as successful completion" {
 
     try std.testing.expectEqualStrings("ci-runner", hostname);
 }
-extern "c" fn fgetc(stream: *FILE) c_int;
+var cached_battery_percent: ?u8 = null;
+var cached_battery_at: i64 = 0;
 
-/// Read battery percentage on macOS via popen("pmset -g batt")
+fn nowRealtimeSec() i64 {
+    if (comptime @import("builtin").os.tag == .windows) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) == 0) return ts.sec;
+    return 0;
+}
+
+/// Read battery percentage on macOS directly via `/usr/bin/pmset -g batt`
+/// (no `/bin/sh -c` popen) and cache the reading for 30 seconds.
 fn getBatteryDarwin() ?u8 {
-    const pipe = popen("pmset -g batt", "r") orelse return null;
-    defer _ = pclose(pipe);
+    const now = nowRealtimeSec();
+    if (cached_battery_at > 0 and now >= cached_battery_at and (now - cached_battery_at) < 30) {
+        return cached_battery_percent;
+    }
 
+    var child = std.process.spawn(std.Options.debug_io, .{
+        .argv = &[_][]const u8{ "/usr/bin/pmset", "-g", "batt" },
+        .stdout = .pipe,
+        .stderr = .ignore,
+    }) catch return null;
+    defer _ = child.wait(std.Options.debug_io) catch {};
+
+    const stdout = child.stdout orelse return null;
     var buf: [512]u8 = undefined;
     var total: usize = 0;
-
     while (total < buf.len) {
-        const ch = fgetc(pipe);
-        if (ch < 0) break; // EOF
-        buf[total] = @intCast(@as(u32, @bitCast(ch)));
-        total += 1;
+        const n = stdout.readStreaming(std.Options.debug_io, &.{buf[total..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => break,
+        };
+        if (n == 0) break;
+        total += n;
     }
 
     // Parse output like: "InternalBattery-0 (id=...) 42%; charging..."
-    // Look for a number followed by %
     const output = buf[0..total];
+    var result: ?u8 = null;
     var i: usize = 0;
     while (i < output.len) : (i += 1) {
         if (output[i] == '%') {
-            // Walk back to find the number
             const end = i;
             var start = end;
             while (start > 0 and output[start - 1] >= '0' and output[start - 1] <= '9') {
                 start -= 1;
             }
             if (start < end) {
-                return std.fmt.parseInt(u8, output[start..end], 10) catch null;
+                result = std.fmt.parseInt(u8, output[start..end], 10) catch null;
+                break;
             }
         }
     }
-    return null;
+    cached_battery_percent = result;
+    cached_battery_at = now;
+    return result;
 }
 
 /// Read battery percentage on Linux from /sys/class/power_supply/
@@ -306,7 +332,10 @@ fn getBatteryLinux() ?u8 {
     var buf: [8]u8 = undefined;
     var total: usize = 0;
     while (total < buf.len) {
-        const n = file.readStreaming(std.Options.debug_io, &.{buf[total..]}) catch break;
+        const n = file.readStreaming(std.Options.debug_io, &.{buf[total..]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => break,
+        };
         if (n == 0) break;
         total += n;
     }

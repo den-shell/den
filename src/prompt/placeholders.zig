@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const types = @import("types.zig");
 
 const PromptContext = types.PromptContext;
@@ -28,8 +29,12 @@ pub const PlaceholderRegistry = struct {
     }
 
     pub fn register(self: *PlaceholderRegistry, name: []const u8, expander: ExpanderFn) !void {
-        const key = try self.allocator.dupe(u8, name);
-        try self.expanders.put(key, expander);
+        const gop = try self.expanders.getOrPut(name);
+        if (!gop.found_existing) {
+            errdefer _ = self.expanders.remove(name);
+            gop.key_ptr.* = try self.allocator.dupe(u8, name);
+        }
+        gop.value_ptr.* = expander;
     }
 
     pub fn expand(self: *PlaceholderRegistry, name: []const u8, ctx: *const PromptContext) !?[]const u8 {
@@ -218,7 +223,35 @@ fn expandSymbol(ctx: *const PromptContext, allocator: std.mem.Allocator) ![]cons
 fn expandTime(ctx: *const PromptContext, allocator: std.mem.Allocator) ![]const u8 {
     const timestamp = ctx.current_time;
 
-    // Convert to local time (simplified - just show HH:MM:SS)
+    if (comptime builtin.os.tag != .windows) {
+        const Tm = extern struct {
+            tm_sec: c_int,
+            tm_min: c_int,
+            tm_hour: c_int,
+            tm_mday: c_int,
+            tm_mon: c_int,
+            tm_year: c_int,
+            tm_wday: c_int,
+            tm_yday: c_int,
+            tm_isdst: c_int,
+            tm_gmtoff: c_long,
+            tm_zone: ?[*:0]const u8,
+        };
+        const c_localtime_r = struct {
+            extern "c" fn localtime_r(timer: *const std.c.time_t, result: *Tm) ?*Tm;
+        }.localtime_r;
+
+        var t: std.c.time_t = @intCast(timestamp);
+        var tm: Tm = undefined;
+        if (c_localtime_r(&t, &tm) != null) {
+            const h: u32 = @intCast(@max(0, tm.tm_hour));
+            const m: u32 = @intCast(@max(0, tm.tm_min));
+            const s: u32 = @intCast(@max(0, tm.tm_sec));
+            return try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{ h, m, s });
+        }
+    }
+
+    // Fallback (Windows or localtime_r failure): UTC HH:MM:SS
     const seconds_in_day = @mod(timestamp, 86400);
     const hours = @divFloor(seconds_in_day, 3600);
     const minutes = @divFloor(@mod(seconds_in_day, 3600), 60);

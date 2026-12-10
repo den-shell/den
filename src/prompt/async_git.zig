@@ -99,9 +99,11 @@ pub const AsyncGitFetcher = struct {
         }
         self.cache_mutex.unlock();
 
-        // Start background fetch if not already running
-        if (!self.fetch_in_progress.load(.acquire)) {
-            try self.startBackgroundFetch(cwd);
+        // Start background fetch if not already running (atomic swap prevents races)
+        if (!self.fetch_in_progress.swap(true, .acq_rel)) {
+            self.startBackgroundFetch(cwd) catch {
+                self.fetch_in_progress.store(false, .release);
+            };
         }
 
         // Try to wait a bit for the result (with timeout)
@@ -126,7 +128,7 @@ pub const AsyncGitFetcher = struct {
         return GitInfo.init(self.allocator);
     }
 
-    /// Start background fetch for git info
+    /// Start background fetch for git info (caller already set fetch_in_progress=true)
     fn startBackgroundFetch(self: *AsyncGitFetcher, cwd: []const u8) !void {
         // Wait for previous thread if exists
         if (self.fetch_thread) |thread| {
@@ -134,40 +136,41 @@ pub const AsyncGitFetcher = struct {
             self.fetch_thread = null;
         }
 
-        // Clean up old cwd
+        // Clean up old cwd and store new copy before spawning worker
         if (self.fetch_cwd) |old_cwd| {
             self.allocator.free(old_cwd);
+            self.fetch_cwd = null;
         }
 
-        // Store cwd for background thread
-        self.fetch_cwd = try self.allocator.dupe(u8, cwd);
+        const owned_cwd = try self.allocator.dupe(u8, cwd);
+        self.fetch_cwd = owned_cwd;
 
-        // Mark fetch as in progress
-        self.fetch_in_progress.store(true, .release);
-
-        // Spawn background thread
-        self.fetch_thread = try std.Thread.spawn(.{}, backgroundFetchWorker, .{self});
+        // Spawn background thread (passing owned_cwd by value avoids racing on self.fetch_cwd)
+        self.fetch_thread = std.Thread.spawn(.{}, backgroundFetchWorker, .{ self, owned_cwd }) catch |err| {
+            self.allocator.free(owned_cwd);
+            self.fetch_cwd = null;
+            return err;
+        };
     }
 
     /// Background worker function
-    fn backgroundFetchWorker(self: *AsyncGitFetcher) void {
+    fn backgroundFetchWorker(self: *AsyncGitFetcher, cwd: []const u8) void {
         defer self.fetch_in_progress.store(false, .release);
 
-        const cwd = self.fetch_cwd orelse return;
-
-        // Fetch git info
-        var git_info = self.git_module.getInfo(cwd) catch {
-            // Failed to get git info
+        // Fetch git info using a thread-local GitModule (self.allocator is thread-safe)
+        var worker_git = GitModule.init(self.allocator);
+        var git_info = worker_git.getInfo(cwd) catch {
             return;
         };
 
-        // Update cache
+        // Update cache under mutex
         self.cache_mutex.lock();
         defer self.cache_mutex.unlock();
 
         // Clean up old cache
         if (self.cached_info) |*old_cached| {
             old_cached.deinit();
+            self.cached_info = null;
         }
 
         // Store new cache
@@ -187,6 +190,7 @@ pub const AsyncGitFetcher = struct {
     /// Copy GitInfo for returning to caller
     fn copyGitInfo(self: *AsyncGitFetcher, info: *const GitInfo) !GitInfo {
         var copy = GitInfo.init(self.allocator);
+        errdefer copy.deinit();
 
         if (info.branch) |branch| {
             copy.branch = try self.allocator.dupe(u8, branch);

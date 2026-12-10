@@ -103,27 +103,36 @@ pub fn updatePromptContext(self: *Shell) !void {
     // Borrowed from config memory — lives as long as the shell, never freed here.
     self.prompt_context.prompt_symbol = self.config.theme.symbols.prompt;
 
-    // Get git info by reading .git/ files directly (no process spawning)
-    const GitModule = @import("../prompt/git.zig").GitModule;
-    var git_module = GitModule.init(self.allocator);
-    var git_info = try git_module.getInfo(cwd);
-    defer git_info.deinit();
-
+    // Get git info via AsyncGitFetcher (cached + timeout-bounded) when enabled.
     if (self.prompt_context.git_branch) |old_branch| {
         self.allocator.free(old_branch);
+        self.prompt_context.git_branch = null;
     }
-    self.prompt_context.git_branch = if (git_info.branch) |branch|
-        try self.allocator.dupe(u8, branch)
-    else
-        null;
+    if (self.config.prompt.show_git) {
+        var git_info = try self.async_git.getInfo(cwd);
+        defer git_info.deinit();
 
-    self.prompt_context.git_dirty = git_info.is_dirty;
-    self.prompt_context.git_ahead = git_info.ahead;
-    self.prompt_context.git_behind = git_info.behind;
-    self.prompt_context.git_staged = git_info.staged_count;
-    self.prompt_context.git_unstaged = git_info.unstaged_count;
-    self.prompt_context.git_untracked = git_info.untracked_count;
-    self.prompt_context.git_stash = git_info.stash_count;
+        self.prompt_context.git_branch = if (git_info.branch) |branch|
+            try self.allocator.dupe(u8, branch)
+        else
+            null;
+
+        self.prompt_context.git_dirty = git_info.is_dirty;
+        self.prompt_context.git_ahead = git_info.ahead;
+        self.prompt_context.git_behind = git_info.behind;
+        self.prompt_context.git_staged = git_info.staged_count;
+        self.prompt_context.git_unstaged = git_info.unstaged_count;
+        self.prompt_context.git_untracked = git_info.untracked_count;
+        self.prompt_context.git_stash = git_info.stash_count;
+    } else {
+        self.prompt_context.git_dirty = false;
+        self.prompt_context.git_ahead = 0;
+        self.prompt_context.git_behind = 0;
+        self.prompt_context.git_staged = 0;
+        self.prompt_context.git_unstaged = 0;
+        self.prompt_context.git_untracked = 0;
+        self.prompt_context.git_stash = 0;
+    }
 
     // Detect package version from package.json/package.jsonc/pantry.json/pantry.jsonc
     if (self.prompt_context.package_version) |old_ver| {
@@ -190,15 +199,18 @@ pub fn updatePromptContext(self: *Shell) !void {
     }
     self.prompt_context.zig_version = shell_mod.detectZigVersion(self.allocator) catch null;
 
-    // Detect battery level
-    self.prompt_context.battery_percent = sysinfo.getBatteryPercent();
+    // Query battery lazily only when {battery} is configured in the prompt.
+    const wants_battery = std.mem.indexOf(u8, self.config.prompt.format, "{battery}") != null or
+        (if (self.config.prompt.right_prompt) |rp| std.mem.indexOf(u8, rp, "{battery}") != null else false);
+    self.prompt_context.battery_percent = if (wants_battery) sysinfo.getBatteryPercent() else null;
 
-    self.prompt_context.current_time = if (compat.Instant.now()) |instant| blk: {
-        break :blk if (@import("builtin").os.tag == .windows)
-            @as(i64, @intCast(instant.timestamp / 10_000_000))
-        else
-            @as(i64, @intCast(instant.timestamp.sec));
-    } else |_| 0;
+    // Record real wall-clock UNIX epoch time (not monotonic system uptime).
+    self.prompt_context.current_time = if (comptime @import("builtin").os.tag == .windows)
+        std.Io.Clock.real.now(std.Options.debug_io).toSeconds()
+    else blk: {
+        var ts: std.c.timespec = undefined;
+        break :blk if (std.c.clock_gettime(.REALTIME, &ts) == 0) ts.sec else 0;
+    };
 }
 
 /// Check if the current directory has a bun.lock or bun.lockb file

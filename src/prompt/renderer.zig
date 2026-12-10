@@ -1,4 +1,5 @@
 const std = @import("std");
+const zunic = @import("zunic");
 const types = @import("types.zig");
 const placeholders_mod = @import("placeholders.zig");
 const zsh = @import("../compat/zsh.zig");
@@ -81,12 +82,16 @@ pub const PromptRenderer = struct {
         return try self.allocator.dupe(u8, left);
     }
 
-    /// Expand template string with placeholders
+    /// Expand template string with placeholders.
+    /// Zsh `%`-style escapes are expanded ONLY on literal template segments
+    /// (outside `{...}` placeholders) so `%` inside directory or git branch
+    /// names can never inject zsh prompt escapes.
     fn expandTemplate(self: *PromptRenderer, template_str: []const u8, ctx: *const PromptContext) ![]const u8 {
         var result: std.array_list.Managed(u8) = .init(self.allocator);
         defer result.deinit();
 
         var i: usize = 0;
+        var lit_start: usize = 0;
         while (i < template_str.len) {
             if (template_str[i] == '{') {
                 // Find closing brace
@@ -95,9 +100,13 @@ pub const PromptRenderer = struct {
                 while (end < template_str.len and template_str[end] != '}') : (end += 1) {}
 
                 if (end < template_str.len) {
+                    // Flush preceding literal segment (expanding zsh escapes if enabled)
+                    if (i > lit_start) {
+                        try self.appendLiteralSegment(&result, template_str[lit_start..i], ctx);
+                    }
                     const placeholder_name = template_str[start..end];
 
-                    // Expand placeholder
+                    // Expand placeholder verbatim (no zsh %-expansion on runtime values)
                     if (try self.registry.expand(placeholder_name, ctx)) |value| {
                         defer self.allocator.free(value);
                         try result.appendSlice(value);
@@ -106,26 +115,36 @@ pub const PromptRenderer = struct {
                     }
 
                     i = end + 1;
+                    lit_start = i;
                 } else {
-                    // No closing brace, treat as literal
-                    try result.append('{');
+                    // No closing brace, treat as part of literal segment
                     i += 1;
                 }
             } else {
-                try result.append(template_str[i]);
                 i += 1;
             }
         }
 
-        // Optionally expand zsh `%`-style escapes (e.g. %n %m %~ %#). Only run
-        // when enabled and the template actually contains a '%' so ordinary
-        // den `{...}` prompts pay nothing.
-        if (self.zsh_escapes and std.mem.indexOfScalar(u8, template_str, '%') != null) {
-            const expanded = try zsh.expandPromptEscapes(self.allocator, result.items, ctx);
-            return expanded;
+        if (lit_start < template_str.len) {
+            try self.appendLiteralSegment(&result, template_str[lit_start..], ctx);
         }
 
         return try result.toOwnedSlice();
+    }
+
+    fn appendLiteralSegment(
+        self: *PromptRenderer,
+        result: *std.array_list.Managed(u8),
+        segment: []const u8,
+        ctx: *const PromptContext,
+    ) !void {
+        if (self.zsh_escapes and std.mem.indexOfScalar(u8, segment, '%') != null) {
+            const expanded = try zsh.expandPromptEscapes(self.allocator, segment, ctx);
+            defer self.allocator.free(expanded);
+            try result.appendSlice(expanded);
+        } else {
+            try result.appendSlice(segment);
+        }
     }
 
     /// Render left and right prompts with proper spacing
@@ -167,26 +186,51 @@ pub const PromptRenderer = struct {
     }
 };
 
-/// Calculate visible width of string (without ANSI escape codes)
+/// Calculate visible terminal column width of string (skipping CSI and OSC
+/// escape sequences — both BEL and ESC `\` terminators — and measuring UTF-8
+/// graphemes via `zunic` so wide symbols/emoji align right prompts accurately).
 pub fn visibleWidth(text: []const u8) usize {
     var width: usize = 0;
     var i: usize = 0;
 
     while (i < text.len) {
-        if (text[i] == '\x1b' and i + 1 < text.len and text[i + 1] == '[') {
-            // Skip a CSI escape sequence. Prompts use SGR (color) codes which
-            // end in 'm', preceded only by parameter bytes (digits and ';').
-            // Consume those parameter bytes and the terminating 'm'. If the
-            // sequence is truncated or malformed (no 'm' terminator), stop here
-            // rather than swallowing the rest of the string as escape bytes —
-            // otherwise a stray "\x1b[" would zero out the visible width.
-            i += 2;
-            while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';')) : (i += 1) {}
-            if (i < text.len and text[i] == 'm') i += 1; // consume terminator if present
-        } else {
-            // Count visible character
-            width += 1;
+        if (text[i] == '\x1b' and i + 1 < text.len) {
+            if (text[i + 1] == '[') {
+                // CSI SGR sequence: ESC [ <digits/;> m (truncated sequences stop
+                // before non-parameter bytes so stray "\x1b[1abc" still measures "abc").
+                i += 2;
+                while (i < text.len and (std.ascii.isDigit(text[i]) or text[i] == ';')) : (i += 1) {}
+                if (i < text.len and text[i] == 'm') i += 1;
+                continue;
+            } else if (text[i + 1] == ']') {
+                // OSC sequence terminated by BEL (0x07) or ST (ESC \)
+                i += 2;
+                while (i < text.len) {
+                    if (text[i] == 0x07) {
+                        i += 1;
+                        break;
+                    }
+                    if (text[i] == '\x1b' and i + 1 < text.len and text[i + 1] == '\\') {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+
+        // Measure the next visible run up to the next ESC byte using zunic
+        const run_start = i;
+        while (i < text.len and text[i] != '\x1b') : (i += 1) {}
+        if (i == run_start) {
+            // Bare trailing ESC byte
             i += 1;
+            continue;
+        }
+        var clusters = zunic.text(text[run_start..i]).graphemes().measured().iterator();
+        while (clusters.next()) |span| {
+            width += @as(usize, span.columns);
         }
     }
 
