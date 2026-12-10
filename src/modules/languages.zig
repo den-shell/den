@@ -4,32 +4,25 @@ const types = @import("types.zig");
 const ModuleInfo = types.ModuleInfo;
 const LanguageModule = types.LanguageModule;
 
-/// Execute a command and get version string
+/// Execute a command and get version string. Uses std.process.run so stdout
+/// and stderr are drained concurrently without deadlocking on full pipes.
 fn getCommandVersion(allocator: std.mem.Allocator, argv: []const []const u8) !?[]const u8 {
-    var child = std.process.spawn(std.Options.debug_io, .{
+    const result = std.process.run(allocator, std.Options.debug_io, .{
         .argv = argv,
-        .stdout = .pipe,
-        .stderr = .pipe,
+        .stdout_limit = .limited(8192),
+        .stderr_limit = .limited(8192),
     }) catch return null;
+    defer allocator.free(result.stdout);
+    defer allocator.free(result.stderr);
 
-    // Read both stdout and stderr (some commands output to stderr)
-    var stdout_read_buf: [4096]u8 = undefined;
-    var stdout_reader = child.stdout.?.readerStreaming(std.Options.debug_io, &stdout_read_buf);
-    const stdout = stdout_reader.interface.allocRemaining(allocator, .limited(4096)) catch "";
-    defer allocator.free(stdout);
-
-    var stderr_read_buf: [4096]u8 = undefined;
-    var stderr_reader = child.stderr.?.readerStreaming(std.Options.debug_io, &stderr_read_buf);
-    const stderr = stderr_reader.interface.allocRemaining(allocator, .limited(4096)) catch "";
-    defer allocator.free(stderr);
-
-    const status = child.wait(std.Options.debug_io) catch return null;
-
-    // Check if command succeeded
-    if (status != .exited or status.exited != 0) {
-        // Some commands (like java) output version to stderr even on success
-        if (stderr.len > 0) {
-            const trimmed = std.mem.trim(u8, stderr, &std.ascii.whitespace);
+    const ok = switch (result.term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+    if (!ok) {
+        // Some commands (like java) output version to stderr
+        if (result.stderr.len > 0) {
+            const trimmed = std.mem.trim(u8, result.stderr, &std.ascii.whitespace);
             if (trimmed.len > 0) {
                 return try parseVersion(allocator, trimmed);
             }
@@ -38,7 +31,7 @@ fn getCommandVersion(allocator: std.mem.Allocator, argv: []const []const u8) !?[
     }
 
     // Prefer stdout, but fall back to stderr
-    const output = if (stdout.len > 0) stdout else stderr;
+    const output = if (result.stdout.len > 0) result.stdout else result.stderr;
     const trimmed = std.mem.trim(u8, output, &std.ascii.whitespace);
 
     if (trimmed.len == 0) {

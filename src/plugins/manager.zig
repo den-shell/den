@@ -80,21 +80,31 @@ pub const PluginManager = struct {
             return error.PluginAlreadyLoaded;
         }
 
-        // Create plugin info
+        // Create plugin info with full errdefer cleanup on OOM
+        const info_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(info_name);
+        const info_ver = try self.allocator.dupe(u8, "1.0.0");
+        errdefer self.allocator.free(info_ver);
+        const info_desc = try self.allocator.dupe(u8, "Plugin loaded from path");
+        errdefer self.allocator.free(info_desc);
+        const info_author = try self.allocator.dupe(u8, "Unknown");
+        errdefer self.allocator.free(info_author);
+        const info_path = try self.allocator.dupe(u8, path);
+        errdefer self.allocator.free(info_path);
+
         const info = PluginInfo{
-            .name = try self.allocator.dupe(u8, name),
-            .version = try self.allocator.dupe(u8, "1.0.0"),
-            .description = try self.allocator.dupe(u8, "Plugin loaded from path"),
-            .author = try self.allocator.dupe(u8, "Unknown"),
-            .path = try self.allocator.dupe(u8, path),
+            .name = info_name,
+            .version = info_ver,
+            .description = info_desc,
+            .author = info_author,
+            .path = info_path,
             .allocator = self.allocator,
         };
 
         // Create default config
-        const config = PluginConfig.init(self.allocator, name, "1.0.0");
+        const config = PluginConfig.init(self.allocator, info_name, info_ver);
 
         // Create interface with no-op functions for now
-        // Real implementation would load these from shared library
         const interface = PluginInterface{
             .init_fn = null,
             .start_fn = null,
@@ -108,6 +118,7 @@ pub const PluginManager = struct {
 
         // Store plugin
         const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
         try self.plugins.put(key, plugin);
     }
 
@@ -124,34 +135,43 @@ pub const PluginManager = struct {
             return error.PluginAlreadyRegistered;
         }
 
-        // Create plugin info
+        const info_name = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(info_name);
+        const info_ver = try self.allocator.dupe(u8, version);
+        errdefer self.allocator.free(info_ver);
+        const info_desc = try self.allocator.dupe(u8, description);
+        errdefer self.allocator.free(info_desc);
+        const info_author = try self.allocator.dupe(u8, "Built-in");
+        errdefer self.allocator.free(info_author);
+        const info_path = try self.allocator.dupe(u8, "built-in");
+        errdefer self.allocator.free(info_path);
+
         const info = PluginInfo{
-            .name = try self.allocator.dupe(u8, name),
-            .version = try self.allocator.dupe(u8, version),
-            .description = try self.allocator.dupe(u8, description),
-            .author = try self.allocator.dupe(u8, "Built-in"),
-            .path = try self.allocator.dupe(u8, "built-in"),
+            .name = info_name,
+            .version = info_ver,
+            .description = info_desc,
+            .author = info_author,
+            .path = info_path,
             .allocator = self.allocator,
         };
 
-        // Create default config
-        const config = PluginConfig.init(self.allocator, name, version);
-
-        // Create plugin
+        const config = PluginConfig.init(self.allocator, info_name, info_ver);
         const plugin = Plugin.init(self.allocator, info, config, interface);
 
-        // Store plugin
         const key = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(key);
         try self.plugins.put(key, plugin);
     }
 
-    /// Unload a plugin
+    /// Unload a plugin (always deinit and free key even if shutdown() errors)
     pub fn unloadPlugin(self: *PluginManager, name: []const u8) !void {
         if (self.plugins.fetchRemove(name)) |entry| {
             var plugin = entry.value;
+            defer {
+                plugin.deinit();
+                self.allocator.free(entry.key);
+            }
             try plugin.shutdown();
-            plugin.deinit();
-            self.allocator.free(entry.key);
         } else {
             return error.PluginNotFound;
         }
@@ -272,31 +292,36 @@ pub const PluginManager = struct {
         }
     }
 
-    /// Reload a plugin (stop, unload, load, initialize, start)
+    /// Reload a plugin: preserves the registered PluginInterface and config
+    /// for built-in plugins (shutting down, resetting to .loaded, re-initializing,
+    /// and restarting) instead of overwriting them with a dead no-op stub.
     pub fn reloadPlugin(self: *PluginManager, name: []const u8) !void {
-        // Get current config and path
-        const plugin = self.plugins.get(name) orelse return error.PluginNotFound;
-        const path = try self.allocator.dupe(u8, plugin.info.path);
+        const plugin = self.plugins.getPtr(name) orelse return error.PluginNotFound;
+        const is_builtin = std.mem.eql(u8, plugin.info.path, "built-in");
+        if (!is_builtin and plugin.interface.init_fn == null and
+            plugin.interface.start_fn == null and plugin.interface.execute_fn == null)
+        {
+            return error.DynamicReloadUnsupported;
+        }
+
         const was_enabled = plugin.config.enabled;
         const was_auto_start = plugin.config.auto_start;
-        defer self.allocator.free(path);
 
-        // Unload
-        try self.unloadPlugin(name);
+        // Shut down cleanly (stops first if started)
+        try plugin.shutdown();
 
-        // Reload
-        try self.loadPluginFromPath(path, name);
+        // Transition back to .loaded while keeping the real PluginInterface & config
+        plugin.state = .loaded;
+        if (plugin.error_message) |msg| {
+            self.allocator.free(msg);
+            plugin.error_message = null;
+        }
+        plugin.config.enabled = was_enabled;
+        plugin.config.auto_start = was_auto_start;
 
-        // Restore config
-        if (self.plugins.getPtr(name)) |new_plugin| {
-            new_plugin.config.enabled = was_enabled;
-            new_plugin.config.auto_start = was_auto_start;
-
-            // Initialize and start if needed
-            try new_plugin.initialize();
-            if (was_enabled and was_auto_start) {
-                try new_plugin.start();
-            }
+        try plugin.initialize();
+        if (was_enabled and was_auto_start) {
+            try plugin.start();
         }
     }
 

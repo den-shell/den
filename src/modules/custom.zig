@@ -65,12 +65,16 @@ pub const CustomModule = struct {
 
         if (argv.items.len == 0) return null;
 
-        // Execute command
+        // Execute command (always reap child on any early return to avoid zombies)
         var child = std.process.spawn(std.Options.debug_io, .{
             .argv = argv.items,
             .stdout = .pipe,
             .stderr = .ignore,
         }) catch return null;
+        var waited = false;
+        defer if (!waited) {
+            _ = child.wait(std.Options.debug_io) catch {};
+        };
 
         var stdout_read_buf: [4096]u8 = undefined;
         var stdout_reader = child.stdout.?.readerStreaming(std.Options.debug_io, &stdout_read_buf);
@@ -78,7 +82,12 @@ pub const CustomModule = struct {
         defer self.allocator.free(output);
 
         const status = child.wait(std.Options.debug_io) catch return null;
-        if (status != .exited or status.exited != 0) return null;
+        waited = true;
+        const ok = switch (status) {
+            .exited => |code| code == 0,
+            else => false,
+        };
+        if (!ok) return null;
 
         const trimmed = std.mem.trim(u8, output, &std.ascii.whitespace);
         if (trimmed.len == 0) return null;

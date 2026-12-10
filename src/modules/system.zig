@@ -1,10 +1,32 @@
 const std = @import("std");
 const posix = std.posix;
-const compat = @import("compat");
 const types = @import("types.zig");
 const builtin = @import("builtin");
 
 const ModuleInfo = types.ModuleInfo;
+
+fn readPipeBounded(allocator: std.mem.Allocator, pipe: std.Io.File, max_bytes: usize) ![]u8 {
+    var out = std.ArrayList(u8).empty;
+    errdefer out.deinit(allocator);
+    var read_buf: [4096]u8 = undefined;
+    while (out.items.len < max_bytes) {
+        const want = @min(read_buf.len, max_bytes - out.items.len);
+        const n = pipe.readStreaming(std.Options.debug_io, &.{read_buf[0..want]}) catch |err| switch (err) {
+            error.EndOfStream => break,
+            else => break,
+        };
+        if (n == 0) break;
+        try out.appendSlice(allocator, read_buf[0..n]);
+    }
+    return try out.toOwnedSlice(allocator);
+}
+
+fn termExitedZero(term: std.process.Child.Term) bool {
+    return switch (term) {
+        .exited => |code| code == 0,
+        else => false,
+    };
+}
 
 fn getenv(key: [*:0]const u8) ?[]const u8 {
     const value = std.c.getenv(key) orelse return null;
@@ -19,27 +41,24 @@ fn getEnvOwned(allocator: std.mem.Allocator, key: [*:0]const u8) ?[]u8 {
 /// Get battery status on macOS
 fn getMacOSBattery(allocator: std.mem.Allocator) !?types.BatteryInfo {
     var child = std.process.spawn(std.Options.debug_io, .{
-        .argv = &[_][]const u8{ "pmset", "-g", "batt" },
+        .argv = &[_][]const u8{ "/usr/bin/pmset", "-g", "batt" },
         .stdout = .pipe,
         .stderr = .ignore,
     }) catch return null;
+    var waited = false;
+    defer if (!waited) {
+        _ = child.wait(std.Options.debug_io) catch {};
+    };
 
-    // Read stdout manually
-    var output_buf = std.ArrayList(u8).empty;
-    defer output_buf.deinit(allocator);
-    if (child.stdout) |stdout_pipe| {
-        var read_buf: [4096]u8 = undefined;
-        while (true) {
-            const n = stdout_pipe.read(&read_buf) catch break;
-            if (n == 0) break;
-            output_buf.appendSlice(allocator, read_buf[0..n]) catch break;
-            if (output_buf.items.len >= 4096) break;
-        }
-    }
-    const output = output_buf.items;
+    const output = if (child.stdout) |stdout_pipe|
+        readPipeBounded(allocator, stdout_pipe, 4096) catch return null
+    else
+        return null;
+    defer allocator.free(output);
 
     const status = child.wait(std.Options.debug_io) catch return null;
-    if (status != .exited or status.exited != 0) return null;
+    waited = true;
+    if (!termExitedZero(status)) return null;
 
     // Parse output like: "Now drawing from 'Battery Power'\n -InternalBattery-0 (id=1234567) 95%; discharging; 5:23 remaining present: true"
     var lines = std.mem.splitScalar(u8, output, '\n');
@@ -121,23 +140,20 @@ fn getWindowsBattery(allocator: std.mem.Allocator) !?types.BatteryInfo {
         .stdout = .pipe,
         .stderr = .ignore,
     }) catch return null;
+    var waited = false;
+    defer if (!waited) {
+        _ = child.wait(std.Options.debug_io) catch {};
+    };
 
-    // Read stdout manually
-    var output_buf2 = std.ArrayList(u8).empty;
-    defer output_buf2.deinit(allocator);
-    if (child.stdout) |stdout_pipe| {
-        var read_buf: [4096]u8 = undefined;
-        while (true) {
-            const n = stdout_pipe.read(&read_buf) catch break;
-            if (n == 0) break;
-            output_buf2.appendSlice(allocator, read_buf[0..n]) catch break;
-            if (output_buf2.items.len >= 4096) break;
-        }
-    }
-    const output = output_buf2.items;
+    const output = if (child.stdout) |stdout_pipe|
+        readPipeBounded(allocator, stdout_pipe, 4096) catch return null
+    else
+        return null;
+    defer allocator.free(output);
 
     const status = child.wait(std.Options.debug_io) catch return null;
-    if (status != .exited or status.exited != 0) return null;
+    waited = true;
+    if (!termExitedZero(status)) return null;
 
     // Parse CSV output: Node,BatteryStatus,EstimatedChargeRemaining
     // BatteryStatus: 1=Discharging, 2=AC Power, 3-9=Charging variants
@@ -212,23 +228,20 @@ fn getWindowsMemoryUsage(allocator: std.mem.Allocator) !?types.MemoryInfo {
         .stdout = .pipe,
         .stderr = .ignore,
     }) catch return null;
+    var waited = false;
+    defer if (!waited) {
+        _ = child.wait(std.Options.debug_io) catch {};
+    };
 
-    // Read stdout manually
-    var output_buf3 = std.ArrayList(u8).empty;
-    defer output_buf3.deinit(allocator);
-    if (child.stdout) |stdout_pipe| {
-        var read_buf: [4096]u8 = undefined;
-        while (true) {
-            const n = stdout_pipe.read(&read_buf) catch break;
-            if (n == 0) break;
-            output_buf3.appendSlice(allocator, read_buf[0..n]) catch break;
-            if (output_buf3.items.len >= 4096) break;
-        }
-    }
-    const output = output_buf3.items;
+    const output = if (child.stdout) |stdout_pipe|
+        readPipeBounded(allocator, stdout_pipe, 4096) catch return null
+    else
+        return null;
+    defer allocator.free(output);
 
     const status = child.wait(std.Options.debug_io) catch return null;
-    if (status != .exited or status.exited != 0) return null;
+    waited = true;
+    if (!termExitedZero(status)) return null;
 
     // Parse CSV output: Node,FreePhysicalMemory,TotalVisibleMemorySize
     // Values are in KB
@@ -248,10 +261,10 @@ fn getWindowsMemoryUsage(allocator: std.mem.Allocator) !?types.MemoryInfo {
 
         if (total_kb == 0) continue;
 
-        const total_bytes = total_kb * 1024;
-        const free_bytes = free_kb * 1024;
-        const used_bytes = total_bytes - free_bytes;
-        const percentage = @as(u8, @intCast((@as(u128, used_bytes) * 100) / total_bytes));
+        const total_bytes = total_kb *| 1024;
+        const free_bytes = free_kb *| 1024;
+        const used_bytes = total_bytes -| free_bytes;
+        const percentage = @as(u8, @intCast(@min((@as(u128, used_bytes) * 100) / total_bytes, 100)));
 
         return types.MemoryInfo{
             .used_bytes = used_bytes,
@@ -268,36 +281,41 @@ fn getMemoryUsage(allocator: std.mem.Allocator) !?types.MemoryInfo {
     switch (builtin.os.tag) {
         .macos => {
             var child = std.process.spawn(std.Options.debug_io, .{
-                .argv = &[_][]const u8{"vm_stat"},
+                .argv = &[_][]const u8{"/usr/bin/vm_stat"},
                 .stdout = .pipe,
                 .stderr = .ignore,
             }) catch return null;
+            var waited = false;
+            defer if (!waited) {
+                _ = child.wait(std.Options.debug_io) catch {};
+            };
 
-            // Read stdout manually
-            var vm_output_buf = std.ArrayList(u8).empty;
-            defer vm_output_buf.deinit(allocator);
-            if (child.stdout) |stdout_pipe| {
-                var read_buf: [8192]u8 = undefined;
-                while (true) {
-                    const n = stdout_pipe.read(&read_buf) catch break;
-                    if (n == 0) break;
-                    vm_output_buf.appendSlice(allocator, read_buf[0..n]) catch break;
-                    if (vm_output_buf.items.len >= 8192) break;
-                }
-            }
-            const output = vm_output_buf.items;
+            const output = if (child.stdout) |stdout_pipe|
+                readPipeBounded(allocator, stdout_pipe, 8192) catch return null
+            else
+                return null;
+            defer allocator.free(output);
 
-            _ = child.wait(std.Options.debug_io) catch return null;
+            const status = child.wait(std.Options.debug_io) catch return null;
+            waited = true;
+            if (!termExitedZero(status)) return null;
 
-            // Parse vm_stat output to calculate memory usage
-            // This is simplified - real implementation would parse pages free, active, inactive, etc.
+            // Parse vm_stat header dynamically for page size (16384 on Apple Silicon, 4096 on Intel)
+            var page_size: u64 = 4096;
             var free_pages: u64 = 0;
             var active_pages: u64 = 0;
             var inactive_pages: u64 = 0;
+            var wired_pages: u64 = 0;
 
             var lines = std.mem.splitScalar(u8, output, '\n');
             while (lines.next()) |line| {
-                if (std.mem.indexOf(u8, line, "Pages free:")) |_| {
+                if (std.mem.indexOf(u8, line, "page size of ")) |ps_pos| {
+                    const after = line[ps_pos + "page size of ".len ..];
+                    const end = std.mem.indexOfAny(u8, after, " \t") orelse after.len;
+                    if (std.fmt.parseInt(u64, after[0..end], 10)) |parsed_ps| {
+                        if (parsed_ps > 0) page_size = parsed_ps;
+                    } else |_| {}
+                } else if (std.mem.indexOf(u8, line, "Pages free:")) |_| {
                     if (std.mem.lastIndexOfScalar(u8, line, ' ')) |space_pos| {
                         const num_str = std.mem.trim(u8, line[space_pos + 1 ..], " .\t\r\n");
                         free_pages = std.fmt.parseInt(u64, num_str, 10) catch continue;
@@ -312,16 +330,20 @@ fn getMemoryUsage(allocator: std.mem.Allocator) !?types.MemoryInfo {
                         const num_str = std.mem.trim(u8, line[space_pos + 1 ..], " .\t\r\n");
                         inactive_pages = std.fmt.parseInt(u64, num_str, 10) catch continue;
                     }
+                } else if (std.mem.indexOf(u8, line, "Pages wired down:")) |_| {
+                    if (std.mem.lastIndexOfScalar(u8, line, ' ')) |space_pos| {
+                        const num_str = std.mem.trim(u8, line[space_pos + 1 ..], " .\t\r\n");
+                        wired_pages = std.fmt.parseInt(u64, num_str, 10) catch continue;
+                    }
                 }
             }
 
-            const page_size: u64 = 4096; // 4KB pages on most systems
-            const total_pages = free_pages + active_pages + inactive_pages;
+            const total_pages = free_pages +| active_pages +| inactive_pages +| wired_pages;
             if (total_pages == 0) return null;
 
-            const used_bytes = (active_pages + inactive_pages) * page_size;
-            const total_bytes = total_pages * page_size;
-            const percentage = @as(u8, @intCast((@as(u128, used_bytes) * 100) / total_bytes));
+            const used_bytes = (active_pages +| inactive_pages +| wired_pages) *| page_size;
+            const total_bytes = total_pages *| page_size;
+            const percentage = @as(u8, @intCast(@min((@as(u128, used_bytes) * 100) / total_bytes, 100)));
 
             return types.MemoryInfo{
                 .used_bytes = used_bytes,
@@ -369,8 +391,8 @@ fn getMemoryUsage(allocator: std.mem.Allocator) !?types.MemoryInfo {
 
             if (mem_total == 0) return null;
 
-            const used_bytes = mem_total - mem_available;
-            const percentage = @as(u8, @intCast((@as(u128, used_bytes) * 100) / mem_total));
+            const used_bytes = mem_total -| mem_available;
+            const percentage = @as(u8, @intCast(@min((@as(u128, used_bytes) * 100) / mem_total, 100)));
 
             return types.MemoryInfo{
                 .used_bytes = used_bytes,
@@ -434,16 +456,52 @@ pub fn detectOS(allocator: std.mem.Allocator, _: []const u8) !?ModuleInfo {
     return info;
 }
 
-/// Detect time module
+/// Detect time module (real wall-clock local time, not monotonic system uptime)
 pub fn detectTime(allocator: std.mem.Allocator, _: []const u8) !?ModuleInfo {
     var info = ModuleInfo.init("time");
 
-    const now = compat.Instant.now() catch return null;
-    const timestamp = now.timestamp.sec;
-    const seconds_in_day = @mod(timestamp, 86400);
-    const hours = @divFloor(seconds_in_day, 3600);
-    const minutes = @divFloor(@mod(seconds_in_day, 3600), 60);
-    const seconds = @mod(seconds_in_day, 60);
+    var hours: u32 = 0;
+    var minutes: u32 = 0;
+    var seconds: u32 = 0;
+
+    if (comptime builtin.os.tag == .windows) {
+        const timestamp = std.Io.Clock.real.now(std.Options.debug_io).toSeconds();
+        const seconds_in_day = @mod(timestamp, 86400);
+        hours = @intCast(@divFloor(seconds_in_day, 3600));
+        minutes = @intCast(@divFloor(@mod(seconds_in_day, 3600), 60));
+        seconds = @intCast(@mod(seconds_in_day, 60));
+    } else {
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.REALTIME, &ts) != 0) return null;
+        const Tm = extern struct {
+            tm_sec: c_int,
+            tm_min: c_int,
+            tm_hour: c_int,
+            tm_mday: c_int,
+            tm_mon: c_int,
+            tm_year: c_int,
+            tm_wday: c_int,
+            tm_yday: c_int,
+            tm_isdst: c_int,
+            tm_gmtoff: c_long,
+            tm_zone: ?[*:0]const u8,
+        };
+        const c_localtime_r = struct {
+            extern "c" fn localtime_r(timer: *const std.c.time_t, result: *Tm) ?*Tm;
+        }.localtime_r;
+        var t: std.c.time_t = @intCast(ts.sec);
+        var tm: Tm = undefined;
+        if (c_localtime_r(&t, &tm) != null) {
+            hours = @intCast(@max(0, tm.tm_hour));
+            minutes = @intCast(@max(0, tm.tm_min));
+            seconds = @intCast(@max(0, tm.tm_sec));
+        } else {
+            const seconds_in_day = @mod(ts.sec, 86400);
+            hours = @intCast(@divFloor(seconds_in_day, 3600));
+            minutes = @intCast(@divFloor(@mod(seconds_in_day, 3600), 60));
+            seconds = @intCast(@mod(seconds_in_day, 60));
+        }
+    }
 
     info.version = try std.fmt.allocPrint(allocator, "{d:0>2}:{d:0>2}:{d:0>2}", .{ hours, minutes, seconds });
     info.icon = "🕐";
@@ -488,23 +546,20 @@ pub fn detectDocker(allocator: std.mem.Allocator, _: []const u8) !?ModuleInfo {
             .stdout = .pipe,
             .stderr = .ignore,
         }) catch return null;
+        var waited = false;
+        defer if (!waited) {
+            _ = child.wait(std.Options.debug_io) catch {};
+        };
 
-        // Read stdout manually
-        var docker_output_buf = std.ArrayList(u8).empty;
-        defer docker_output_buf.deinit(allocator);
-        if (child.stdout) |stdout_pipe| {
-            var read_buf: [1024]u8 = undefined;
-            while (true) {
-                const n = stdout_pipe.read(&read_buf) catch break;
-                if (n == 0) break;
-                docker_output_buf.appendSlice(allocator, read_buf[0..n]) catch break;
-                if (docker_output_buf.items.len >= 1024) break;
-            }
-        }
-        const output = docker_output_buf.items;
+        const output = if (child.stdout) |stdout_pipe|
+            readPipeBounded(allocator, stdout_pipe, 1024) catch return null
+        else
+            return null;
+        defer allocator.free(output);
 
         const status = child.wait(std.Options.debug_io) catch return null;
-        if (status != .exited or status.exited != 0) return null;
+        waited = true;
+        if (!termExitedZero(status)) return null;
 
         const context = std.mem.trim(u8, output, &std.ascii.whitespace);
         if (context.len == 0 or std.mem.eql(u8, context, "default")) return null;
@@ -524,23 +579,20 @@ pub fn detectKubernetes(allocator: std.mem.Allocator, _: []const u8) !?ModuleInf
         .stdout = .pipe,
         .stderr = .ignore,
     }) catch return null;
+    var waited = false;
+    defer if (!waited) {
+        _ = child.wait(std.Options.debug_io) catch {};
+    };
 
-    // Read stdout manually
-    var k8s_output_buf = std.ArrayList(u8).empty;
-    defer k8s_output_buf.deinit(allocator);
-    if (child.stdout) |stdout_pipe| {
-        var read_buf: [1024]u8 = undefined;
-        while (true) {
-            const n = stdout_pipe.read(&read_buf) catch break;
-            if (n == 0) break;
-            k8s_output_buf.appendSlice(allocator, read_buf[0..n]) catch break;
-            if (k8s_output_buf.items.len >= 1024) break;
-        }
-    }
-    const output = k8s_output_buf.items;
+    const output = if (child.stdout) |stdout_pipe|
+        readPipeBounded(allocator, stdout_pipe, 1024) catch return null
+    else
+        return null;
+    defer allocator.free(output);
 
     const status = child.wait(std.Options.debug_io) catch return null;
-    if (status != .exited or status.exited != 0) return null;
+    waited = true;
+    if (!termExitedZero(status)) return null;
 
     const context = std.mem.trim(u8, output, &std.ascii.whitespace);
     if (context.len == 0) return null;

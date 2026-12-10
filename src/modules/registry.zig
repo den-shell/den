@@ -83,11 +83,20 @@ pub const ModuleRegistry = struct {
             var config = ModuleConfig.initDefault();
             config.enabled = enabled;
             const key = try self.allocator.dupe(u8, name);
+            errdefer self.allocator.free(key);
             try self.configs.put(key, config);
         }
     }
 
-    /// Detect a module (with caching)
+    fn nowMonotonicSeconds() i64 {
+        const now_instant = compat.Instant.now() catch return 0;
+        if (comptime @import("builtin").os.tag == .windows) {
+            return @intCast(now_instant.timestamp / 10_000_000);
+        }
+        return now_instant.timestamp.sec;
+    }
+
+    /// Detect a module (with per-(name, cwd) caching and leak-free TTL replacement)
     pub fn detect(self: *ModuleRegistry, name: []const u8, cwd: []const u8) !?ModuleInfo {
         // Check if module is enabled
         const config = self.configs.get(name) orelse ModuleConfig.initDefault();
@@ -95,12 +104,13 @@ pub const ModuleRegistry = struct {
             return null;
         }
 
+        const lookup_key = try std.fmt.allocPrint(self.allocator, "{s}\x00{s}", .{ name, cwd });
+        defer self.allocator.free(lookup_key);
+
         // Check cache
-        const now_instant = compat.Instant.now() catch std.mem.zeroes(compat.Instant);
-        const now = now_instant.timestamp.sec;
-        if (self.cache.get(name)) |entry| {
-            if (now - entry.timestamp < self.cache_ttl_seconds) {
-                // Return cached copy (need to dupe version string)
+        const now = nowMonotonicSeconds();
+        if (self.cache.get(lookup_key)) |entry| {
+            if (now >= entry.timestamp and (now - entry.timestamp) < self.cache_ttl_seconds) {
                 var cached_info = ModuleInfo.init(entry.info.name);
                 cached_info.enabled = entry.info.enabled;
                 cached_info.icon = entry.info.icon;
@@ -118,6 +128,7 @@ pub const ModuleRegistry = struct {
 
         // Apply config overrides
         var final_info = info;
+        errdefer final_info.deinit(self.allocator);
         if (config.icon) |icon| {
             final_info.icon = icon;
         }
@@ -125,8 +136,9 @@ pub const ModuleRegistry = struct {
             final_info.color = color;
         }
 
-        // Cache result (create a copy for cache)
+        // Cache result (create a copy for cache and free any expired entry first)
         var cache_info = ModuleInfo.init(final_info.name);
+        errdefer cache_info.deinit(self.allocator);
         cache_info.enabled = final_info.enabled;
         cache_info.icon = final_info.icon;
         cache_info.color = final_info.color;
@@ -134,11 +146,22 @@ pub const ModuleRegistry = struct {
             cache_info.version = try self.allocator.dupe(u8, v);
         }
 
-        const cache_key = try self.allocator.dupe(u8, name);
-        try self.cache.put(cache_key, .{
-            .info = cache_info,
-            .timestamp = now,
-        });
+        const gop = try self.cache.getOrPut(lookup_key);
+        if (gop.found_existing) {
+            var old_info = gop.value_ptr.info;
+            old_info.deinit(self.allocator);
+            gop.value_ptr.* = .{
+                .info = cache_info,
+                .timestamp = now,
+            };
+        } else {
+            errdefer _ = self.cache.remove(lookup_key);
+            gop.key_ptr.* = try self.allocator.dupe(u8, lookup_key);
+            gop.value_ptr.* = .{
+                .info = cache_info,
+                .timestamp = now,
+            };
+        }
 
         return final_info;
     }
@@ -154,12 +177,24 @@ pub const ModuleRegistry = struct {
         self.cache.clearRetainingCapacity();
     }
 
-    /// Clear cache for a specific module
+    /// Clear cache for a specific module across all working directories
     pub fn clearCacheFor(self: *ModuleRegistry, name: []const u8) void {
-        if (self.cache.fetchRemove(name)) |kv| {
-            self.allocator.free(kv.key);
-            var info = kv.value.info;
-            info.deinit(self.allocator);
+        var keys_to_remove: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer keys_to_remove.deinit(self.allocator);
+
+        var iter = self.cache.iterator();
+        while (iter.next()) |entry| {
+            const k = entry.key_ptr.*;
+            if (k.len > name.len and std.mem.startsWith(u8, k, name) and k[name.len] == 0) {
+                keys_to_remove.append(self.allocator, k) catch {};
+            }
+        }
+        for (keys_to_remove.items) |k| {
+            if (self.cache.fetchRemove(k)) |kv| {
+                self.allocator.free(kv.key);
+                var info = kv.value.info;
+                info.deinit(self.allocator);
+            }
         }
     }
 

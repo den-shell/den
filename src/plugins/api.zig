@@ -29,12 +29,13 @@ pub const PluginAPI = struct {
     shell: ?*Shell = null, // Optional reference to shell for state access
 
     pub fn init(allocator: std.mem.Allocator, plugin_name: []const u8, registry: *PluginRegistry) !PluginAPI {
+        const owned_name = try allocator.dupe(u8, plugin_name);
         return .{
             .allocator = allocator,
-            .plugin_name = try allocator.dupe(u8, plugin_name),
+            .plugin_name = owned_name,
             .registry = registry,
             .config = std.StringHashMap([]const u8).init(allocator),
-            .logger = Logger.init(allocator, plugin_name),
+            .logger = Logger.init(allocator, owned_name),
             .shell = null,
         };
     }

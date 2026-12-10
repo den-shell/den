@@ -28,7 +28,7 @@ pub const HookResult = struct {
     }
 };
 
-/// Async hook execution state
+/// Async hook execution state (heap-allocated so background thread pointer stays stable)
 pub const AsyncHookState = struct {
     hook: Hook,
     context: HookContext,
@@ -36,6 +36,8 @@ pub const AsyncHookState = struct {
     started_at: compat.Instant,
     timeout_ms: ?u64,
     allocator: std.mem.Allocator,
+    completed: std.atomic.Value(bool),
+    thread: ?std.Thread,
 
     pub fn init(allocator: std.mem.Allocator, hook: Hook, context: HookContext, timeout_ms: ?u64) AsyncHookState {
         return .{
@@ -45,13 +47,23 @@ pub const AsyncHookState = struct {
             .started_at = compat.Instant.now() catch std.mem.zeroes(compat.Instant),
             .timeout_ms = timeout_ms,
             .allocator = allocator,
+            .completed = std.atomic.Value(bool).init(false),
+            .thread = null,
         };
     }
 
     pub fn deinit(self: *AsyncHookState) void {
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
         if (self.result) |*result| {
             result.deinit(self.allocator);
         }
+    }
+
+    pub fn isCompleted(self: *const AsyncHookState) bool {
+        return self.completed.load(.acquire);
     }
 
     /// Check if execution has timed out
@@ -65,11 +77,31 @@ pub const AsyncHookState = struct {
     }
 };
 
+fn asyncHookWorker(state: *AsyncHookState) void {
+    defer state.completed.store(true, .release);
+    const start_time = state.started_at;
+    state.hook.function(&state.context) catch |err| {
+        const end_time = compat.Instant.now() catch std.mem.zeroes(compat.Instant);
+        state.result = .{
+            .success = false,
+            .error_message = std.fmt.allocPrint(state.allocator, "Hook error in {s}: {}", .{ state.hook.plugin_name, err }) catch null,
+            .execution_time_ms = end_time.since(start_time) / 1_000_000,
+        };
+        return;
+    };
+    const end_time = compat.Instant.now() catch std.mem.zeroes(compat.Instant);
+    state.result = .{
+        .success = true,
+        .error_message = null,
+        .execution_time_ms = end_time.since(start_time) / 1_000_000,
+    };
+}
+
 /// Enhanced hook manager with async and timeout support
 pub const HookManager = struct {
     allocator: std.mem.Allocator,
     hooks: [6]std.ArrayList(Hook), // One list per HookType
-    async_states: std.ArrayList(AsyncHookState),
+    async_states: std.ArrayList(*AsyncHookState),
     default_timeout_ms: u64,
 
     pub fn init(allocator: std.mem.Allocator) HookManager {
@@ -96,8 +128,9 @@ pub const HookManager = struct {
         }
 
         // Clean up async states
-        for (self.async_states.items) |*state| {
+        for (self.async_states.items) |state| {
             state.deinit();
+            self.allocator.destroy(state);
         }
         self.async_states.deinit(self.allocator);
     }
@@ -148,8 +181,11 @@ pub const HookManager = struct {
             return &[_]HookResult{};
         }
 
-        var results_buffer: [100]HookResult = undefined;
-        var results_count: usize = 0;
+        var results: std.ArrayListUnmanaged(HookResult) = .empty;
+        errdefer {
+            for (results.items) |*r| r.deinit(self.allocator);
+            results.deinit(self.allocator);
+        }
 
         for (hooks_list) |hook| {
             if (!hook.enabled) continue;
@@ -157,17 +193,18 @@ pub const HookManager = struct {
             const timeout = options.timeout_ms orelse self.default_timeout_ms;
 
             if (options.async_exec) {
-                // Async execution - spawn and track
-                const state = AsyncHookState.init(self.allocator, hook, context.*, timeout);
+                // Spawn real worker thread for async hook execution
+                const state = try self.allocator.create(AsyncHookState);
+                errdefer self.allocator.destroy(state);
+                state.* = AsyncHookState.init(self.allocator, hook, context.*, timeout);
+                state.thread = try std.Thread.spawn(.{}, asyncHookWorker, .{state});
+                errdefer state.deinit();
                 try self.async_states.append(self.allocator, state);
             } else {
                 // Synchronous execution with timeout
-                const result = try self.executeHookWithTimeout(hook, context, timeout);
-
-                if (results_count < results_buffer.len) {
-                    results_buffer[results_count] = result;
-                    results_count += 1;
-                }
+                var result = try self.executeHookWithTimeout(hook, context, timeout);
+                errdefer result.deinit(self.allocator);
+                try results.append(self.allocator, result);
 
                 if (!result.success and !options.continue_on_error) {
                     break;
@@ -175,9 +212,7 @@ pub const HookManager = struct {
             }
         }
 
-        const results = try self.allocator.alloc(HookResult, results_count);
-        @memcpy(results, results_buffer[0..results_count]);
-        return results;
+        return try results.toOwnedSlice(self.allocator);
     }
 
     /// Execute a single hook with timeout
@@ -225,22 +260,27 @@ pub const HookManager = struct {
         return result;
     }
 
-    /// Poll async hook states and clean up completed ones
+    /// Poll async hook states, reaping completed threads and warning on timed-out hooks.
     pub fn pollAsyncHooks(self: *HookManager) !void {
         var i: usize = 0;
         while (i < self.async_states.items.len) {
-            var state = &self.async_states.items[i];
+            const state = self.async_states.items[i];
 
-            // Check if timed out
-            if (state.isTimedOut()) {
-                IO.eprint("den: async hook timed out: {s}\n", .{state.hook.plugin_name}) catch {};
-                var removed_state = self.async_states.orderedRemove(i);
-                removed_state.deinit();
+            if (state.isCompleted()) {
+                const removed = self.async_states.orderedRemove(i);
+                removed.deinit();
+                self.allocator.destroy(removed);
                 continue;
             }
 
-            // In a real implementation, we'd check if the async task completed
-            // For now, we just increment
+            if (state.isTimedOut()) {
+                IO.eprint("den: async hook timed out: {s}\n", .{state.hook.plugin_name}) catch {};
+                const removed = self.async_states.orderedRemove(i);
+                removed.deinit();
+                self.allocator.destroy(removed);
+                continue;
+            }
+
             i += 1;
         }
     }

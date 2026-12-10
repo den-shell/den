@@ -40,9 +40,18 @@ pub const PluginConfig = struct {
     }
 
     pub fn set(self: *PluginConfig, key: []const u8, value: []const u8) !void {
-        const key_copy = try self.allocator.dupe(u8, key);
         const value_copy = try self.allocator.dupe(u8, value);
-        try self.config_data.put(key_copy, value_copy);
+        errdefer self.allocator.free(value_copy);
+
+        const gop = try self.config_data.getOrPut(key);
+        if (gop.found_existing) {
+            self.allocator.free(gop.value_ptr.*);
+            gop.value_ptr.* = value_copy;
+        } else {
+            errdefer _ = self.config_data.remove(key);
+            gop.key_ptr.* = try self.allocator.dupe(u8, key);
+            gop.value_ptr.* = value_copy;
+        }
     }
 
     pub fn get(self: *PluginConfig, key: []const u8) ?[]const u8 {
@@ -114,6 +123,12 @@ pub const Plugin = struct {
         }
     }
 
+    fn setErrorMessage(self: *Plugin, comptime fmt: []const u8, args: anytype) !void {
+        const msg = try std.fmt.allocPrint(self.allocator, fmt, args);
+        if (self.error_message) |old| self.allocator.free(old);
+        self.error_message = msg;
+    }
+
     /// Initialize the plugin
     pub fn initialize(self: *Plugin) !void {
         if (self.state != .loaded) {
@@ -123,11 +138,7 @@ pub const Plugin = struct {
         if (self.interface.init_fn) |init_fn| {
             init_fn(&self.config) catch |err| {
                 self.state = .error_state;
-                self.error_message = try std.fmt.allocPrint(
-                    self.allocator,
-                    "Init failed: {}",
-                    .{err},
-                );
+                try self.setErrorMessage("Init failed: {}", .{err});
                 return err;
             };
         }
@@ -148,11 +159,7 @@ pub const Plugin = struct {
         if (self.interface.start_fn) |start_fn| {
             start_fn(&self.config) catch |err| {
                 self.state = .error_state;
-                self.error_message = try std.fmt.allocPrint(
-                    self.allocator,
-                    "Start failed: {}",
-                    .{err},
-                );
+                try self.setErrorMessage("Start failed: {}", .{err});
                 return err;
             };
         }
@@ -169,11 +176,7 @@ pub const Plugin = struct {
         if (self.interface.stop_fn) |stop_fn| {
             stop_fn() catch |err| {
                 self.state = .error_state;
-                self.error_message = try std.fmt.allocPrint(
-                    self.allocator,
-                    "Stop failed: {}",
-                    .{err},
-                );
+                try self.setErrorMessage("Stop failed: {}", .{err});
                 return err;
             };
         }
@@ -191,11 +194,7 @@ pub const Plugin = struct {
         if (self.interface.shutdown_fn) |shutdown_fn| {
             shutdown_fn() catch |err| {
                 self.state = .error_state;
-                self.error_message = try std.fmt.allocPrint(
-                    self.allocator,
-                    "Shutdown failed: {}",
-                    .{err},
-                );
+                try self.setErrorMessage("Shutdown failed: {}", .{err});
                 return err;
             };
         }

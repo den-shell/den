@@ -73,6 +73,15 @@ pub const PluginManifest = struct {
             dependencies.deinit(allocator);
         }
 
+        errdefer {
+            if (name) |n| allocator.free(n);
+            if (version) |v| allocator.free(v);
+            if (description) |d| allocator.free(d);
+            if (author) |a| allocator.free(a);
+            if (license) |l| allocator.free(l);
+            if (min_shell_version) |v| allocator.free(v);
+        }
+
         var line_iter = std.mem.splitScalar(u8, content, '\n');
         while (line_iter.next()) |line| {
             const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
@@ -83,17 +92,29 @@ pub const PluginManifest = struct {
                 const value = std.mem.trim(u8, trimmed[eq_pos + 1 ..], &std.ascii.whitespace);
 
                 if (std.mem.eql(u8, key, "name")) {
-                    name = try allocator.dupe(u8, value);
+                    const dup = try allocator.dupe(u8, value);
+                    if (name) |old| allocator.free(old);
+                    name = dup;
                 } else if (std.mem.eql(u8, key, "version")) {
-                    version = try allocator.dupe(u8, value);
+                    const dup = try allocator.dupe(u8, value);
+                    if (version) |old| allocator.free(old);
+                    version = dup;
                 } else if (std.mem.eql(u8, key, "description")) {
-                    description = try allocator.dupe(u8, value);
+                    const dup = try allocator.dupe(u8, value);
+                    if (description) |old| allocator.free(old);
+                    description = dup;
                 } else if (std.mem.eql(u8, key, "author")) {
-                    author = try allocator.dupe(u8, value);
+                    const dup = try allocator.dupe(u8, value);
+                    if (author) |old| allocator.free(old);
+                    author = dup;
                 } else if (std.mem.eql(u8, key, "license")) {
-                    license = try allocator.dupe(u8, value);
+                    const dup = try allocator.dupe(u8, value);
+                    if (license) |old| allocator.free(old);
+                    license = dup;
                 } else if (std.mem.eql(u8, key, "min_shell_version")) {
-                    min_shell_version = try allocator.dupe(u8, value);
+                    const dup = try allocator.dupe(u8, value);
+                    if (min_shell_version) |old| allocator.free(old);
+                    min_shell_version = dup;
                 } else if (std.mem.eql(u8, key, "dependency")) {
                     // Format: "name:version[:optional]"
                     const dep = try parseDependency(allocator, value);
@@ -106,16 +127,8 @@ pub const PluginManifest = struct {
             }
         }
 
-        // Validate required fields
+        // Validate required fields (errdefer above frees all partial allocations)
         if (name == null or version == null or description == null or author == null) {
-            // Clean up any allocated fields before returning error.
-            // (dependencies cleanup is handled by the errdefer above.)
-            if (name) |n| allocator.free(n);
-            if (version) |v| allocator.free(v);
-            if (description) |d| allocator.free(d);
-            if (author) |a| allocator.free(a);
-            if (license) |l| allocator.free(l);
-            if (min_shell_version) |v| allocator.free(v);
             return error.InvalidManifest;
         }
 
@@ -145,9 +158,12 @@ pub const PluginManifest = struct {
         else
             false;
 
+        const name_copy = try allocator.dupe(u8, name);
+        errdefer allocator.free(name_copy);
+        const version_copy = try allocator.dupe(u8, version_req);
         return .{
-            .name = try allocator.dupe(u8, name),
-            .version_requirement = try allocator.dupe(u8, version_req),
+            .name = name_copy,
+            .version_requirement = version_copy,
             .optional = optional,
         };
     }
@@ -260,10 +276,13 @@ pub const PluginDiscovery = struct {
         self.search_paths_count += 1;
     }
 
-    /// Discover plugins in search paths
+    /// Discover plugins in search paths (dynamic list, no fixed 100 cap or leak)
     pub fn discoverPlugins(self: *PluginDiscovery) ![]PluginManifest {
-        var manifests_buffer: [100]PluginManifest = undefined;
-        var manifests_count: usize = 0;
+        var manifests: std.ArrayListUnmanaged(PluginManifest) = .empty;
+        errdefer {
+            for (manifests.items) |*m| m.deinit();
+            manifests.deinit(self.allocator);
+        }
 
         for (self.search_paths[0..self.search_paths_count]) |maybe_path| {
             if (maybe_path) |path| {
@@ -284,10 +303,9 @@ pub const PluginDiscovery = struct {
                         defer self.allocator.free(manifest_path);
 
                         if (self.loadManifest(manifest_path)) |manifest| {
-                            if (manifests_count < manifests_buffer.len) {
-                                manifests_buffer[manifests_count] = manifest;
-                                manifests_count += 1;
-                            }
+                            var owned_manifest = manifest;
+                            errdefer owned_manifest.deinit();
+                            try manifests.append(self.allocator, owned_manifest);
                         } else |_| {
                             // Manifest not found or invalid, skip
                             continue;
@@ -297,9 +315,7 @@ pub const PluginDiscovery = struct {
             }
         }
 
-        const result = try self.allocator.alloc(PluginManifest, manifests_count);
-        @memcpy(result, manifests_buffer[0..manifests_count]);
-        return result;
+        return try manifests.toOwnedSlice(self.allocator);
     }
 
     /// Load manifest from file

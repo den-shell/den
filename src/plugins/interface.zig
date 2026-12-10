@@ -186,6 +186,17 @@ pub const CustomHookRegistry = struct {
                 self.allocator.free(hook.name);
                 self.allocator.free(hook.pattern);
                 if (hook.script) |script| self.allocator.free(script);
+                if (hook.condition) |cond| {
+                    switch (cond) {
+                        .file_exists => |path| self.allocator.free(path),
+                        .env_set => |n| self.allocator.free(n),
+                        .env_equals => |eq| {
+                            self.allocator.free(eq.name);
+                            self.allocator.free(eq.value);
+                        },
+                        .always => {},
+                    }
+                }
                 return true;
             }
             i += 1;
@@ -416,8 +427,11 @@ pub const PluginRegistry = struct {
     fn recordError(self: *PluginRegistry, plugin_name: []const u8, error_type: []const u8, err: anyerror) !void {
         const gop = try self.error_stats.getOrPut(plugin_name);
         if (!gop.found_existing) {
+            errdefer _ = self.error_stats.remove(plugin_name);
+            const owned_name = try self.allocator.dupe(u8, plugin_name);
+            gop.key_ptr.* = owned_name;
             gop.value_ptr.* = PluginErrorStats{
-                .plugin_name = try self.allocator.dupe(u8, plugin_name),
+                .plugin_name = owned_name,
             };
         }
 
@@ -428,13 +442,13 @@ pub const PluginRegistry = struct {
             gop.value_ptr.command_errors += 1;
         }
 
-        // Update last error
+        // Allocate new error message before freeing old one so OOM leaves valid state
+        const err_msg = try std.fmt.allocPrint(self.allocator, "{s}: {}", .{ error_type, err });
         if (gop.value_ptr.last_error) |old_err| {
             self.allocator.free(old_err);
         }
-        const err_msg = try std.fmt.allocPrint(self.allocator, "{s}: {}", .{ error_type, err });
         gop.value_ptr.last_error = err_msg;
-        gop.value_ptr.last_error_time = 0; // Timestamp not available in Zig 0.16
+        gop.value_ptr.last_error_time = 0;
     }
 
     /// Execute hooks of a specific type

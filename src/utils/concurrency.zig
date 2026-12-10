@@ -9,6 +9,7 @@ pub const ThreadPool = struct {
 
     allocator: std.mem.Allocator,
     threads: []std.Thread,
+    spawned_count: usize,
     queue: JobQueue,
     shutdown: std.atomic.Value(bool),
     active_jobs: std.atomic.Value(usize),
@@ -23,6 +24,7 @@ pub const ThreadPool = struct {
         return Self{
             .allocator = allocator,
             .threads = try allocator.alloc(std.Thread, actual_count),
+            .spawned_count = 0,
             .queue = JobQueue.init(allocator),
             .shutdown = std.atomic.Value(bool).init(false),
             .active_jobs = std.atomic.Value(usize).init(0),
@@ -33,25 +35,23 @@ pub const ThreadPool = struct {
     /// Start the worker threads. Must be called after the pool is in its final memory location.
     pub fn start(self: *Self) !void {
         if (self.started) return;
-        for (self.threads) |*thread| {
-            thread.* = try std.Thread.spawn(.{}, workerThread, .{self});
+        while (self.spawned_count < self.threads.len) {
+            self.threads[self.spawned_count] = try std.Thread.spawn(.{}, workerThread, .{self});
+            self.spawned_count += 1;
         }
         self.started = true;
     }
 
     pub fn deinit(self: *Self) void {
-        // Signal shutdown
+        // Signal shutdown and wake all threads (under queue mutex to prevent lost wakeup)
         self.shutdown.store(true, .release);
-
-        // Wake all threads
         self.queue.notifyAll();
 
-        // Wait for all threads to finish (only if started)
-        if (self.started) {
-            for (self.threads) |thread| {
-                thread.join();
-            }
+        // Always join every worker that was actually spawned, even if start() failed partway
+        for (self.threads[0..self.spawned_count]) |thread| {
+            thread.join();
         }
+        self.spawned_count = 0;
 
         self.allocator.free(self.threads);
         self.queue.deinit();
@@ -74,9 +74,14 @@ pub const ThreadPool = struct {
                 func(ctx.args);
                 ctx.allocator.destroy(ctx);
             }
+            fn destroy(ptr: *anyopaque) void {
+                const ctx = @as(*Context, @ptrCast(@alignCast(ptr)));
+                ctx.allocator.destroy(ctx);
+            }
         };
 
         const ctx = try self.allocator.create(Context);
+        errdefer self.allocator.destroy(ctx);
         ctx.* = .{
             .args = args,
             .allocator = self.allocator,
@@ -84,6 +89,7 @@ pub const ThreadPool = struct {
 
         try self.queue.push(JobItem{
             .func = Wrapper.call,
+            .destroy = Wrapper.destroy,
             .data = ctx,
         });
     }
@@ -116,6 +122,7 @@ pub const ThreadPool = struct {
 
     const JobItem = struct {
         func: Job,
+        destroy: Job,
         data: *anyopaque,
     };
 
@@ -135,6 +142,10 @@ pub const ThreadPool = struct {
         }
 
         fn deinit(self: *JobQueue) void {
+            // Destroy any unexecuted queued job contexts so shutdown never leaks.
+            for (self.queue.items) |job| {
+                job.destroy(job.data);
+            }
             self.queue.deinit(self.allocator);
         }
 
@@ -178,6 +189,8 @@ pub const ThreadPool = struct {
         }
 
         fn notifyAll(self: *JobQueue) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
             self.condition.broadcast();
         }
 
@@ -379,6 +392,11 @@ pub fn parallelMap(
     comptime func: fn (T) R,
 ) ![]R {
     const results = try allocator.alloc(R, items.len);
+    errdefer {
+        // Wait for any already-submitted workers to finish writing before freeing results.
+        pool.waitIdle();
+        allocator.free(results);
+    }
 
     if (items.len == 0) return results;
 

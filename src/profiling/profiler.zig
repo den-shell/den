@@ -71,7 +71,8 @@ pub const ProfileEvent = struct {
 pub const Profiler = struct {
     allocator: std.mem.Allocator,
     events: std.array_list.Managed(ProfileEvent),
-    enabled: bool,
+    enabled: std.atomic.Value(bool),
+    event_count: std.atomic.Value(usize),
     output_file: ?[]const u8,
     start_time: compat.Instant,
     mutex: compat.Mutex,
@@ -81,7 +82,8 @@ pub const Profiler = struct {
         profiler.* = .{
             .allocator = allocator,
             .events = std.array_list.Managed(ProfileEvent).init(allocator),
-            .enabled = false,
+            .enabled = std.atomic.Value(bool).init(false),
+            .event_count = std.atomic.Value(usize).init(0),
             .output_file = null,
             .start_time = compat.Instant.now() catch std.mem.zeroes(compat.Instant),
             .mutex = .{},
@@ -98,20 +100,20 @@ pub const Profiler = struct {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        self.enabled = true;
         self.output_file = output_file;
         self.start_time = compat.Instant.now() catch std.mem.zeroes(compat.Instant);
+        self.enabled.store(true, .release);
     }
 
     pub fn disable(self: *Profiler) void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
-        self.enabled = false;
+        self.enabled.store(false, .release);
     }
 
     pub fn isEnabled(self: *const Profiler) bool {
-        return self.enabled;
+        return self.enabled.load(.acquire);
     }
 
     pub fn recordEvent(
@@ -120,10 +122,11 @@ pub const Profiler = struct {
         category: ProfileEvent.Category,
         duration_ns: i64,
     ) !void {
-        if (!self.enabled) return;
+        if (!self.enabled.load(.acquire)) return;
 
         self.mutex.lock();
         defer self.mutex.unlock();
+        if (!self.enabled.load(.acquire)) return;
 
         const now = compat.Instant.now() catch std.mem.zeroes(compat.Instant);
         const event = ProfileEvent{
@@ -135,6 +138,7 @@ pub const Profiler = struct {
         };
 
         try self.events.append(event);
+        self.event_count.store(self.events.items.len, .release);
     }
 
     pub fn beginZone(self: *Profiler, name: []const u8) ProfileZone {
@@ -246,10 +250,11 @@ pub const Profiler = struct {
             const ts_us = @divFloor(event.timestamp, 1000);
             const dur_us = @divFloor(event.duration_ns, 1000);
 
+            try writer.interface.writeAll("  {\"name\": ");
+            try writeJsonEscapedString(&writer.interface, event.name);
             try writer.interface.print(
-                \\  {{"name": "{s}", "cat": "{s}", "ph": "X", "ts": {d}, "dur": {d}, "pid": 1, "tid": {d}}}
+                \\, "cat": "{s}", "ph": "X", "ts": {d}, "dur": {d}, "pid": 1, "tid": {d}}}
             , .{
-                event.name,
                 event.category.toString(),
                 ts_us,
                 dur_us,
@@ -266,18 +271,38 @@ pub const Profiler = struct {
         try writer.interface.writeAll("]\n");
     }
 
+    fn writeJsonEscapedString(writer: anytype, text: []const u8) !void {
+        try writer.writeAll("\"");
+        for (text) |c| {
+            switch (c) {
+                '"' => try writer.writeAll("\\\""),
+                '\\' => try writer.writeAll("\\\\"),
+                '\n' => try writer.writeAll("\\n"),
+                '\r' => try writer.writeAll("\\r"),
+                '\t' => try writer.writeAll("\\t"),
+                else => if (c < 0x20) {
+                    try writer.print("\\u{x:0>4}", .{c});
+                } else {
+                    try writer.writeByte(c);
+                },
+            }
+        }
+        try writer.writeAll("\"");
+    }
+
     /// Clear all collected events
     pub fn clear(self: *Profiler) void {
         self.mutex.lock();
         defer self.mutex.unlock();
 
         self.events.clearRetainingCapacity();
+        self.event_count.store(0, .release);
         self.start_time = compat.Instant.now() catch std.mem.zeroes(compat.Instant);
     }
 
-    /// Get event count
+    /// Get event count (race-free atomic read)
     pub fn getEventCount(self: *const Profiler) usize {
-        return self.events.items.len;
+        return self.event_count.load(.acquire);
     }
 };
 
