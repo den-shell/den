@@ -927,7 +927,7 @@ pub const Tokenizer = struct {
             if (in_single_quote and subst_depth == 0 and brace_depth == 0 and !in_backtick and (char == '$' or char == '`')) {
                 try word_buf.append(self.allocator, '\\');
                 try word_buf.append(self.allocator, char);
-            } else if ((in_single_quote or in_double_quote) and subst_depth == 0 and brace_depth == 0 and !in_backtick and (char == '*' or char == '?' or char == '[')) {
+            } else if ((in_single_quote or in_double_quote) and subst_depth == 0 and brace_depth == 0 and !in_backtick and (char == '*' or char == '?' or char == '[' or char == '{')) {
                 if ((char == '?' or char == '*') and word_buf.items.len > 0 and word_buf.items[word_buf.items.len - 1] == '$') {
                     try word_buf.append(self.allocator, char);
                 } else {

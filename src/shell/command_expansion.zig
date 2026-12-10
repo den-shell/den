@@ -541,8 +541,8 @@ pub fn expandCommand(self: *Shell, cmd: *types.ParsedCommand) !void {
     cmd.expanded = true;
 }
 
-/// Strip backslash escapes before glob metacharacters (*, ?, [)
-/// These are added by the tokenizer for quoted glob chars to prevent expansion
+/// Strip backslash escapes before glob/brace metacharacters (*, ?, [, {)
+/// These are added by the tokenizer for quoted metacharacters to prevent expansion
 pub fn stripGlobEscapes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     if (std.mem.indexOfScalar(u8, input, '\\') == null) {
         return allocator.dupe(u8, input);
@@ -552,7 +552,7 @@ pub fn stripGlobEscapes(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
     var i: usize = 0;
     while (i < input.len) : (i += 1) {
         if (input[i] == '\\' and i + 1 < input.len and
-            (input[i + 1] == '*' or input[i + 1] == '?' or input[i + 1] == '['))
+            (input[i + 1] == '*' or input[i + 1] == '?' or input[i + 1] == '[' or input[i + 1] == '{'))
         {
             // Skip the backslash, keep the metacharacter as literal
             i += 1;

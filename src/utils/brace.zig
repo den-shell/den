@@ -76,21 +76,37 @@ pub const BraceExpander = struct {
         return self.expandAllRecursive(expanded, remaining_budget);
     }
 
-    /// Find the outermost matching braces, handling nesting
+    /// Find the outermost matching unescaped braces, handling nesting
     fn findOutermostBraces(self: *BraceExpander, input: []const u8) ?struct { start: usize, end: usize } {
         _ = self;
-        const brace_start = std.mem.indexOfScalar(u8, input, '{') orelse return null;
+        var brace_start: ?usize = null;
+        var i: usize = 0;
+        while (i < input.len) : (i += 1) {
+            if (input[i] == '\\' and i + 1 < input.len) {
+                i += 1;
+                continue;
+            }
+            if (input[i] == '{') {
+                brace_start = i;
+                break;
+            }
+        }
+        const start = brace_start orelse return null;
 
         // Find matching closing brace, counting nesting level
         var depth: usize = 1;
-        var pos = brace_start + 1;
+        var pos = start + 1;
         while (pos < input.len) : (pos += 1) {
+            if (input[pos] == '\\' and pos + 1 < input.len) {
+                pos += 1;
+                continue;
+            }
             if (input[pos] == '{') {
                 depth += 1;
             } else if (input[pos] == '}') {
                 depth -= 1;
                 if (depth == 0) {
-                    return .{ .start = brace_start, .end = pos };
+                    return .{ .start = start, .end = pos };
                 }
             }
         }
