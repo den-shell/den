@@ -162,7 +162,6 @@ pub fn dispatchBuiltin(self: *Shell, cmd: *types.ParsedCommand) !DispatchResult 
     }
     if (std.mem.eql(u8, name, "printf")) {
         try shell_mod.builtinPrintf(self, cmd);
-        self.last_exit_code = 0;
         return .handled;
     }
     if (std.mem.eql(u8, name, "mapfile") or std.mem.eql(u8, name, "readarray")) {

@@ -101,7 +101,7 @@ fn printWithEscapes(s: []const u8) !void {
                     i += 2;
                 },
                 '0' => {
-                    var val: u8 = 0;
+                    var val: u16 = 0;
                     var j: usize = i + 2;
                     var count: usize = 0;
                     while (j < s.len and count < 3) : (j += 1) {
@@ -113,7 +113,7 @@ fn printWithEscapes(s: []const u8) !void {
                         }
                     }
                     if (count > 0) {
-                        try IO.print("{c}", .{val});
+                        try IO.print("{c}", .{@as(u8, @truncate(val))});
                         i = j;
                     } else {
                         try IO.print("{c}", .{s[i]});
@@ -184,12 +184,13 @@ fn printWithEscapes(s: []const u8) !void {
                     }
                 },
                 'U' => {
-                    var codepoint: u21 = 0;
+                    var codepoint: u32 = 0;
                     var hex_count: usize = 0;
+                    var overflowed = false;
                     var k: usize = i + 2;
                     while (k < s.len and hex_count < 8) : (k += 1) {
                         const c = s[k];
-                        const digit: u21 = if (c >= '0' and c <= '9')
+                        const digit: u32 = if (c >= '0' and c <= '9')
                             c - '0'
                         else if (c >= 'a' and c <= 'f')
                             c - 'a' + 10
@@ -197,12 +198,22 @@ fn printWithEscapes(s: []const u8) !void {
                             c - 'A' + 10
                         else
                             break;
-                        codepoint = codepoint * 16 + digit;
+                        const next_cp = codepoint *| 16 +| digit;
+                        if (next_cp > 0x10FFFF) {
+                            overflowed = true;
+                        } else {
+                            codepoint = next_cp;
+                        }
                         hex_count += 1;
                     }
                     if (hex_count > 0) {
+                        if (overflowed) {
+                            try IO.print("\xEF\xBF\xBD", .{});
+                            i = k;
+                            continue;
+                        }
                         var utf8_buf: [4]u8 = undefined;
-                        const utf8_len = std.unicode.utf8Encode(codepoint, &utf8_buf) catch {
+                        const utf8_len = std.unicode.utf8Encode(@intCast(codepoint), &utf8_buf) catch {
                             // Output U+FFFD replacement character for invalid codepoints
                             try IO.print("\xEF\xBF\xBD", .{});
                             i = k;
@@ -280,9 +291,10 @@ pub fn printf(command: *types.ParsedCommand) !i32 {
                 // '+' takes precedence over ' ' (C printf semantics).
                 const sign_prefix: u8 = if (force_sign) '+' else if (space_sign) ' ' else 0;
 
-                // Parse width
+                // Parse width (saturating/capped to prevent overflow/OOM)
+                const max_printf_pad: usize = 1_000_000;
                 while (j < format.len and format[j] >= '0' and format[j] <= '9') {
-                    width = width * 10 + (format[j] - '0');
+                    width = @min(width *| 10 +| (format[j] - '0'), max_printf_pad);
                     j += 1;
                 }
 
@@ -292,7 +304,7 @@ pub fn printf(command: *types.ParsedCommand) !i32 {
                     precision = 0;
                     has_precision = true;
                     while (j < format.len and format[j] >= '0' and format[j] <= '9') {
-                        precision = precision * 10 + (format[j] - '0');
+                        precision = @min(precision *| 10 +| (format[j] - '0'), max_printf_pad);
                         j += 1;
                     }
                 }
@@ -440,7 +452,7 @@ pub fn printf(command: *types.ParsedCommand) !i32 {
                     'v' => try IO.print("\x0b", .{}),
                     'e' => try IO.print("\x1b", .{}),
                     '0' => {
-                        var val: u8 = 0;
+                        var val: u16 = 0;
                         var k: usize = i + 2;
                         var count: usize = 0;
                         while (k < format.len and count < 3) : (k += 1) {
@@ -449,7 +461,7 @@ pub fn printf(command: *types.ParsedCommand) !i32 {
                                 count += 1;
                             } else break;
                         }
-                        try IO.print("{c}", .{val});
+                        try IO.print("{c}", .{@as(u8, @truncate(val))});
                         i = k;
                         continue;
                     },
