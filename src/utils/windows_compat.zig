@@ -11,6 +11,7 @@ pub const STD_OUTPUT_HANDLE: windows.DWORD = @bitCast(@as(i32, -11));
 pub const STD_ERROR_HANDLE: windows.DWORD = @bitCast(@as(i32, -12));
 pub const WAIT_OBJECT_0: windows.DWORD = 0;
 pub const WAIT_TIMEOUT: windows.DWORD = 258;
+pub const FILE_END: windows.DWORD = 2;
 
 pub const COORD = extern struct {
     X: i16,
@@ -93,7 +94,22 @@ const kernel32 = struct {
         handle: windows.HANDLE,
         milliseconds: windows.DWORD,
     ) callconv(std.builtin.CallingConvention.winapi) windows.DWORD;
+    extern "kernel32" fn SetFilePointerEx(
+        handle: windows.HANDLE,
+        distance_to_move: i64,
+        new_file_pointer: ?*i64,
+        move_method: windows.DWORD,
+    ) callconv(std.builtin.CallingConvention.winapi) windows.BOOL;
 };
+
+pub fn SetFilePointerEx(
+    handle: windows.HANDLE,
+    distance_to_move: i64,
+    new_file_pointer: ?*i64,
+    move_method: windows.DWORD,
+) c_int {
+    return @intFromBool(kernel32.SetFilePointerEx(handle, distance_to_move, new_file_pointer, move_method).toBool());
+}
 
 pub fn ReadFile(
     handle: windows.HANDLE,

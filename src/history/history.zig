@@ -17,10 +17,78 @@ fn sanitizeEntry(line: []const u8) ?[]const u8 {
     const trimmed = std.mem.trim(u8, line, &std.ascii.whitespace);
     if (trimmed.len == 0) return null;
     for (trimmed) |c| {
-        if (c < 0x20 and c != '\t') return null; // NUL padding or binary junk
+        if (c < 0x20 and c != '\t' and c != '\n') return null; // NUL padding or binary junk
     }
     return trimmed;
 }
+
+/// Write a single history entry, escaping embedded newlines with a trailing
+/// backslash (`\\\n`, matching zsh's continuation format) so multi-line
+/// commands round-trip losslessly while single-line commands stay identical.
+fn writeEncodedEntry(file: std.Io.File, entry: []const u8) !void {
+    var start: usize = 0;
+    for (entry, 0..) |c, idx| {
+        if (c == '\n') {
+            if (idx > start) try file.writeStreamingAll(std.Options.debug_io, entry[start..idx]);
+            try file.writeStreamingAll(std.Options.debug_io, "\\\n");
+            start = idx + 1;
+        }
+    }
+    if (start < entry.len) try file.writeStreamingAll(std.Options.debug_io, entry[start..]);
+    try file.writeStreamingAll(std.Options.debug_io, "\n");
+}
+
+fn hasUnescapedTrailingBackslash(line: []const u8) bool {
+    var count: usize = 0;
+    var i = line.len;
+    while (i > 0 and line[i - 1] == '\\') : (i -= 1) {
+        count += 1;
+    }
+    return (count % 2) == 1;
+}
+
+const HistoryFileLock = struct {
+    fd: if (builtin.os.tag == .windows) void else std.posix.fd_t,
+    active: bool,
+
+    const c_flock = if (builtin.os.tag == .windows) struct {
+        fn flock(_: c_int, _: c_int) c_int {
+            return -1;
+        }
+    }.flock else struct {
+        extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+    }.flock;
+    const LOCK_EX: c_int = 2;
+    const LOCK_UN: c_int = 8;
+
+    fn acquire(history_file_path: []const u8) HistoryFileLock {
+        if (comptime builtin.os.tag == .windows) return .{ .fd = {}, .active = false };
+        var lock_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const lock_slice = std.fmt.bufPrint(&lock_buf, "{s}.lock\x00", .{history_file_path}) catch {
+            return .{ .fd = -1, .active = false };
+        };
+        const lock_path: [*:0]const u8 = @ptrCast(lock_slice.ptr);
+        const fd = std.c.open(
+            lock_path,
+            .{ .ACCMODE = .RDWR, .CREAT = true },
+            @as(std.c.mode_t, 0o600),
+        );
+        if (fd < 0) return .{ .fd = -1, .active = false };
+        if (c_flock(fd, LOCK_EX) != 0) {
+            _ = std.c.close(fd);
+            return .{ .fd = -1, .active = false };
+        }
+        return .{ .fd = fd, .active = true };
+    }
+
+    fn release(self: *HistoryFileLock) void {
+        if (comptime builtin.os.tag == .windows) return;
+        if (!self.active) return;
+        _ = c_flock(self.fd, LOCK_UN);
+        _ = std.c.close(self.fd);
+        self.active = false;
+    }
+};
 
 /// Read up to `max_size` bytes from the end of `file`, returning whole lines.
 /// A partial first line (from landing mid-command) is dropped. Caller owns the
@@ -211,16 +279,58 @@ pub const History = struct {
             }
         }
 
+        // Parse physical lines into logical commands (rejoining `\\\n` continuations)
+        var logical_cmds = std.ArrayList([]u8).empty;
+        defer {
+            for (logical_cmds.items) |cmd| allocator.free(cmd);
+            logical_cmds.deinit(allocator);
+        }
+
+        var current_cmd = std.ArrayList(u8).empty;
+        defer current_cmd.deinit(allocator);
+        var continuing = false;
+
+        var line_iter = std.mem.splitScalar(u8, content, '\n');
+        while (line_iter.next()) |raw_line| {
+            const line = if (raw_line.len > 0 and raw_line[raw_line.len - 1] == '\r')
+                raw_line[0 .. raw_line.len - 1]
+            else
+                raw_line;
+
+            if (hasUnescapedTrailingBackslash(line)) {
+                try current_cmd.appendSlice(allocator, line[0 .. line.len - 1]);
+                try current_cmd.append(allocator, '\n');
+                continuing = true;
+            } else if (continuing) {
+                try current_cmd.appendSlice(allocator, line);
+                continuing = false;
+                if (sanitizeEntry(current_cmd.items)) |sanitized| {
+                    try logical_cmds.append(allocator, try allocator.dupe(u8, sanitized));
+                }
+                current_cmd.clearRetainingCapacity();
+            } else {
+                if (sanitizeEntry(line)) |sanitized| {
+                    try logical_cmds.append(allocator, try allocator.dupe(u8, sanitized));
+                }
+            }
+        }
+        if (continuing and current_cmd.items.len > 0) {
+            if (sanitizeEntry(current_cmd.items)) |sanitized| {
+                try logical_cmds.append(allocator, try allocator.dupe(u8, sanitized));
+            }
+        }
+
         // Collect the entries to keep, newest first, stopping once the buffer's
-        // remaining capacity is full. Keys borrow `buffer`, which outlives `seen`.
+        // remaining capacity is full. Keys borrow `logical_cmds`, which outlives `seen`.
         const capacity = history.len - history_count.*;
         var newest_first = std.array_list.Managed([]const u8).init(allocator);
         defer newest_first.deinit();
 
-        var iter = std.mem.splitBackwardsScalar(u8, content, '\n');
-        while (iter.next()) |line| {
+        var r_idx = logical_cmds.items.len;
+        while (r_idx > 0) {
+            r_idx -= 1;
             if (newest_first.items.len >= capacity) break;
-            const entry = sanitizeEntry(line) orelse continue;
+            const entry = logical_cmds.items[r_idx];
             if (seen.contains(entry)) continue;
             try seen.put(entry, {});
             try newest_first.append(entry);
@@ -236,7 +346,7 @@ pub const History = struct {
         }
     }
 
-    /// Save the entire history buffer to the history file.
+    /// Save the entire history buffer to the history file with 0o600 permissions.
     ///
     /// Written to a sibling temp file and renamed into place: a half-written
     /// history file is worse than a stale one, and an in-place truncate races
@@ -248,15 +358,22 @@ pub const History = struct {
             return saveInPlace(history, history_file_path);
         };
 
+        const perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+            .default_file
+        else
+            std.Io.File.Permissions.fromMode(0o600);
+
         {
-            const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, tmp_path, .{});
+            const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, tmp_path, .{
+                .truncate = true,
+                .permissions = perms,
+            });
             defer file.close(std.Options.debug_io);
             errdefer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_path) catch {};
 
             for (history) |maybe_entry| {
                 if (maybe_entry) |entry| {
-                    try file.writeStreamingAll(std.Options.debug_io, entry);
-                    try file.writeStreamingAll(std.Options.debug_io, "\n");
+                    try writeEncodedEntry(file, entry);
                 }
             }
         }
@@ -266,13 +383,19 @@ pub const History = struct {
     }
 
     fn saveInPlace(history: []?[]const u8, history_file_path: []const u8) !void {
-        const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, history_file_path, .{});
+        const perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+            .default_file
+        else
+            std.Io.File.Permissions.fromMode(0o600);
+        const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, history_file_path, .{
+            .truncate = true,
+            .permissions = perms,
+        });
         defer file.close(std.Options.debug_io);
 
         for (history) |maybe_entry| {
             if (maybe_entry) |entry| {
-                try file.writeStreamingAll(std.Options.debug_io, entry);
-                try file.writeStreamingAll(std.Options.debug_io, "\n");
+                try writeEncodedEntry(file, entry);
             }
         }
     }
@@ -281,9 +404,7 @@ pub const History = struct {
     ///
     /// Opened O_APPEND and written with a single writev so that shells running
     /// side by side can't overwrite each other's commands or split one command
-    /// across two lines. The previous open+lseek+two-writes sequence could do
-    /// both, and writing at a stale offset into a file another shell had just
-    /// truncated is what left runs of NUL bytes in the file.
+    /// across two lines.
     pub fn appendToFile(history_file_path: []const u8, command: []const u8) !void {
         if (builtin.os.tag != .windows) {
             var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
@@ -300,16 +421,33 @@ pub const History = struct {
             if (fd < 0) return error.OpenFailed;
             defer _ = std.c.close(fd);
 
-            var iov = [_]std.posix.iovec_const{
-                .{ .base = command.ptr, .len = command.len },
-                .{ .base = "\n", .len = 1 },
-            };
-            const want: isize = @intCast(command.len + 1);
-            if (std.c.writev(fd, &iov, 2) != want) return error.WriteFailed;
+            if (std.mem.indexOfScalar(u8, command, '\n') == null) {
+                var iov = [_]std.posix.iovec_const{
+                    .{ .base = command.ptr, .len = command.len },
+                    .{ .base = "\n", .len = 1 },
+                };
+                const want: isize = @intCast(command.len + 1);
+                if (std.c.writev(fd, &iov, 2) != want) return error.WriteFailed;
+                return;
+            }
+
+            // Encode multi-line commands with `\\\n` into a single contiguous write.
+            var encoded = std.ArrayList(u8).empty;
+            defer encoded.deinit(std.heap.c_allocator);
+            for (command) |c| {
+                if (c == '\n') {
+                    try encoded.appendSlice(std.heap.c_allocator, "\\\n");
+                } else {
+                    try encoded.append(std.heap.c_allocator, c);
+                }
+            }
+            try encoded.append(std.heap.c_allocator, '\n');
+            const want: isize = @intCast(encoded.items.len);
+            if (std.c.write(fd, encoded.items.ptr, encoded.items.len) != want) return error.WriteFailed;
             return;
         }
 
-        // Windows: no O_APPEND equivalent here, so keep the seek-to-end path.
+        // Windows: open or create, then seek explicitly to EOF before writing.
         const file = std.Io.Dir.cwd().openFile(
             std.Options.debug_io,
             history_file_path,
@@ -324,24 +462,22 @@ pub const History = struct {
         };
         defer file.close(std.Options.debug_io);
 
-        // Append the command
-        try file.writeStreamingAll(std.Options.debug_io, command);
-        try file.writeStreamingAll(std.Options.debug_io, "\n");
+        _ = @import("windows_compat").SetFilePointerEx(file.handle, 0, null, @import("windows_compat").FILE_END);
+        try writeEncodedEntry(file, command);
     }
 
-    /// Rewrite the history file from its own contents: newest occurrence of each
-    /// command wins, capped at `max_entries`, written atomically.
-    ///
-    /// Deliberately does *not* dump the calling shell's in-memory buffer. Every
-    /// command is already appended as it runs, so a shell that has been open for
-    /// hours holds a stale snapshot; writing that back on exit silently deleted
-    /// everything the user's other shells had run in the meantime.
+    /// Rewrite the history file from its own contents under an exclusive lock:
+    /// newest occurrence of each command wins, capped at `max_entries`, written
+    /// atomically with `0o600` permissions.
     pub fn compactFile(
         allocator: std.mem.Allocator,
         history_file_path: []const u8,
         max_entries: usize,
     ) !void {
         if (max_entries == 0) return;
+
+        var lock = HistoryFileLock.acquire(history_file_path);
+        defer lock.release();
 
         const entries = try allocator.alloc(?[]const u8, max_entries);
         defer allocator.free(entries);
@@ -410,29 +546,12 @@ pub const History = struct {
         allocator.free(history_file_path);
     }
 
-    /// Fast hash-based exact match search - O(1) average case
-    /// Returns the index of the entry if found, null otherwise.
+    /// Search for the most recent exact match in the chronological history array.
     pub fn fastExactSearch(history: []?[]const u8, history_count: usize, query: []const u8) ?usize {
         if (query.len == 0 or history_count == 0) return null;
 
-        // Compute hash for O(1) lookup hint
-        var h: u32 = 5381;
-        for (query) |c| {
-            h = ((h << 5) +% h) +% c;
-        }
-        const hash_idx = h % @min(history_count, 256);
-
-        // Check hash position first (likely match)
-        if (hash_idx < history_count) {
-            if (history[hash_idx]) |entry| {
-                if (std.mem.eql(u8, entry, query)) {
-                    return hash_idx;
-                }
-            }
-        }
-
-        // Fall back to linear search from end (most recent first)
-        var i = history_count;
+        // Search backwards from most recent entry
+        var i = @min(history_count, history.len);
         while (i > 0) {
             i -= 1;
             if (history[i]) |entry| {
@@ -724,6 +843,7 @@ test "compactFile keeps newest duplicates and drops corrupt lines" {
     const allocator = std.testing.allocator;
     const tmp_name = "den_test_history_compact.tmp";
     defer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_name) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_name ++ ".lock") catch {};
 
     {
         const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, tmp_name, .{});
@@ -744,6 +864,7 @@ test "compactFile does not roll back commands appended by another shell" {
     const allocator = std.testing.allocator;
     const tmp_name = "den_test_history_concurrent.tmp";
     defer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_name) catch {};
+    defer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_name ++ ".lock") catch {};
 
     // A shell that started long ago holds this snapshot.
     var stale: [8]?[]const u8 = @splat(null);

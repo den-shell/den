@@ -3,7 +3,6 @@ const io = std.testing.io;
 
 /// Test utilities for Den shell tests
 /// Provides helpers for temporary files, process mocking, and test assertions
-
 /// Helper to get millisecond timestamp for Zig 0.16 compatibility
 fn getMilliTimestamp() i64 {
     var ts: std.c.timespec = undefined;
@@ -239,7 +238,6 @@ pub const ShellFixture = struct {
 
     /// Execute a command and capture output
     pub fn exec(self: *ShellFixture, command: []const u8) !struct { stdout: []const u8, stderr: []const u8, exit_code: u8 } {
-
         const args = [_][]const u8{ "sh", "-c", command };
 
         var env_map = std.process.Environ.Map.init(self.allocator);
@@ -580,7 +578,18 @@ pub const DenShellFixture = struct {
         const abs_binary = try self.absBinary();
         defer self.allocator.free(abs_binary);
 
-        // Started in the temp directory so a den.jsonc there is read at startup.
+        // Pass --config explicitly when the test fixture seeded a den.jsonc in
+        // its temp directory (Den deliberately refuses to auto-load untrusted
+        // CWD config files).
+        const cfg_path = try std.fs.path.join(self.allocator, &.{ self.temp_dir.path, "den.jsonc" });
+        defer self.allocator.free(cfg_path);
+        const has_cfg = blk: {
+            std.Io.Dir.cwd().access(io, cfg_path, .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (has_cfg) {
+            return self.spawnDen(&[_][]const u8{ abs_binary, "--config", cfg_path, "-c", command }, self.temp_dir.path);
+        }
         return self.spawnDen(&[_][]const u8{ abs_binary, "-c", command }, self.temp_dir.path);
     }
 
@@ -648,7 +657,6 @@ pub const DenShellFixture = struct {
         cwd: ?[]const u8,
         budget_ms: u64,
     ) !Result {
-
         var child = try std.process.spawn(io, .{
             .argv = args,
             .cwd = if (cwd) |dir| .{ .path = dir } else .inherit,

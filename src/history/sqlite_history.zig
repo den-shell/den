@@ -1,5 +1,5 @@
 const std = @import("std");
-const compat = @import("compat");
+const builtin = @import("builtin");
 const posix = std.posix;
 
 /// Structured history entry with rich metadata.
@@ -106,6 +106,17 @@ pub const StructuredHistory = struct {
 
         try self.entries.append(self.allocator, entry);
 
+        // Enforce max_entries cap in memory so long sessions stay bounded.
+        if (self.max_entries > 0 and self.entries.items.len > self.max_entries) {
+            const excess = self.entries.items.len - self.max_entries;
+            for (self.entries.items[0..excess]) |old| {
+                old.deinit(self.allocator);
+            }
+            const remaining = self.entries.items[excess..];
+            std.mem.copyForwards(HistoryEntry, self.entries.items[0..remaining.len], remaining);
+            self.entries.shrinkRetainingCapacity(remaining.len);
+        }
+
         // Persist by appending one JSON line to the file.
         self.appendEntryToFile(entry) catch |err| {
             // Best-effort persistence; log but do not propagate.
@@ -113,7 +124,8 @@ pub const StructuredHistory = struct {
         };
     }
 
-    /// Load all entries from the .jsonl file into memory.
+    /// Load entries from the tail of the .jsonl file into memory so oversized
+    /// files keep the newest entries instead of silently dropping them.
     pub fn load(self: *StructuredHistory) !void {
         const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, self.file_path, .{}) catch |err| {
             if (err == error.FileNotFound) return;
@@ -121,19 +133,44 @@ pub const StructuredHistory = struct {
         };
         defer file.close(std.Options.debug_io);
 
-        const max_size: usize = 10 * 1024 * 1024; // 10 MB cap
+        const max_size: u64 = 10 * 1024 * 1024; // 10 MB tail cap
         const file_size = (try file.stat(std.Options.debug_io)).size;
-        const read_size: usize = @min(file_size, max_size);
+        if (file_size == 0) return;
+
+        const start_offset: u64 = if (file_size > max_size) file_size - max_size else 0;
+        if (start_offset > 0) {
+            if (comptime builtin.os.tag == .windows) {
+                _ = @import("windows_compat").SetFilePointerEx(file.handle, @intCast(start_offset), null, 0);
+            } else {
+                _ = std.c.lseek(file.handle, @intCast(start_offset), std.c.SEEK.SET);
+            }
+        }
+
+        const read_size: usize = @intCast(file_size - start_offset);
         const buffer = try self.allocator.alloc(u8, read_size);
         defer self.allocator.free(buffer);
 
         var total_read: usize = 0;
         while (total_read < read_size) {
-            const bytes_read = try posix.read(file.handle, buffer[total_read..]);
+            const bytes_read = if (comptime builtin.os.tag == .windows)
+                file.readStreaming(std.Options.debug_io, &.{buffer[total_read..]}) catch |err| switch (err) {
+                    error.EndOfStream => 0,
+                    else => return err,
+                }
+            else
+                try posix.read(file.handle, buffer[total_read..]);
             if (bytes_read == 0) break;
             total_read += bytes_read;
         }
-        const content = buffer[0..total_read];
+        var content = buffer[0..total_read];
+        // Drop partial first line when we sought into the middle of the file.
+        if (start_offset > 0) {
+            if (std.mem.indexOfScalar(u8, content, '\n')) |nl| {
+                content = content[nl + 1 ..];
+            } else {
+                return;
+            }
+        }
 
         var iter = std.mem.splitScalar(u8, content, '\n');
         while (iter.next()) |line| {
@@ -145,6 +182,16 @@ pub const StructuredHistory = struct {
             } else |_| {
                 // Skip malformed lines silently.
             }
+        }
+
+        if (self.max_entries > 0 and self.entries.items.len > self.max_entries) {
+            const excess = self.entries.items.len - self.max_entries;
+            for (self.entries.items[0..excess]) |old| {
+                old.deinit(self.allocator);
+            }
+            const remaining = self.entries.items[excess..];
+            std.mem.copyForwards(HistoryEntry, self.entries.items[0..remaining.len], remaining);
+            self.entries.shrinkRetainingCapacity(remaining.len);
         }
     }
 
@@ -278,16 +325,14 @@ pub const StructuredHistory = struct {
         try self.rewriteFile();
     }
 
-    /// Remove all history entries and truncate the backing file.
+    /// Remove all history entries and atomically truncate the backing file (0o600).
     pub fn clear(self: *StructuredHistory) !void {
         for (self.entries.items) |entry| {
             entry.deinit(self.allocator);
         }
         self.entries.clearRetainingCapacity();
 
-        // Truncate the file by creating it anew.
-        const file = std.Io.Dir.cwd().createFile(std.Options.debug_io, self.file_path, .{}) catch return;
-        file.close(std.Options.debug_io);
+        try self.rewriteFile();
     }
 
     // ------------------------------------------------------------------
@@ -323,6 +368,7 @@ pub const StructuredHistory = struct {
             .ignore_unknown_fields = true,
             .allocate = .alloc_always,
         }) catch return error.InvalidJson;
+        defer parsed.deinit();
 
         const v = parsed.value;
 
@@ -333,9 +379,6 @@ pub const StructuredHistory = struct {
         errdefer allocator.free(cwd);
         const sid = try allocator.dupe(u8, v.session_id);
         errdefer allocator.free(sid);
-
-        // Free the JSON parser's arena now that we have our own copies.
-        parsed.deinit();
 
         return HistoryEntry{
             .command = command,
@@ -365,29 +408,114 @@ pub const StructuredHistory = struct {
         const json_line = try entryToJson(self.allocator, entry);
         defer self.allocator.free(json_line);
 
+        if (comptime builtin.os.tag != .windows) {
+            var path_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (self.file_path.len >= path_buf.len) return error.NameTooLong;
+            @memcpy(path_buf[0..self.file_path.len], self.file_path);
+            path_buf[self.file_path.len] = 0;
+            const path_z: [*:0]const u8 = @ptrCast(&path_buf);
+
+            const fd = std.c.open(
+                path_z,
+                .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true },
+                @as(std.c.mode_t, 0o600),
+            );
+            if (fd < 0) return error.OpenFailed;
+            defer _ = std.c.close(fd);
+
+            var iov = [_]std.posix.iovec_const{
+                .{ .base = json_line.ptr, .len = json_line.len },
+                .{ .base = "\n", .len = 1 },
+            };
+            const want: isize = @intCast(json_line.len + 1);
+            if (std.c.writev(fd, &iov, 2) != want) return error.WriteFailed;
+            return;
+        }
+
         const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, self.file_path, .{ .mode = .write_only }) catch blk: {
-            // File may not exist yet; create it.
             break :blk try std.Io.Dir.cwd().createFile(std.Options.debug_io, self.file_path, .{});
         };
         defer file.close(std.Options.debug_io);
 
-        // Seek to end.
-        _ = std.c.lseek(file.handle, 0, std.c.SEEK.END);
-
+        _ = @import("windows_compat").SetFilePointerEx(file.handle, 0, null, @import("windows_compat").FILE_END);
         try file.writeStreamingAll(std.Options.debug_io, json_line);
         try file.writeStreamingAll(std.Options.debug_io, "\n");
     }
 
     fn rewriteFile(self: *StructuredHistory) !void {
-        const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, self.file_path, .{});
-        defer file.close(std.Options.debug_io);
+        const perms: std.Io.File.Permissions = if (comptime builtin.os.tag == .windows)
+            .default_file
+        else
+            std.Io.File.Permissions.fromMode(0o600);
 
-        for (self.entries.items) |entry| {
-            const json_line = try entryToJson(self.allocator, entry);
-            defer self.allocator.free(json_line);
-            try file.writeStreamingAll(std.Options.debug_io, json_line);
-            try file.writeStreamingAll(std.Options.debug_io, "\n");
+        // Lock via sibling .lock file on POSIX while rewriting atomically.
+        const c_flock = if (builtin.os.tag == .windows) struct {
+            fn flock(_: c_int, _: c_int) c_int {
+                return -1;
+            }
+        }.flock else struct {
+            extern "c" fn flock(fd: c_int, operation: c_int) c_int;
+        }.flock;
+        const LOCK_EX: c_int = 2;
+        const LOCK_UN: c_int = 8;
+
+        var lock_fd: if (builtin.os.tag == .windows) void else posix.fd_t = if (comptime builtin.os.tag == .windows) {} else -1;
+        defer if (comptime builtin.os.tag != .windows) {
+            if (lock_fd >= 0) {
+                _ = c_flock(lock_fd, LOCK_UN);
+                _ = std.c.close(lock_fd);
+            }
+        };
+        if (comptime builtin.os.tag != .windows) {
+            var lock_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            if (std.fmt.bufPrint(&lock_buf, "{s}.lock\x00", .{self.file_path})) |lock_slice| {
+                const lock_z: [*:0]const u8 = @ptrCast(lock_slice.ptr);
+                const fd = std.c.open(lock_z, .{ .ACCMODE = .RDWR, .CREAT = true }, @as(std.c.mode_t, 0o600));
+                if (fd >= 0) {
+                    if (c_flock(fd, LOCK_EX) == 0) {
+                        lock_fd = fd;
+                    } else {
+                        _ = std.c.close(fd);
+                    }
+                }
+            } else |_| {}
         }
+
+        var tmp_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const pid = if (comptime builtin.os.tag == .windows) @as(i32, 0) else std.c.getpid();
+        const tmp_path = std.fmt.bufPrint(&tmp_buf, "{s}.tmp.{d}", .{ self.file_path, pid }) catch {
+            const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, self.file_path, .{
+                .truncate = true,
+                .permissions = perms,
+            });
+            defer file.close(std.Options.debug_io);
+            for (self.entries.items) |entry| {
+                const json_line = try entryToJson(self.allocator, entry);
+                defer self.allocator.free(json_line);
+                try file.writeStreamingAll(std.Options.debug_io, json_line);
+                try file.writeStreamingAll(std.Options.debug_io, "\n");
+            }
+            return;
+        };
+
+        {
+            const file = try std.Io.Dir.cwd().createFile(std.Options.debug_io, tmp_path, .{
+                .truncate = true,
+                .permissions = perms,
+            });
+            defer file.close(std.Options.debug_io);
+            errdefer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_path) catch {};
+
+            for (self.entries.items) |entry| {
+                const json_line = try entryToJson(self.allocator, entry);
+                defer self.allocator.free(json_line);
+                try file.writeStreamingAll(std.Options.debug_io, json_line);
+                try file.writeStreamingAll(std.Options.debug_io, "\n");
+            }
+        }
+
+        errdefer std.Io.Dir.cwd().deleteFile(std.Options.debug_io, tmp_path) catch {};
+        try std.Io.Dir.cwd().rename(tmp_path, std.Io.Dir.cwd(), self.file_path, std.Options.debug_io);
     }
 
     fn sortMostUsed(slice: []MostUsedCommand) void {
@@ -441,13 +569,16 @@ pub const StructuredHistory = struct {
         try buf.appendSlice(allocator, formatted);
     }
 
-    /// Return the current UNIX epoch timestamp in seconds.
+    /// Return the current UNIX epoch timestamp in seconds (wall clock, not monotonic uptime).
     fn getTimestamp() i64 {
-        if (compat.Instant.now()) |instant| {
-            return @intCast(instant.timestamp.sec);
-        } else |_| {
-            return 0;
+        if (comptime builtin.os.tag == .windows) {
+            return std.Io.Clock.real.now(std.Options.debug_io).toSeconds();
         }
+        var ts: std.c.timespec = undefined;
+        if (std.c.clock_gettime(.REALTIME, &ts) == 0) {
+            return ts.sec;
+        }
+        return 0;
     }
 };
 

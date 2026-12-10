@@ -375,17 +375,26 @@ test "suffix alias: config-loaded suffix aliases work" {
     var fixture = try test_utils.DenShellFixture.init(allocator);
     defer fixture.deinit();
 
-    // The den.jsonc in the project root has suffix aliases pre-configured
-    // This test verifies they are loaded (run from project root)
-    const result = try fixture.execDirect("alias -s ts");
+    // Seed an explicit config file in the temp dir (den only loads explicit
+    // --config or user config, never untrusted CWD config files).
+    const config_path = try fixture.createFile("den.jsonc",
+        \\{
+        \\  "aliases": {
+        \\    "enabled": true,
+        \\    "suffix": [
+        \\      { "extension": "ts", "command": "bun" }
+        \\    ]
+        \\  }
+        \\}
+    );
+    defer allocator.free(config_path);
+
+    const result = try fixture.execInTempDir("alias -s ts");
     defer allocator.free(result.stdout);
     defer allocator.free(result.stderr);
 
-    // If run from project root, should have ts alias from config
-    // (this may fail if not run from project root, which is expected)
-    if (result.exit_code == 0) {
-        try test_utils.TestAssert.expectContains(result.stdout, "bun");
-    }
+    try test_utils.TestAssert.expectEqual(@as(u8, 0), result.exit_code);
+    try test_utils.TestAssert.expectContains(result.stdout, "bun");
 }
 
 // ----------------------------------------------------------------------------

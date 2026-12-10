@@ -388,8 +388,9 @@ pub const HistoryExpansion = struct {
                 }
             } else {
                 const num_str = input[1..end];
-                const n = std.fmt.parseInt(usize, num_str, 10) catch return .{ .text = null, .consumed = 0 };
-                const word = self.getWordFromCommand(command, @intCast(n));
+                const n = std.fmt.parseInt(i32, num_str, 10) catch return .{ .text = null, .consumed = 0 };
+                if (n < 0) return .{ .text = null, .consumed = 0 };
+                const word = self.getWordFromCommand(command, n);
                 if (word) |w| {
                     return .{
                         .text = try self.allocator.dupe(u8, w),
