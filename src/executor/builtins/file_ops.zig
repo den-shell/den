@@ -1005,22 +1005,29 @@ pub fn ls(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
 
             var uid_buf: [24]u8 = undefined;
             var gid_buf: [24]u8 = undefined;
-            var c_st: std.c.Stat = undefined;
-            const has_c_st = if (comptime builtin.os.tag != .windows) blk_stat: {
-                const entry_z = std.posix.toPosixPath(entry.name) catch break :blk_stat false;
-                break :blk_stat std.c.fstatat(dir.handle, &entry_z, &c_st, std.c.AT.SYMLINK_NOFOLLOW) == 0;
-            } else false;
+            const OwnerIds = struct { uid: u32, gid: u32 };
+            const owner_ids: ?OwnerIds = if (comptime builtin.os.tag == .linux) blk_stat: {
+                const entry_z = std.posix.toPosixPath(entry.name) catch break :blk_stat null;
+                var stx: std.os.linux.Statx = undefined;
+                if (std.os.linux.statx(dir.handle, &entry_z, std.os.linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true, .GID = true }, &stx) != 0) break :blk_stat null;
+                break :blk_stat .{ .uid = stx.uid, .gid = stx.gid };
+            } else if (comptime builtin.os.tag != .windows) blk_stat: {
+                const entry_z = std.posix.toPosixPath(entry.name) catch break :blk_stat null;
+                var c_st: std.c.Stat = undefined;
+                if (std.c.fstatat(dir.handle, &entry_z, &c_st, std.c.AT.SYMLINK_NOFOLLOW) != 0) break :blk_stat null;
+                break :blk_stat .{ .uid = c_st.uid, .gid = c_st.gid };
+            } else null;
             const username: []const u8 = if (comptime builtin.os.tag != .windows) blk: {
-                if (has_c_st) {
-                    if (std.c.getpwuid(c_st.uid)) |pw| {
+                if (owner_ids) |ids| {
+                    if (std.c.getpwuid(ids.uid)) |pw| {
                         if (pw.name) |n| break :blk std.mem.span(n);
                     }
-                    break :blk std.fmt.bufPrint(&uid_buf, "{d}", .{c_st.uid}) catch "unknown";
+                    break :blk std.fmt.bufPrint(&uid_buf, "{d}", .{ids.uid}) catch "unknown";
                 }
                 break :blk common.getenv("USER") orelse "user";
             } else (common.getenv("USER") orelse "user");
             const groupname: []const u8 = if (comptime builtin.os.tag != .windows) blk: {
-                if (has_c_st) {
+                if (owner_ids) |ids| {
                     const Grp = extern struct {
                         gr_name: ?[*:0]const u8,
                         gr_passwd: ?[*:0]const u8,
@@ -1030,10 +1037,10 @@ pub fn ls(allocator: std.mem.Allocator, command: *types.ParsedCommand) !i32 {
                     const c_getgrgid = struct {
                         extern "c" fn getgrgid(gid: std.c.gid_t) ?*Grp;
                     }.getgrgid;
-                    if (c_getgrgid(c_st.gid)) |gr| {
+                    if (c_getgrgid(ids.gid)) |gr| {
                         if (gr.gr_name) |n| break :blk std.mem.span(n);
                     }
-                    break :blk std.fmt.bufPrint(&gid_buf, "{d}", .{c_st.gid}) catch "unknown";
+                    break :blk std.fmt.bufPrint(&gid_buf, "{d}", .{ids.gid}) catch "unknown";
                 }
                 break :blk "staff";
             } else "staff";
