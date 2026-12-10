@@ -343,3 +343,30 @@ test "ThreadPool: performance comparison" {
 
     try std.testing.expectEqual(seq_counter, par_counter.get());
 }
+
+// Regression test: waitIdle must never return while a worker is still executing
+// a popped job (prevents TOCTOU race between active_jobs load and queue.isEmpty).
+test "ThreadPool: waitIdle synchronizes repeated bursts without early return" {
+    var pool = try concurrency.ThreadPool.init(std.testing.allocator, 2);
+    defer pool.deinit();
+
+    var processor = parallel_discovery.BatchProcessor.init(std.testing.allocator, &pool);
+    defer processor.deinit();
+
+    var round: usize = 0;
+    while (round < 100) : (round += 1) {
+        var counter = concurrency.AtomicCounter.init();
+
+        var i: usize = 0;
+        while (i < 10) : (i += 1) {
+            try processor.addWork(*concurrency.AtomicCounter, &counter, struct {
+                fn process(c: *concurrency.AtomicCounter) void {
+                    _ = c.increment();
+                }
+            }.process);
+        }
+
+        try processor.processBatch();
+        try std.testing.expectEqual(@as(usize, 10), counter.get());
+    }
+}

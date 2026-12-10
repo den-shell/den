@@ -112,9 +112,7 @@ pub const ThreadPool = struct {
     }
 
     pub fn waitIdle(self: *Self) void {
-        while (self.active_jobs.load(.acquire) > 0 or !self.queue.isEmpty()) {
-            std.Thread.yield() catch {};
-        }
+        self.queue.waitIdle(&self.active_jobs, &self.shutdown);
     }
 
     fn workerThread(pool: *Self) void {
@@ -124,12 +122,12 @@ pub const ThreadPool = struct {
 
             if (pool.queue.popActive(&pool.active_jobs)) |job| {
                 // active_jobs was incremented atomically with the pop (under the
-                // queue mutex) so there is never a moment where a job is neither
-                // queued nor counted as active. This prevents waitIdle() from
-                // returning prematurely while a job is in flight.
+                // queue mutex) and is decremented under the same mutex in
+                // finishJob(), so waitIdle() observes queue emptiness and
+                // active_jobs == 0 atomically and can never return early.
                 job.func(job.data);
                 // Note: data is freed by the wrapper function
-                _ = pool.active_jobs.fetchSub(1, .acq_rel);
+                pool.queue.finishJob(&pool.active_jobs);
             } else {
                 // Wait for new jobs or shutdown, with shutdown check
                 pool.queue.waitWithShutdown(&pool.shutdown);
@@ -148,6 +146,7 @@ pub const ThreadPool = struct {
         queue: std.ArrayListUnmanaged(JobItem),
         mutex: compat.Mutex,
         condition: compat.Condition,
+        idle_condition: compat.Condition,
 
         fn init(allocator: std.mem.Allocator) JobQueue {
             return .{
@@ -155,6 +154,7 @@ pub const ThreadPool = struct {
                 .queue = .empty,
                 .mutex = .{},
                 .condition = .{},
+                .idle_condition = .{},
             };
         }
 
@@ -193,6 +193,33 @@ pub const ThreadPool = struct {
             return self.queue.orderedRemove(0);
         }
 
+        /// Decrement `active_jobs` under the queue mutex and wake any threads
+        /// blocked in `waitIdle()` once all queued and active jobs finish.
+        fn finishJob(self: *JobQueue, active_jobs: *std.atomic.Value(usize)) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            const prev = active_jobs.fetchSub(1, .acq_rel);
+            if (prev == 1 and self.queue.items.len == 0) {
+                self.idle_condition.broadcast();
+            }
+        }
+
+        /// Block until both the queue is empty and no jobs are running,
+        /// checked atomically under the queue mutex.
+        fn waitIdle(
+            self: *JobQueue,
+            active_jobs: *std.atomic.Value(usize),
+            shutdown: *std.atomic.Value(bool),
+        ) void {
+            self.mutex.lock();
+            defer self.mutex.unlock();
+
+            while ((active_jobs.load(.acquire) > 0 or self.queue.items.len > 0) and !shutdown.load(.acquire)) {
+                self.idle_condition.wait(&self.mutex);
+            }
+        }
+
         fn isEmpty(self: *JobQueue) bool {
             self.mutex.lock();
             defer self.mutex.unlock();
@@ -209,6 +236,7 @@ pub const ThreadPool = struct {
             self.mutex.lock();
             defer self.mutex.unlock();
             self.condition.broadcast();
+            self.idle_condition.broadcast();
         }
 
         fn waitWithShutdown(self: *JobQueue, shutdown: *std.atomic.Value(bool)) void {
@@ -378,6 +406,7 @@ pub fn parallelForEach(
     }
 
     if (!pool.started) try pool.start();
+    errdefer pool.waitIdle();
     const chunk_size = @max(1, items.len / @max(1, pool.threads.len));
     var start: usize = 0;
 

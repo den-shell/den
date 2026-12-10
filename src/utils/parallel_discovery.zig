@@ -297,6 +297,7 @@ pub const BatchProcessor = struct {
     }
 
     pub fn processBatch(self: *Self) !void {
+        errdefer self.thread_pool.waitIdle();
         const chunk_size = @max(1, self.work_queue.items.len / @max(1, self.thread_pool.workerCount()));
         var start: usize = 0;
 
