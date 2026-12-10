@@ -5,8 +5,17 @@
 set -euo pipefail
 
 VERSION="${DEN_VERSION:-latest}"
+REPO="${DEN_REPO:-den-shell/den}"
 INSTALL_DIR="${INSTALL_DIR:-}"
 FORCE="${FORCE:-false}"
+TMP_DIR=""
+
+cleanup() {
+    if [ -n "${TMP_DIR:-}" ]; then
+        rm -rf "$TMP_DIR"
+    fi
+}
+trap cleanup EXIT
 
 # Colors for output
 RED='\033[0;31m'
@@ -39,9 +48,10 @@ detect_platform() {
     case "$(uname -s)" in
         Linux*)     os="linux" ;;
         Darwin*)    os="darwin" ;;
+        FreeBSD*)   os="freebsd" ;;
         *)
             error "Unsupported operating system: $(uname -s)"
-            error "Den Shell currently supports Linux and macOS only."
+            error "Den Shell currently supports Linux, macOS, and FreeBSD."
             exit 1
             ;;
     esac
@@ -75,46 +85,119 @@ determine_install_dir() {
     fi
 }
 
-# Download binary from GitHub releases
-download_binary() {
-    local platform="$1"
-    local install_dir="$2"
-    local tmp_dir
-
-    tmp_dir=$(mktemp -d)
-    trap 'rm -rf "$tmp_dir"' EXIT
-
-    info "Downloading Den Shell v${VERSION} for ${platform}..."
-
-    local archive_name="den-${VERSION}-${platform}.tar.gz"
-    local download_url
-
-    if [ "$VERSION" = "latest" ]; then
-        download_url="https://github.com/stacksjs/den/releases/latest/download/${archive_name}"
-    else
-        download_url="https://github.com/stacksjs/den/releases/download/v${VERSION}/${archive_name}"
-    fi
+# Fetch a URL to a file or stdout (when output path is "-")
+fetch_url() {
+    local url="$1"
+    local output="$2"
 
     if command -v curl >/dev/null 2>&1; then
-        curl -fsSL "$download_url" -o "$tmp_dir/$archive_name" || {
-            error "Failed to download from $download_url"
-            exit 1
-        }
+        if [ "$output" = "-" ]; then
+            curl -fsSL "$url"
+        else
+            curl -fsSL "$url" -o "$output"
+        fi
     elif command -v wget >/dev/null 2>&1; then
-        wget -q "$download_url" -O "$tmp_dir/$archive_name" || {
-            error "Failed to download from $download_url"
-            exit 1
-        }
+        if [ "$output" = "-" ]; then
+            wget -qO- "$url"
+        else
+            wget -q "$url" -O "$output"
+        fi
     else
         error "Neither curl nor wget is available. Please install one of them."
         exit 1
     fi
+}
 
-    success "Downloaded Den Shell archive"
+# Resolve "latest" to an explicit semantic version from GitHub Releases
+resolve_version() {
+    if [ "$VERSION" != "latest" ]; then
+        VERSION="${VERSION#v}"
+        return
+    fi
+
+    local api_url="https://api.github.com/repos/${REPO}/releases/latest"
+    local release_json
+    release_json=$(fetch_url "$api_url" "-") || {
+        error "Failed to query latest release from $api_url"
+        exit 1
+    }
+
+    local tag
+    tag=$(printf '%s\n' "$release_json" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    if [ -z "$tag" ]; then
+        error "Could not determine latest Den Shell version from GitHub Releases"
+        exit 1
+    fi
+
+    VERSION="${tag#v}"
+}
+
+# Compute SHA-256 digest of a file
+compute_sha256() {
+    local file_path="$1"
+
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$file_path" | awk '{print $1}'
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 "$file_path" | awk '{print $1}'
+    else
+        error "Neither sha256sum nor shasum is available to verify archive integrity."
+        exit 1
+    fi
+}
+
+# Download binary from GitHub releases
+download_binary() {
+    local platform="$1"
+    local install_dir="$2"
+
+    TMP_DIR=$(mktemp -d)
+    resolve_version
+
+    info "Downloading Den Shell v${VERSION} for ${platform}..."
+
+    local archive_name="den-${platform}-${VERSION}.tar.gz"
+    local base_url="https://github.com/${REPO}/releases/download/v${VERSION}"
+    local download_url="${base_url}/${archive_name}"
+    local checksums_url="${base_url}/checksums.txt"
+
+    fetch_url "$download_url" "$TMP_DIR/$archive_name" || {
+        error "Failed to download from $download_url"
+        exit 1
+    }
+
+    fetch_url "$checksums_url" "$TMP_DIR/checksums.txt" || {
+        error "Failed to download checksums from $checksums_url"
+        exit 1
+    }
+
+    success "Downloaded Den Shell archive and checksums"
+
+    # Verify SHA-256 checksum before extracting
+    local expected_sha actual_sha
+    expected_sha=$(awk -v f="$archive_name" '$2 == f || $2 == ("*" f) { print $1; exit }' "$TMP_DIR/checksums.txt")
+    if [ -z "$expected_sha" ]; then
+        error "Checksum entry for ${archive_name} not found in checksums.txt"
+        exit 1
+    fi
+
+    actual_sha=$(compute_sha256 "$TMP_DIR/$archive_name")
+    if [ "$actual_sha" != "$expected_sha" ]; then
+        error "SHA-256 checksum mismatch for ${archive_name}!"
+        error "  expected: $expected_sha"
+        error "  actual:   $actual_sha"
+        exit 1
+    fi
+    success "Verified SHA-256 checksum"
 
     # Extract archive
     info "Extracting archive..."
-    tar -xzf "$tmp_dir/$archive_name" -C "$tmp_dir"
+    tar -xzf "$TMP_DIR/$archive_name" -C "$TMP_DIR"
+
+    if [ ! -f "$TMP_DIR/den" ]; then
+        error "Expected binary 'den' not found in extracted archive"
+        exit 1
+    fi
 
     # Install binary
     info "Installing to $install_dir..."
@@ -130,7 +213,7 @@ download_binary() {
         fi
     fi
 
-    cp "$tmp_dir/den/den" "$install_dir/den"
+    cp "$TMP_DIR/den" "$install_dir/den"
     chmod +x "$install_dir/den"
 
     success "Installed Den Shell to $install_dir/den"
@@ -145,7 +228,7 @@ add_to_shells() {
         return
     fi
 
-    if grep -q "^${binary_path}$" /etc/shells 2>/dev/null; then
+    if grep -Fqx "$binary_path" /etc/shells 2>/dev/null; then
         info "Den Shell already in /etc/shells"
         return
     fi
@@ -257,10 +340,18 @@ main() {
 while [[ $# -gt 0 ]]; do
     case $1 in
         --version)
+            if [[ $# -lt 2 ]]; then
+                error "Option --version requires a value"
+                exit 1
+            fi
             VERSION="$2"
             shift 2
             ;;
         --install-dir)
+            if [[ $# -lt 2 ]]; then
+                error "Option --install-dir requires a value"
+                exit 1
+            fi
             INSTALL_DIR="$2"
             shift 2
             ;;

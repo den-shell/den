@@ -2,41 +2,44 @@
 # Produces minimal Alpine-based image with Den Shell
 
 # Stage 1: Download binary
-FROM alpine:latest as downloader
+FROM alpine:3.21 AS downloader
 
 ARG TARGETARCH
-ARG VERSION=0.1.0
+ARG VERSION=0.2.4
+ARG REPO=den-shell/den
 
 WORKDIR /tmp
 
 # Install dependencies
 RUN apk add --no-cache curl tar
 
-# Download appropriate binary based on architecture
+# Download archive and verify SHA-256 checksum before extracting
 RUN if [ "$TARGETARCH" = "arm64" ]; then \
       ARCH="linux-arm64"; \
     else \
       ARCH="linux-x64"; \
     fi && \
-    curl -fsSL "https://github.com/stacksjs/den/releases/download/v${VERSION}/den-${VERSION}-${ARCH}.tar.gz" \
-      -o den.tar.gz && \
-    tar -xzf den.tar.gz
+    ARCHIVE="den-${ARCH}-${VERSION}.tar.gz" && \
+    BASE_URL="https://github.com/${REPO}/releases/download/v${VERSION}" && \
+    curl -fsSL "${BASE_URL}/${ARCHIVE}" -o "${ARCHIVE}" && \
+    curl -fsSL "${BASE_URL}/checksums.txt" -o checksums.txt && \
+    grep "  ${ARCHIVE}\$" checksums.txt | sha256sum -c - && \
+    tar -xzf "${ARCHIVE}"
 
 # Stage 2: Final minimal image
-FROM alpine:latest
+FROM alpine:3.21
 
-LABEL maintainer="Stacks.js <support@stacksjs.org>"
+ARG VERSION=0.2.4
+
+LABEL maintainer="Den Shell <support@stacksjs.org>"
 LABEL description="Den Shell - Modern POSIX shell written in Zig"
-LABEL version="0.1.0"
+LABEL version="${VERSION}"
 
-# Install runtime dependencies
-RUN apk add --no-cache \
-    libgcc \
-    libstdc++ \
-    ca-certificates
+# Install minimal runtime dependencies (Linux musl binary is statically linked)
+RUN apk add --no-cache ca-certificates
 
 # Copy den binary from downloader stage
-COPY --from=downloader /tmp/den/den /usr/local/bin/den
+COPY --from=downloader /tmp/den /usr/local/bin/den
 
 # Create non-root user
 RUN addgroup -g 1000 den && \

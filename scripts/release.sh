@@ -41,6 +41,9 @@ declare -a PLATFORMS=(
     "darwin-x64:den:tar.gz"
     "darwin-arm64:den:tar.gz"
     "windows-x64:den.exe:zip"
+    "windows-arm64:den.exe:zip"
+    "freebsd-x64:den:tar.gz"
+    "freebsd-arm64:den:tar.gz"
 )
 
 for platform_config in "${PLATFORMS[@]}"; do
@@ -61,28 +64,22 @@ for platform_config in "${PLATFORMS[@]}"; do
         continue
     fi
 
-    # Create a temporary directory for the archive contents
+    # Create a temporary directory for the archive contents (matching release.yml layout)
     temp_dir="$DIST_DIR/tmp-$platform"
-    mkdir -p "$temp_dir/den"
+    mkdir -p "$temp_dir"
 
-    # Copy binary
-    cp "$binary_path" "$temp_dir/den/"
+    # Copy binary and license notice at archive root
+    cp "$binary_path" "$temp_dir/$binary_name"
+    cp "$PROJECT_ROOT/LICENSE.md" "$temp_dir/LICENSE.md"
 
-    # Include the notice and the optional README
-    [ -f "$PROJECT_ROOT/README.md" ] && cp "$PROJECT_ROOT/README.md" "$temp_dir/den/" || true
-    cp "$PROJECT_ROOT/LICENSE.md" "$temp_dir/den/"
-
-    # Create version file
-    echo "$VERSION" > "$temp_dir/den/VERSION"
-
-    # Create archive
-    archive_name="den-$VERSION-$platform"
+    # Create archive matching release.yml naming: den-<platform>-<version>.<ext>
+    archive_name="den-$platform-$VERSION"
 
     if [ "$archive_type" = "tar.gz" ]; then
-        tar -czf "$DIST_DIR/${archive_name}.tar.gz" -C "$temp_dir" den
+        tar -czf "$DIST_DIR/${archive_name}.tar.gz" -C "$temp_dir" "$binary_name" LICENSE.md
         echo "    ✅ Created ${archive_name}.tar.gz"
     else
-        (cd "$temp_dir" && zip -r "$DIST_DIR/${archive_name}.zip" den > /dev/null)
+        (cd "$temp_dir" && zip -q "$DIST_DIR/${archive_name}.zip" "$binary_name" LICENSE.md)
         echo "    ✅ Created ${archive_name}.zip"
     fi
 
@@ -95,14 +92,18 @@ echo ""
 echo "🔐 Generating checksums..."
 cd "$DIST_DIR"
 
-# Create checksums file
-checksums_file="checksums-$VERSION.txt"
+# Create checksums file matching release.yml
+checksums_file="checksums.txt"
 rm -f "$checksums_file"
 
 for archive in *.tar.gz *.zip; do
     [ -e "$archive" ] || continue
     echo "  🔐 $archive"
-    sha256sum "$archive" >> "$checksums_file"
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "$archive" >> "$checksums_file"
+    else
+        shasum -a 256 "$archive" >> "$checksums_file"
+    fi
 done
 
 if [ -f "$checksums_file" ]; then

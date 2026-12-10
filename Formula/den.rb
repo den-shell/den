@@ -5,32 +5,32 @@
 
 class Den < Formula
   desc "Modern, fast, and feature-rich POSIX shell written in Zig"
-  homepage "https://github.com/stacksjs/den"
-  version "0.1.0"
+  homepage "https://github.com/den-shell/den"
+  version "0.2.4"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/stacksjs/den/releases/download/v0.1.0/den-0.1.0-darwin-arm64.tar.gz"
-      sha256 "PLACEHOLDER_SHA256_DARWIN_ARM64"
+      url "https://github.com/den-shell/den/releases/download/v0.2.4/den-darwin-arm64-0.2.4.tar.gz"
+      sha256 "2f2000ad4bd49177368f5092db0a33eb42e1a8943e06e3ae5c113d10684be66d"
     else
-      url "https://github.com/stacksjs/den/releases/download/v0.1.0/den-0.1.0-darwin-x64.tar.gz"
-      sha256 "PLACEHOLDER_SHA256_DARWIN_X64"
+      url "https://github.com/den-shell/den/releases/download/v0.2.4/den-darwin-x64-0.2.4.tar.gz"
+      sha256 "c772ebac6d99b7f881891d51a3619056faefac8cae06f8fb2263752f6b6a7257"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/stacksjs/den/releases/download/v0.1.0/den-0.1.0-linux-arm64.tar.gz"
-      sha256 "PLACEHOLDER_SHA256_LINUX_ARM64"
+      url "https://github.com/den-shell/den/releases/download/v0.2.4/den-linux-arm64-0.2.4.tar.gz"
+      sha256 "848091be7688e593879d1bdd7fb0ac52b4152ab9d9eab45aaa9185e78496d582"
     else
-      url "https://github.com/stacksjs/den/releases/download/v0.1.0/den-0.1.0-linux-x64.tar.gz"
-      sha256 "PLACEHOLDER_SHA256_LINUX_X64"
+      url "https://github.com/den-shell/den/releases/download/v0.2.4/den-linux-x64-0.2.4.tar.gz"
+      sha256 "b5f46d826959c8d4639553e54e4826b6b8faaa63b9a2392edaa53903d9e113dd"
     end
   end
 
   def install
-    bin.install "den/den"
+    bin.install "den"
 
     # Install shell wrapper
     (bin/"den-wrapper").write <<~EOS
