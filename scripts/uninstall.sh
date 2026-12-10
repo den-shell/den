@@ -61,20 +61,25 @@ remove_from_shells() {
         return
     fi
 
-    if ! grep -q "^${binary_path}$" /etc/shells 2>/dev/null; then
+    if ! grep -Fqx "$binary_path" /etc/shells 2>/dev/null; then
         return
     fi
 
     info "Removing from /etc/shells..."
 
     if [ "$(id -u)" -eq 0 ]; then
-        # Create temporary file without the den entry
-        grep -v "^${binary_path}$" /etc/shells > /tmp/shells.tmp
-        mv /tmp/shells.tmp /etc/shells
+        # Atomically update /etc/shells via a private temp file in /etc
+        local tmp_shells
+        tmp_shells=$(mktemp /etc/shells.XXXXXX)
+        trap 'rm -f "${tmp_shells:-}"' RETURN
+        grep -Fvx "$binary_path" /etc/shells > "$tmp_shells" || true
+        chmod 0644 "$tmp_shells"
+        mv "$tmp_shells" /etc/shells
+        trap - RETURN
         success "Removed from /etc/shells"
     else
         warn "Root access required to remove from /etc/shells"
-        info "Run: sudo sed -i.bak \"\\|^${binary_path}\$|d\" /etc/shells"
+        info "Run: sudo sh -c 'tmp=\$(mktemp /etc/shells.XXXXXX) && grep -Fvx \"$binary_path\" /etc/shells > \"\$tmp\" && chmod 0644 \"\$tmp\" && mv \"\$tmp\" /etc/shells'"
     fi
 }
 
@@ -93,16 +98,28 @@ remove_from_path() {
             continue
         fi
 
-        if grep -q "$install_dir" "$config" 2>/dev/null; then
-            info "Removing PATH entry from $config..."
+        local expected_export="export PATH=\"${install_dir}:\$PATH\""
+        if grep -Fqx "# Den Shell" "$config" 2>/dev/null; then
+            info "Removing Den Shell PATH block from $config..."
 
             # Create backup
             cp "$config" "${config}.bak"
 
-            # Remove Den Shell PATH entries
-            sed -i.tmp "/# Den Shell/d" "$config"
-            sed -i.tmp "\\|${install_dir}|d" "$config"
-            rm -f "${config}.tmp"
+            # Remove only the exact "# Den Shell" header and its immediately following PATH export
+            local tmp_cfg
+            tmp_cfg=$(mktemp "${config}.XXXXXX")
+            awk -v export_line="$expected_export" '
+                skip_next {
+                    skip_next = 0
+                    if ($0 == export_line) next
+                }
+                $0 == "# Den Shell" {
+                    skip_next = 1
+                    next
+                }
+                { print }
+            ' "$config" > "$tmp_cfg"
+            mv "$tmp_cfg" "$config"
 
             success "Removed from $config (backup: ${config}.bak)"
         fi
