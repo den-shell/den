@@ -2599,7 +2599,7 @@ pub const Shell = struct {
 
         // Check for optional numeric FD directly preceding `<<` (e.g. `3<<EOF`)
         var redir_start = hd_pos;
-        var target_fd: std.posix.fd_t = std.posix.STDIN_FILENO;
+        var target_fd: c_int = 0;
         if (hd_pos > 0 and std.ascii.isDigit(opener[hd_pos - 1])) {
             var dstart = hd_pos;
             while (dstart > 0 and std.ascii.isDigit(opener[dstart - 1])) : (dstart -= 1) {}

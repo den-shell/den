@@ -659,8 +659,9 @@ pub fn builtinUname(shell: *Shell, cmd: *types.ParsedCommand) !void {
 
     if (show_all) {
         // Hoist hostname_buf outside the block so the slice stays valid when printed (MEM-9)
-        var hostname_buf: [std.posix.HOST_NAME_MAX]u8 = undefined;
-        const hostname = if (builtin.os.tag == .windows)
+        const host_max = if (comptime builtin.os.tag == .windows) 256 else std.posix.HOST_NAME_MAX;
+        var hostname_buf: [host_max]u8 = undefined;
+        const hostname = if (comptime builtin.os.tag == .windows)
             "localhost"
         else
             std.posix.gethostname(&hostname_buf) catch "unknown";
