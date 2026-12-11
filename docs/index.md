@@ -75,7 +75,7 @@ hero:
         # Append translated aliases, exports, functions & sources
         ➜  den import-zsh --write
 
-        # Make Den your login shell & keep it fresh with SHA-256 verification
+        # Set as login shell & check SHA-256 updates
         ➜  den set-shell
         ➜  den upgrade --check
 

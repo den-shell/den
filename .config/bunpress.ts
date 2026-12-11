@@ -333,8 +333,9 @@ const config: BunPressConfig = {
 
   head: [
     ['link', { rel: 'icon', href: '/images/favicon.svg', type: 'image/svg+xml' }],
-    ['link', { rel: 'mask-icon', href: '/images/logo-mini.svg', color: '#10b981' }],
-    ['meta', { name: 'theme-color', content: '#10b981' }],
+    ['link', { rel: 'apple-touch-icon', href: '/images/logo.png' }],
+    ['link', { rel: 'mask-icon', href: '/images/logo-mini.svg', color: '#f25c19' }],
+    ['meta', { name: 'theme-color', content: '#f25c19' }],
     ['meta', { property: 'og:type', content: 'website' }],
     ['meta', { property: 'og:site_name', content: 'Den Shell' }],
     ['meta', { property: 'og:image', content: 'https://den-shell.org/images/og-image.png' }],
@@ -367,11 +368,11 @@ const config: BunPressConfig = {
   },
 
   themeConfig: {
-    logo: '/images/logo-transparent.svg',
+    logo: '/images/logo.png',
     siteTitle: 'Den',
 
     colors: {
-      primary: '#10b981',
+      primary: '#f25c19',
     },
 
     css: themeCss,

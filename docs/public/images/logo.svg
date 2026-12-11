@@ -1,7 +1,87 @@
 <svg width="400" height="400" viewBox="0 0 400 400" fill="none" xmlns="http://www.w3.org/2000/svg">
-<g clip-path="url(#clip0_1142_2)">
-<path fill-rule="evenodd" clip-rule="evenodd" d="M-0.5 -0.5C132.833 -0.5 266.167 -0.5 399.5 -0.5C399.5 132.833 399.5 266.167 399.5 399.5C266.167 399.5 132.833 399.5 -0.5 399.5C-0.5 266.167 -0.5 132.833 -0.5 -0.5Z" fill="#F4F5F7"/>
-<path d="M279.057 114.88L314.118 79.96C320.024 74.0775 315.852 64 307.532 64H204.085C204.085 64 148.635 64 112.145 107.943C110.903 109.443 109.684 110.943 108.419 112.396C106.896 114.177 104.271 117.388 101.247 121.887C80.3893 152.823 76.5224 192.008 89.4591 226.998C95.3182 242.794 104.763 261.614 119.223 274.175L135.605 257.559C146.034 246.989 148.143 231.029 141.44 217.788C137.222 209.445 133.918 198.031 134.457 183.079C134.996 168.127 139.87 153.104 149.385 141.316C159.463 128.824 176.712 116.356 205.421 116.684L279.057 114.927V114.88Z" fill="#0A0ABC"/>
-<path d="M120.606 273.12L85.5453 308.039C79.6394 313.922 83.8112 324 92.131 324H195.578C195.578 324 251.028 324 287.518 280.057C288.76 278.557 289.979 277.057 291.244 275.604C292.768 273.823 295.393 270.612 298.416 266.112C319.274 235.177 323.141 195.991 310.204 161.001C304.345 145.205 294.901 126.386 280.44 113.824L264.059 130.44C253.63 141.01 251.52 156.97 258.223 170.212C262.442 178.555 265.746 189.968 265.207 204.921C264.668 219.873 259.793 234.895 250.278 246.684C240.201 259.175 222.951 271.643 194.242 271.315L120.606 273.073V273.12Z" fill="#0A0ABC"/>
-</g>
+  <defs>
+    <linearGradient id="sky" x1="200" y1="0" x2="200" y2="285" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A18"/>
+      <stop offset="55%" stop-color="#F25C19"/>
+      <stop offset="100%" stop-color="#D94412"/>
+    </linearGradient>
+    <linearGradient id="denArch" x1="200" y1="54" x2="200" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4A291C"/>
+      <stop offset="100%" stop-color="#2E1810"/>
+    </linearGradient>
+    <linearGradient id="caveInner" x1="200" y1="98" x2="200" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#140A07"/>
+      <stop offset="100%" stop-color="#0B0604"/>
+    </linearGradient>
+    <linearGradient id="ground" x1="200" y1="274" x2="200" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#351E15"/>
+      <stop offset="100%" stop-color="#21120C"/>
+    </linearGradient>
+    <linearGradient id="foxBody" x1="168" y1="166" x2="250" y2="288" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8C2E"/>
+      <stop offset="52%" stop-color="#F25C19"/>
+      <stop offset="100%" stop-color="#C93B0E"/>
+    </linearGradient>
+    <linearGradient id="foxTail" x1="138" y1="226" x2="238" y2="284" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A1C"/>
+      <stop offset="100%" stop-color="#D94211"/>
+    </linearGradient>
+    <linearGradient id="foxCream" x1="196" y1="230" x2="242" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF0D4"/>
+      <stop offset="100%" stop-color="#F5CCA0"/>
+    </linearGradient>
+    <clipPath id="badge">
+      <rect width="400" height="400" rx="84"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#badge)">
+    <!-- Sunset sky backdrop -->
+    <rect width="400" height="400" fill="url(#sky)"/>
+
+    <!-- Earthen den mound arch -->
+    <path d="M-12 288 C18 196 66 56 200 56 C334 56 382 196 412 288 Z" fill="url(#denArch)"/>
+    <!-- Subtle rock contour highlights -->
+    <path d="M98 118 C134 86 176 74 232 82 C188 86 144 102 104 134 Z" fill="#2A150E" opacity="0.55"/>
+    <path d="M312 142 C336 184 354 232 364 276 C348 232 332 190 302 152 Z" fill="#23110B" opacity="0.5"/>
+
+    <!-- Deep dark cave opening -->
+    <path d="M72 282 C80 184 122 104 202 104 C284 104 326 184 334 282 Z" fill="url(#caveInner)"/>
+
+    <!-- Earthen floor -->
+    <rect y="274" width="400" height="126" fill="url(#ground)"/>
+    <ellipse cx="204" cy="279" rx="116" ry="13" fill="#140A07" opacity="0.65"/>
+
+    <!-- Curled sleeping fox body -->
+    <path d="M126 266 C108 242 114 202 142 184 C172 164 222 168 250 198 C270 218 266 254 242 272 C214 292 150 292 126 266 Z" fill="url(#foxBody)"/>
+
+    <!-- Back ear -->
+    <path d="M234 196 L256 164 C261 157 271 160 272 169 L272 206 Z" fill="#DF4C14"/>
+    <path d="M244 194 L258 172 C261 168 266 170 266 175 L265 198 Z" fill="#FFE0B5" opacity="0.85"/>
+
+    <!-- Front ear -->
+    <path d="M258 214 L294 196 C301 193 308 200 304 208 L286 242 Z" fill="#F25C19"/>
+    <path d="M268 216 L292 204 C295 203 298 206 296 209 L285 229 Z" fill="#FFE4BD" opacity="0.9"/>
+
+    <!-- Fox head & sleeping snout -->
+    <path d="M214 216 C226 196 260 192 280 212 C294 226 292 252 274 266 C258 278 236 280 222 268 C210 256 206 232 214 216 Z" fill="url(#foxBody)"/>
+
+    <!-- Cream cheek & face marking -->
+    <path d="M218 232 C234 230 254 238 264 252 C270 260 264 274 248 276 C234 278 220 270 214 256 C211 247 212 237 218 232 Z" fill="url(#foxCream)"/>
+
+    <!-- Sleeping closed eye arc -->
+    <path d="M244 234 C252 241 261 244 270 241" stroke="#24120B" stroke-width="5.5" stroke-linecap="round"/>
+
+    <!-- Nose tucked neatly -->
+    <circle cx="242" cy="264" r="6.5" fill="#1C0E09"/>
+
+    <!-- Curled bushy tail wrapping across the front -->
+    <path d="M122 258 C114 232 132 214 156 226 C180 238 202 246 226 244 C238 243 246 256 238 270 C226 288 184 296 150 284 C134 278 126 270 122 258 Z" fill="url(#foxTail)"/>
+
+    <!-- Fluffy cream tail tip -->
+    <path d="M196 245 C210 242 224 242 235 247 C242 251 243 263 236 272 C226 284 206 289 190 286 C198 276 202 262 196 245 Z" fill="url(#foxCream)"/>
+
+    <!-- Subtle warm back rim highlight -->
+    <path d="M138 194 C166 174 204 174 230 190" stroke="#FFB86C" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
+  </g>
 </svg>

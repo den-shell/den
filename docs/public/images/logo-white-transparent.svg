@@ -1,4 +1,57 @@
-<svg width="236" height="260" viewBox="0 0 236 260" fill="none" xmlns="http://www.w3.org/2000/svg">
-<path d="M197.057 50.8799L232.118 15.96C238.024 10.0775 233.852 0 225.532 0H122.085C122.085 0 66.6354 0 30.1453 43.9428C28.9032 45.4427 27.6844 46.9426 26.4189 48.3956C24.8955 50.1768 22.2707 53.3876 19.2474 57.8873C-1.61074 88.823 -5.47763 128.008 7.45912 162.998C13.3182 178.794 22.763 197.614 37.2231 210.175L53.6049 193.559C64.034 182.989 66.1432 167.029 59.4405 153.788C55.222 145.445 51.9175 134.031 52.4566 119.079C52.9956 104.127 57.8703 89.1042 67.3854 77.3158C77.4629 64.8244 94.7119 52.3564 123.421 52.6845L197.057 50.9268V50.8799Z" fill="#fff"/>
-<path d="M38.6059 209.12L3.54534 244.039C-2.36057 249.922 1.8112 260 10.131 260H113.578C113.578 260 169.028 260 205.518 216.057C206.76 214.557 207.979 213.057 209.244 211.604C210.768 209.823 213.393 206.612 216.416 202.112C237.274 171.177 241.141 131.991 228.204 97.0012C222.345 81.2052 212.901 62.386 198.44 49.8242L182.059 66.4404C171.63 77.0101 169.52 92.9702 176.223 106.212C180.442 114.555 183.746 125.968 183.207 140.921C182.668 155.873 177.793 170.895 168.278 182.684C158.201 195.175 140.951 207.643 112.242 207.315L38.6059 209.073V209.12Z" fill="#fff"/>
+<svg width="400" height="400" viewBox="0 0 400 400" fill="none" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="sky" x1="200" y1="0" x2="200" y2="285" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A18"/>
+      <stop offset="55%" stop-color="#F25C19"/>
+      <stop offset="100%" stop-color="#D94412"/>
+    </linearGradient>
+    <linearGradient id="denArch" x1="200" y1="54" x2="200" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#4A291C"/>
+      <stop offset="100%" stop-color="#2E1810"/>
+    </linearGradient>
+    <linearGradient id="caveInner" x1="200" y1="98" x2="200" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#140A07"/>
+      <stop offset="100%" stop-color="#0B0604"/>
+    </linearGradient>
+    <linearGradient id="ground" x1="200" y1="274" x2="200" y2="400" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#351E15"/>
+      <stop offset="100%" stop-color="#21120C"/>
+    </linearGradient>
+    <linearGradient id="foxBody" x1="168" y1="166" x2="250" y2="288" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF8C2E"/>
+      <stop offset="52%" stop-color="#F25C19"/>
+      <stop offset="100%" stop-color="#C93B0E"/>
+    </linearGradient>
+    <linearGradient id="foxTail" x1="138" y1="226" x2="238" y2="284" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FF7A1C"/>
+      <stop offset="100%" stop-color="#D94211"/>
+    </linearGradient>
+    <linearGradient id="foxCream" x1="196" y1="230" x2="242" y2="282" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF0D4"/>
+      <stop offset="100%" stop-color="#F5CCA0"/>
+    </linearGradient>
+    <clipPath id="badge">
+      <rect width="400" height="400" rx="92"/>
+    </clipPath>
+  </defs>
+
+  <g clip-path="url(#badge)">
+    <rect width="400" height="400" fill="url(#sky)"/>
+    <path d="M-12 288 C18 196 66 56 200 56 C334 56 382 196 412 288 Z" fill="url(#denArch)"/>
+    <path d="M72 282 C80 184 122 104 202 104 C284 104 326 184 334 282 Z" fill="url(#caveInner)"/>
+    <rect y="274" width="400" height="126" fill="url(#ground)"/>
+    <ellipse cx="204" cy="279" rx="116" ry="13" fill="#140A07" opacity="0.65"/>
+    <path d="M126 266 C108 242 114 202 142 184 C172 164 222 168 250 198 C270 218 266 254 242 272 C214 292 150 292 126 266 Z" fill="url(#foxBody)"/>
+    <path d="M234 196 L256 164 C261 157 271 160 272 169 L272 206 Z" fill="#DF4C14"/>
+    <path d="M244 194 L258 172 C261 168 266 170 266 175 L265 198 Z" fill="#FFE0B5" opacity="0.85"/>
+    <path d="M258 214 L294 196 C301 193 308 200 304 208 L286 242 Z" fill="#F25C19"/>
+    <path d="M268 216 L292 204 C295 203 298 206 296 209 L285 229 Z" fill="#FFE4BD" opacity="0.9"/>
+    <path d="M214 216 C226 196 260 192 280 212 C294 226 292 252 274 266 C258 278 236 280 222 268 C210 256 206 232 214 216 Z" fill="url(#foxBody)"/>
+    <path d="M218 232 C234 230 254 238 264 252 C270 260 264 274 248 276 C234 278 220 270 214 256 C211 247 212 237 218 232 Z" fill="url(#foxCream)"/>
+    <path d="M244 234 C252 241 261 244 270 241" stroke="#24120B" stroke-width="6" stroke-linecap="round"/>
+    <circle cx="242" cy="264" r="6.5" fill="#1C0E09"/>
+    <path d="M122 258 C114 232 132 214 156 226 C180 238 202 246 226 244 C238 243 246 256 238 270 C226 288 184 296 150 284 C134 278 126 270 122 258 Z" fill="url(#foxTail)"/>
+    <path d="M196 245 C210 242 224 242 235 247 C242 251 243 263 236 272 C226 284 206 289 190 286 C198 276 202 262 196 245 Z" fill="url(#foxCream)"/>
+    <path d="M138 194 C166 174 204 174 230 190" stroke="#FFB86C" stroke-width="4" stroke-linecap="round" opacity="0.65"/>
+  </g>
 </svg>

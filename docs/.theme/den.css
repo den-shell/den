@@ -1,92 +1,104 @@
 /**
  * Den Shell's custom theme and home page layout over BunPress.
  *
- * Aesthetic: Precision terminal craft — crisp mineral slate in light mode,
- * deep obsidian in dark mode, paired with electric emerald (#10b981) accents,
- * dark ink terminal panels in both modes, and JetBrains Mono + Space Grotesk.
+ * Brand identity: Inspired by Den's sleeping-fox-in-a-den mark — warm fox-ember
+ * orange (#f25c19 / #fb923c), cozy obsidian-espresso terminal panels in both
+ * light and dark modes, crisp warm mineral paper in light mode, and deep cave
+ * obsidian in dark mode.
  */
 
 /* ── Tokens ─────────────────────────────────────────────────────────────── */
 
 :root {
-  --bp-c-bg: #f6f8fb;
-  --bp-c-bg-alt: #eef2f7;
-  --bp-c-bg-soft: #f0f4f8;
+  --bp-c-bg: #faf8f5;
+  --bp-c-bg-alt: #f3eee8;
+  --bp-c-bg-soft: #f5f0ea;
   --bp-c-bg-elv: #ffffff;
 
-  --bp-c-text-1: #0f172a;
-  --bp-c-text-2: #475569;
-  --bp-c-text-3: #64748b;
+  --bp-c-text-1: #1a120d;
+  --bp-c-text-2: #574940;
+  --bp-c-text-3: #827368;
 
-  --bp-c-divider: #dde5ef;
-  --bp-c-border: #cbd5e1;
-  --bp-c-gutter: #e2e8f0;
+  --bp-c-divider: #e7ddd3;
+  --bp-c-border: #daccc0;
+  --bp-c-gutter: #ece3da;
 
-  --bp-c-brand-1: #047857;
-  --bp-c-brand-2: #065f46;
-  --bp-c-brand-3: #10b981;
-  --bp-c-brand-soft: rgba(16, 185, 129, 0.13);
+  /* AA+ burnt ember for light-mode link contrast, bright fox flame for fills */
+  --bp-c-brand-1: #c2410c;
+  --bp-c-brand-2: #9a3412;
+  --bp-c-brand-3: #f25c19;
+  --bp-c-brand-soft: rgba(242, 92, 25, 0.12);
 
-  --den-emerald: #10b981;
-  --den-emerald-bright: #34d399;
-  --den-emerald-deep: #047857;
-  --den-cobalt: #2563eb;
-  --den-ink: #0b1120;
-  --den-ink-soft: #11192c;
-  --den-grid: rgba(15, 23, 42, 0.055);
+  --den-flame: #f25c19;
+  --den-flame-bright: #ff7a2f;
+  --den-flame-deep: #c2410c;
+  --den-amber: #f59e0b;
+  --den-ink: #140f0c;
+  --den-grid: rgba(26, 18, 13, 0.055);
   --den-card-bg: #ffffff;
-  --den-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-  --den-card-shadow-hover: 0 14px 32px -14px rgba(15, 23, 42, 0.2);
+  --den-card-shadow: 0 1px 2px rgba(26, 18, 13, 0.05);
+  --den-card-shadow-hover: 0 16px 34px -16px rgba(26, 18, 13, 0.22);
 
-  --den-code-bg: #0b1120;
-  --den-code-head: #11192c;
-  --den-code-border: rgba(148, 163, 184, 0.22);
+  --den-code-bg: #130e0c;
+  --den-code-head: #1c1512;
+  --den-code-divider: rgba(255, 240, 224, 0.09);
+  --den-code-border: rgba(255, 232, 210, 0.14);
 
   --den-font-display: 'Space Grotesk', 'Inter', ui-sans-serif, system-ui, sans-serif;
   --bp-font-family-base: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
   --bp-font-family-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
 
-  --bp-button-brand-bg: var(--den-emerald);
-  --bp-button-brand-border: var(--den-emerald);
-  --bp-button-brand-text: #04130d;
-  --bp-button-brand-hover-bg: #14c98e;
-  --bp-button-brand-hover-border: #14c98e;
-  --bp-button-brand-hover-text: #04130d;
-  --bp-button-brand-active-bg: #059669;
-  --bp-button-brand-active-border: #059669;
+  --bp-button-brand-bg: var(--den-flame);
+  --bp-button-brand-border: var(--den-flame);
+  --bp-button-brand-text: #ffffff;
+  --bp-button-brand-hover-bg: #ff6b26;
+  --bp-button-brand-hover-border: #ff6b26;
+  --bp-button-brand-hover-text: #ffffff;
+  --bp-button-brand-active-bg: #d94b0f;
+  --bp-button-brand-active-border: #d94b0f;
 
   --bp-code-block-bg: var(--den-code-bg);
+  --bp-code-tab-bg: var(--den-code-head);
+  --bp-code-tab-divider: var(--den-code-divider);
+  --bp-code-tab-text-color: #a8998e;
+  --bp-code-tab-hover-text-color: #f5ede6;
+  --bp-code-tab-active-text-color: #ff944d;
+  --bp-code-tab-active-bar-color: var(--den-flame-bright);
   --bp-nav-height: 68px;
 }
 
 html.dark {
-  --bp-c-bg: #0a0e17;
-  --bp-c-bg-alt: #0f1523;
-  --bp-c-bg-soft: #131b2c;
-  --bp-c-bg-elv: #111827;
+  --bp-c-bg: #0f0b09;
+  --bp-c-bg-alt: #16110e;
+  --bp-c-bg-soft: #1b1512;
+  --bp-c-bg-elv: #191310;
 
-  --bp-c-text-1: #f1f5f9;
-  --bp-c-text-2: #94a3b8;
-  --bp-c-text-3: #64748b;
+  --bp-c-text-1: #f7f1eb;
+  --bp-c-text-2: #b5a69b;
+  --bp-c-text-3: #837368;
 
-  --bp-c-divider: #1e293b;
-  --bp-c-border: #283548;
-  --bp-c-gutter: #172033;
+  --bp-c-divider: #2a211c;
+  --bp-c-border: #382c25;
+  --bp-c-gutter: #221a16;
 
-  --bp-c-brand-1: #34d399;
-  --bp-c-brand-2: #6ee7b7;
-  --bp-c-brand-3: #10b981;
-  --bp-c-brand-soft: rgba(52, 211, 153, 0.14);
+  --bp-c-brand-1: #ff853d;
+  --bp-c-brand-2: #ffa066;
+  --bp-c-brand-3: #f25c19;
+  --bp-c-brand-soft: rgba(255, 122, 47, 0.14);
 
-  --den-grid: rgba(148, 163, 184, 0.065);
-  --den-card-bg: #0f1625;
+  --den-grid: rgba(247, 241, 235, 0.055);
+  --den-card-bg: #17120f;
   --den-card-shadow: none;
-  --den-card-shadow-hover: 0 18px 38px -16px rgba(0, 0, 0, 0.7);
+  --den-card-shadow-hover: 0 20px 42px -18px rgba(0, 0, 0, 0.72);
 
-  --den-code-bg: #070b12;
-  --den-code-head: #0d1320;
-  --den-code-border: rgba(148, 163, 184, 0.14);
-  --bp-code-block-bg: #070b12;
+  --den-code-bg: #0a0706;
+  --den-code-head: #130e0c;
+  --den-code-divider: rgba(255, 240, 224, 0.08);
+  --den-code-border: rgba(255, 232, 210, 0.11);
+
+  --bp-code-block-bg: var(--den-code-bg);
+  --bp-code-tab-bg: var(--den-code-head);
+  --bp-code-tab-divider: var(--den-code-divider);
 }
 
 /* ── Global Canvas & Typography ─────────────────────────────────────────── */
@@ -101,11 +113,11 @@ body {
 }
 
 body ::selection {
-  background: rgba(16, 185, 129, 0.28);
+  background: rgba(242, 92, 25, 0.26);
 }
 
 body :focus-visible {
-  outline: 2px solid var(--den-emerald);
+  outline: 2px solid var(--den-flame);
   outline-offset: 2px;
   border-radius: 4px;
 }
@@ -125,7 +137,7 @@ body .BPNavBarTitle-text {
 /* ── Navbar ─────────────────────────────────────────────────────────────── */
 
 .Layout .BPNav {
-  background: color-mix(in srgb, var(--bp-c-bg) 82%, transparent);
+  background: color-mix(in srgb, var(--bp-c-bg) 84%, transparent);
   backdrop-filter: saturate(1.6) blur(16px);
   -webkit-backdrop-filter: saturate(1.6) blur(16px);
   border-bottom: 1px solid var(--bp-c-divider);
@@ -136,13 +148,11 @@ body .BPNavBarTitle-text {
 }
 
 .BPNav .BPNavBarTitle-logo {
-  height: 26px;
-  width: auto;
-  transition: filter 0.2s ease;
-}
-
-html.dark .BPNav .BPNavBarTitle-logo {
-  filter: brightness(0) invert(1);
+  height: 30px;
+  width: 30px;
+  border-radius: 8px;
+  object-fit: cover;
+  box-shadow: 0 2px 8px rgba(242, 92, 25, 0.24);
 }
 
 .BPNav .BPNavBarTitle-text {
@@ -166,7 +176,7 @@ html.dark .BPNav .BPNavBarTitle-logo {
 .BPNav .BPMega {
   border-radius: 16px;
   border: 1px solid var(--bp-c-border);
-  box-shadow: 0 24px 60px -24px rgba(15, 23, 42, 0.32);
+  box-shadow: 0 24px 60px -24px rgba(26, 18, 13, 0.34);
 }
 
 .BPNav .BPMega-group-title {
@@ -198,16 +208,16 @@ html.dark .BPNav .BPNavBarTitle-logo {
   position: absolute;
   inset: -45% 25% 15% -25%;
   background:
-    radial-gradient(closest-side at 35% 45%, rgba(16, 185, 129, 0.20), transparent 72%),
-    radial-gradient(closest-side at 75% 35%, rgba(37, 99, 235, 0.13), transparent 70%);
+    radial-gradient(closest-side at 35% 45%, rgba(242, 92, 25, 0.18), transparent 72%),
+    radial-gradient(closest-side at 78% 35%, rgba(245, 158, 11, 0.14), transparent 70%);
   pointer-events: none;
   z-index: 0;
 }
 
 html.dark .BPHome .BPHomeHero::before {
   background:
-    radial-gradient(closest-side at 35% 45%, rgba(16, 185, 129, 0.22), transparent 72%),
-    radial-gradient(closest-side at 80% 40%, rgba(59, 130, 246, 0.16), transparent 70%);
+    radial-gradient(closest-side at 35% 45%, rgba(242, 92, 25, 0.22), transparent 72%),
+    radial-gradient(closest-side at 80% 40%, rgba(245, 158, 11, 0.14), transparent 70%);
 }
 
 .BPHome .BPHomeHero > * {
@@ -232,7 +242,7 @@ html.dark .BPHome .BPHomeHero::before {
 }
 
 .BPHomeHero .BPHero-announcement:hover {
-  border-color: var(--den-emerald);
+  border-color: var(--den-flame);
   color: var(--bp-c-text-1);
   transform: translateY(-1px);
 }
@@ -258,7 +268,7 @@ html.dark .BPHome .BPHomeHero::before {
   font-weight: 600;
   letter-spacing: 0.18em;
   text-transform: uppercase;
-  color: var(--den-emerald-deep);
+  color: var(--den-flame-deep);
   background: none;
   -webkit-background-clip: initial;
   background-clip: initial;
@@ -266,7 +276,7 @@ html.dark .BPHome .BPHomeHero::before {
 }
 
 html.dark .BPHomeHero .BPHero-name {
-  color: var(--den-emerald-bright);
+  color: var(--den-flame-bright);
 }
 
 .BPHomeHero .BPHero-name::before {
@@ -274,8 +284,8 @@ html.dark .BPHomeHero .BPHero-name {
   width: 8px;
   height: 8px;
   border-radius: 50%;
-  background: var(--den-emerald);
-  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.24);
+  background: var(--den-flame);
+  box-shadow: 0 0 0 4px rgba(242, 92, 25, 0.24);
 }
 
 .BPHomeHero .BPHero-text {
@@ -310,12 +320,12 @@ html.dark .BPHomeHero .BPHero-name {
 }
 
 .BPHomeHero .BPHero-actions .BPButton.brand {
-  box-shadow: 0 8px 24px -8px rgba(16, 185, 129, 0.55);
+  box-shadow: 0 10px 26px -10px rgba(242, 92, 25, 0.65);
 }
 
 .BPHomeHero .BPHero-actions .BPButton.brand:hover {
   transform: translateY(-1px);
-  box-shadow: 0 12px 28px -8px rgba(16, 185, 129, 0.65);
+  box-shadow: 0 14px 30px -10px rgba(242, 92, 25, 0.78);
 }
 
 .BPHomeHero .BPHero-actions .BPButton.alt {
@@ -325,7 +335,7 @@ html.dark .BPHomeHero .BPHero-name {
 }
 
 .BPHomeHero .BPHero-actions .BPButton.alt:hover {
-  border-color: var(--den-emerald);
+  border-color: var(--den-flame);
   transform: translateY(-1px);
 }
 
@@ -336,63 +346,72 @@ html.dark .BPHomeHero .BPHero-name {
   border: 1px solid var(--den-code-border);
   border-radius: 14px;
   box-shadow:
-    0 24px 60px -20px rgba(2, 6, 23, 0.45),
-    0 0 0 1px rgba(16, 185, 129, 0.12);
+    0 24px 60px -20px rgba(15, 10, 7, 0.5),
+    0 0 0 1px rgba(242, 92, 25, 0.14);
   overflow: hidden;
 }
 
-.BPHomeHero .BPHeroCode-bar {
+.BPHomeHero .BPHeroCode-head {
   background: var(--den-code-head);
-  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  border-bottom: 1px solid var(--den-code-divider);
   padding: 0 14px;
   min-height: 42px;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 10px;
 }
 
-.BPHomeHero .BPHeroCode-bar::before {
+.BPHomeHero .BPHeroCode-head::before {
   content: '';
   width: 10px;
   height: 10px;
   border-radius: 50%;
   background: #ef4444;
-  box-shadow: 16px 0 0 #f59e0b, 32px 0 0 #10b981;
+  box-shadow: 16px 0 0 #f59e0b, 32px 0 0 #22c55e;
   margin-right: 40px;
   flex-shrink: 0;
   opacity: 0.85;
 }
 
+.BPHomeHero .BPHeroCode-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
 .BPHomeHero .BPHeroCode-tab {
   font-family: var(--bp-font-family-mono);
   font-size: 12px;
-  color: #94a3b8;
-  padding: 10px 10px;
+  color: #a8998e;
+  padding: 11px 10px;
   border-bottom: 2px solid transparent;
   transition: color 0.15s ease, border-color 0.15s ease;
 }
 
 .BPHomeHero .BPHeroCode-tab:hover {
-  color: #e2e8f0;
+  color: #f5ede6;
 }
 
-.BPHomeHero .BPHeroCode-tab[aria-selected="true"],
-.BPHomeHero .BPHeroCode-tab.active {
-  color: #34d399;
-  border-bottom-color: #10b981;
+.BPHomeHero .BPHeroCode-tab.is-active,
+.BPHomeHero .BPHeroCode-tab[aria-selected="true"] {
+  color: #ff944d;
+  border-bottom-color: var(--den-flame-bright);
 }
 
-.BPHomeHero .BPHeroCode pre {
+.BPHomeHero .BPHeroCode-body pre,
+html.dark .BPHomeHero .BPHeroCode-body pre {
   margin: 0 !important;
+  border: none !important;
   border-radius: 0 !important;
+  background-color: var(--den-code-bg) !important;
   background: var(--den-code-bg) !important;
 }
 
-.BPHomeHero .BPHeroCode pre code {
+.BPHomeHero .BPHeroCode-body pre code {
   padding: 18px 20px !important;
   font-size: 13px !important;
   line-height: 1.65 !important;
-  color: #e2e8f0;
+  color: #f3ece4;
 }
 
 /* ── Bento Feature Grid ─────────────────────────────────────────────────── */
@@ -423,7 +442,7 @@ html.dark .BPHomeHero .BPHero-name {
 }
 
 .BPFeatures .BPFeature:hover {
-  border-color: color-mix(in srgb, var(--den-emerald) 55%, var(--bp-c-border));
+  border-color: color-mix(in srgb, var(--den-flame) 55%, var(--bp-c-border));
   box-shadow: var(--den-card-shadow-hover);
   transform: translateY(-2px);
 }
@@ -465,14 +484,14 @@ html.dark .BPHomeHero .BPHero-name {
 .BPHome .bp-doc {
   max-width: 1152px;
   margin: 0 auto;
-  padding: 0 20px 28px;
+  padding: 0 20px 24px;
 }
 
 @media (min-width: 640px) {
   .BPHome .BPHomeContent,
   .BPHome .vp-doc,
   .BPHome .bp-doc {
-    padding: 0 24px 32px;
+    padding: 0 24px 28px;
   }
 }
 
@@ -480,7 +499,7 @@ html.dark .BPHomeHero .BPHero-name {
   .BPHome .BPHomeContent,
   .BPHome .vp-doc,
   .BPHome .bp-doc {
-    padding: 0 64px 36px;
+    padding: 0 64px 32px;
   }
 }
 
@@ -501,7 +520,6 @@ html.dark .BPHomeHero .BPHero-name {
 
 /* ── Custom Home Components ─────────────────────────────────────────────── */
 
-/* Live Benchmark Telemetry Strip */
 .DenMetrics {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -532,8 +550,8 @@ html.dark .BPHomeHero .BPHero-name {
   left: 0;
   right: 0;
   height: 2px;
-  background: linear-gradient(90deg, var(--den-emerald), var(--den-cobalt));
-  opacity: 0.7;
+  background: linear-gradient(90deg, var(--den-flame), var(--den-amber));
+  opacity: 0.85;
 }
 
 .DenMetric-value {
@@ -595,7 +613,7 @@ html.dark .BPHomeHero .BPHero-name {
 }
 
 .DenPaths a:hover {
-  border-color: var(--den-emerald);
+  border-color: var(--den-flame);
   transform: translateY(-2px);
   box-shadow: var(--den-card-shadow-hover);
 }
@@ -640,12 +658,12 @@ html.dark .BPHomeHero .BPHero-name {
 
 /* Signoff Terminal Banner */
 .DenSignoff {
-  margin: 56px 0 12px;
+  margin: 48px 0 8px;
   padding: 32px 28px;
   border-radius: 16px;
   border: 1px solid var(--den-code-border);
   background: var(--den-code-bg);
-  color: #e2e8f0;
+  color: #f3ece4;
   text-align: center;
   position: relative;
   overflow: hidden;
@@ -656,11 +674,13 @@ html.dark .BPHomeHero .BPHero-name {
   position: absolute;
   inset: -50% 10% auto 10%;
   height: 220px;
-  background: radial-gradient(closest-side, rgba(16, 185, 129, 0.22), transparent);
+  background: radial-gradient(closest-side, rgba(242, 92, 25, 0.26), transparent);
   pointer-events: none;
 }
 
-.DenSignoff pre {
+.DenSignoff pre,
+html.dark .DenSignoff pre {
+  background-color: transparent !important;
   background: transparent !important;
   border: none !important;
   box-shadow: none !important;
@@ -674,36 +694,37 @@ html.dark .BPHomeHero .BPHero-name {
   display: none !important;
 }
 
-.DenSignoff pre code {
-  color: #34d399 !important;
+.DenSignoff pre code,
+.DenSignoff pre code .token {
+  color: #ff944d !important;
   padding: 0 !important;
   font-size: 13px !important;
   line-height: 1.35 !important;
 }
 
-.DenSignoff pre code .token {
-  color: #34d399 !important;
-}
-
 .DenSignoff figcaption {
   position: relative;
   font-size: 14.5px;
-  color: #94a3b8;
+  color: #b5a69b;
 }
 
 .DenSignoff figcaption a {
-  color: #34d399;
+  color: #ff944d;
   font-weight: 500;
 }
 
-/* ── Dark Code Panels in Both Light & Dark Modes ────────────────────────── */
+/* ── Dark Code Panels & Unified Code Groups (Light & Dark Modes) ────────── */
 
 .bp-doc pre,
 .bp-doc pre[data-lang],
 article pre,
-article pre[data-lang] {
+article pre[data-lang],
+html.dark .bp-doc pre,
+html.dark .bp-doc pre[data-lang],
+html.dark article pre,
+html.dark article pre[data-lang] {
   background-color: var(--den-code-bg) !important;
-  color: #e2e8f0 !important;
+  color: #f3ece4 !important;
   border: 1px solid var(--den-code-border);
   border-radius: 12px;
 }
@@ -711,20 +732,20 @@ article pre[data-lang] {
 .bp-doc pre code,
 article pre code,
 .BPHeroCode pre code {
-  color: #e2e8f0;
+  color: #f3ece4;
 }
 
-/* Keep high-contrast GitHub Dark syntax tokens on dark code panels in both light and dark mode */
+/* High-contrast GitHub Dark syntax tokens on dark code panels in both light & dark modes */
 .BPHeroCode pre .token,
 .bp-doc pre .token,
 article pre .token {
-  color: #e2e8f0 !important;
+  color: #f3ece4 !important;
 }
 
 .BPHeroCode pre .token[class*='comment'],
 .bp-doc pre .token[class*='comment'],
 article pre .token[class*='comment'] {
-  color: #8b949e !important;
+  color: #9e8f84 !important;
 }
 
 .BPHeroCode pre .token[class*='keyword'],
@@ -733,7 +754,7 @@ article pre .token[class*='comment'] {
 .bp-doc pre .token[class*='storage'],
 article pre .token[class*='keyword'],
 article pre .token[class*='storage'] {
-  color: #ff7b72 !important;
+  color: #ff8577 !important;
 }
 
 .BPHeroCode pre .token[class*='string'],
@@ -772,7 +793,7 @@ article pre .token[class*='variable'],
 article pre .token[class*='entity-name-type'],
 article pre .token[class*='support-type'],
 article pre .token[class*='support-class'] {
-  color: #ffa657 !important;
+  color: #ffb067 !important;
 }
 
 .BPHeroCode pre .token[class*='entity-name-tag'],
@@ -786,34 +807,89 @@ article pre .token[class*='markup-inserted'] {
 
 .bp-doc .copy-code-button {
   background-color: rgba(255, 255, 255, 0.06);
-  border-color: rgba(148, 163, 184, 0.2);
+  border-color: rgba(255, 232, 210, 0.16);
 }
 
 .bp-doc .copy-code-button svg {
-  color: #cbd5e1;
+  color: #d6c8bd;
 }
 
-/* Code group chrome to match dark panels */
-.bp-doc .bp-code-group,
-.bp-doc .vp-code-group {
+/* Unified, seamless tabbed code groups (.code-group) with zero inner crack or double radius */
+.BPHome .code-group,
+.bp-doc .code-group,
+article .code-group {
+  margin: 20px 0;
   border-radius: 12px;
   overflow: hidden;
   border: 1px solid var(--den-code-border);
   background: var(--den-code-bg);
+  box-shadow: 0 12px 30px -18px rgba(15, 10, 7, 0.45);
 }
 
-.bp-doc .bp-code-group pre,
-.bp-doc .vp-code-group pre {
-  border: none;
-  border-radius: 0;
+.BPHome .code-group-tabs,
+.bp-doc .code-group-tabs,
+article .code-group-tabs {
   margin: 0 !important;
+  padding: 0 14px;
+  border-radius: 0 !important;
+  background-color: var(--den-code-head);
+  box-shadow: inset 0 -1px var(--den-code-divider);
+}
+
+.BPHome .code-group-tab,
+.bp-doc .code-group-tab,
+article .code-group-tab {
+  font-family: var(--bp-font-family-mono);
+  font-size: 12.5px;
+  line-height: 44px;
+  padding: 0 12px;
+  color: #a8998e;
+}
+
+.BPHome .code-group-tab:hover,
+.bp-doc .code-group-tab:hover,
+article .code-group-tab:hover {
+  color: #f5ede6;
+}
+
+.BPHome .code-group-tab.active,
+.bp-doc .code-group-tab.active,
+article .code-group-tab.active {
+  color: #ff944d;
+}
+
+.BPHome .code-group-tab.active::after,
+.bp-doc .code-group-tab.active::after,
+article .code-group-tab.active::after {
+  bottom: 0;
+  background-color: var(--den-flame-bright);
+}
+
+.BPHome .code-group-panel,
+.bp-doc .code-group-panel,
+article .code-group-panel {
+  padding: 0 !important;
+  margin: 0 !important;
+  background: transparent;
+}
+
+.BPHome .code-group-panel > pre,
+.BPHome .code-group-panel > pre[data-lang],
+.bp-doc .code-group-panel > pre,
+.bp-doc .code-group-panel > pre[data-lang],
+article .code-group-panel > pre,
+article .code-group-panel > pre[data-lang] {
+  margin: 0 !important;
+  border: none !important;
+  border-radius: 0 !important;
+  background: transparent !important;
 }
 
 /* ── Footer ─────────────────────────────────────────────────────────────── */
 
 .BPFooter {
   border-top: 1px solid var(--bp-c-divider);
-  background: color-mix(in srgb, var(--bp-c-bg-alt) 65%, transparent);
+  background: color-mix(in srgb, var(--bp-c-bg-alt) 68%, transparent);
 }
 
 .BPFooter .BPFooter-cols {
