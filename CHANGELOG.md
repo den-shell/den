@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.3.1 - 2026-12-10
+
+- fix(concurrency): synchronize ThreadPool.waitIdle under queue mutex to prevent early return race (47b2ca4)
+- perf(ci): tighten performance budgets, add external spawn and binary size gates, and update docs (8c65f40)
+- perf(build): drop release unwind tables, local symbols, and 256 KB sigaltstack TLS (52d6182)
+- perf(executor): add posix_spawnp fast path and stack argv for external commands (09ad776)
+- perf(startup): make getcwd lazy for non-glob commands and use IO.eprint in upgrade (8401059)
+- perf(memory): slim Shell stack footprint and lazily allocate history, ThreadPool, and interactive subsystems (7a0117e)
+- docs: update README and benchmarks with v0.3.0 measurements, 163 builtins, and fixed links (bcb45b2)
+
 ## v0.3.0 - 2026-12-10
 
 - fix(tests): resolve /tmp canonically in test_shell_features.sh for Linux and macOS (97562a6)

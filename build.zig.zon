@@ -3,7 +3,7 @@
     // Kept in step with package.json by bumpx on `bun run release:*`.
     // build.zig reads the binary's version from package.json, so the two must
     // not drift.
-    .version = "0.3.0",
+    .version = "0.3.1",
     .dependencies = .{
         .zunic = .{
             .url = "https://github.com/vrypan/zunic/archive/refs/tags/v0.6.0.tar.gz",
