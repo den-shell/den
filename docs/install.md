@@ -1,46 +1,57 @@
 # Installation
 
-Den is a single, dependency-free native binary. Install a prebuilt release, use a package manager, or build from source.
+Den ships as a single, self-contained native binary (~1.92 MB stripped) with zero external runtime dependencies. Install via your preferred package manager, run the install script, download a prebuilt binary, or compile from source.
 
-## Homebrew (macOS / Linux)
+## Quick install
 
-```sh
+::: code-group
+
+```sh [Pantry]
+pantry install den
+```
+
+```sh [Homebrew]
 brew install stacksjs/tap/den
 ```
 
-## Install script
-
-Downloads the latest release binary for your platform and installs it to `/usr/local/bin` (or `~/.local/bin` for a user-local install):
-
-```sh
-curl -fsSL https://raw.githubusercontent.com/stacksjs/den/main/scripts/install.sh | bash
+```sh [Install Script]
+curl -fsSL https://raw.githubusercontent.com/den-shell/den/main/scripts/install.sh | bash
 ```
 
-Environment variables: `DEN_VERSION` (default `latest`), `INSTALL_DIR`, `FORCE=true`.
+```sh [From Source]
+git clone https://github.com/den-shell/den.git
+cd den
+zig build -Doptimize=ReleaseSmall
+zig build install --prefix ~/.local
+```
+
+:::
+
+The install script downloads the latest release archive for your OS and CPU architecture, verifies it, and installs `den` to `/usr/local/bin` (or `~/.local/bin` when installing user-locally). Supported environment variables: `DEN_VERSION` (default `latest`), `INSTALL_DIR`, and `FORCE=true`.
 
 ## Prebuilt binaries
 
-Download the binary that matches your platform from the [GitHub releases](https://github.com/stacksjs/den/releases), then make it executable and put it on your `PATH`:
+Prebuilt release archives are published on [GitHub Releases](https://github.com/den-shell/den/releases) for **macOS** (`arm64` / `x64`), **Linux** (`x64` / `arm64`, static musl with 0 dynamic libraries), **FreeBSD** (`x64` / `arm64`), and **Windows** (`x64` / `arm64`).
 
 ::: code-group
 
 ```sh [macOS (arm64)]
-curl -L https://github.com/stacksjs/den/releases/latest/download/den-darwin-arm64.tar.gz | tar xz
+curl -fsSL https://github.com/den-shell/den/releases/latest/download/den-darwin-arm64.tar.gz | tar xz
 chmod +x den && mv den /usr/local/bin/den
 ```
 
 ```sh [macOS (x64)]
-curl -L https://github.com/stacksjs/den/releases/latest/download/den-darwin-x64.tar.gz | tar xz
+curl -fsSL https://github.com/den-shell/den/releases/latest/download/den-darwin-x64.tar.gz | tar xz
 chmod +x den && mv den /usr/local/bin/den
 ```
 
 ```sh [Linux (arm64)]
-curl -L https://github.com/stacksjs/den/releases/latest/download/den-linux-arm64.tar.gz | tar xz
+curl -fsSL https://github.com/den-shell/den/releases/latest/download/den-linux-arm64.tar.gz | tar xz
 chmod +x den && mv den /usr/local/bin/den
 ```
 
 ```sh [Linux (x64)]
-curl -L https://github.com/stacksjs/den/releases/latest/download/den-linux-x64.tar.gz | tar xz
+curl -fsSL https://github.com/den-shell/den/releases/latest/download/den-linux-x64.tar.gz | tar xz
 chmod +x den && mv den /usr/local/bin/den
 ```
 
@@ -48,64 +59,63 @@ chmod +x den && mv den /usr/local/bin/den
 
 ## Distribution packages
 
-Packaging definitions live in [`packaging/`](https://github.com/stacksjs/den/tree/main/packaging):
+Packaging definitions live in [`packaging/`](https://github.com/den-shell/den/tree/main/packaging):
 
-- **Debian/Ubuntu** — `.deb` (`packaging/build-deb.sh`)
-- **Fedora/RHEL** — `.rpm` (`packaging/build-rpm.sh`, `den.spec`)
-- **Arch** — `PKGBUILD`
+- **Debian / Ubuntu** — `.deb` (`packaging/build-deb.sh`)
+- **Fedora / RHEL** — `.rpm` (`packaging/build-rpm.sh`, `den.spec`)
+- **Arch Linux** — `PKGBUILD`
 - **Nix** — `flake.nix` / `default.nix`
 
-## Upgrade an existing installation
+## Upgrading Den
 
-Den can replace its current executable with the latest compatible binary from
-[`den-shell/den` GitHub Releases](https://github.com/den-shell/den/releases):
+Den includes a built-in, SHA-256 verified self-updater that replaces the active binary in place from [`den-shell/den` GitHub Releases](https://github.com/den-shell/den/releases):
 
 ```sh
-den upgrade
+den upgrade          # download, verify SHA-256, and install latest release
+den upgrade --check  # check whether a newer release is available without installing
+den upgrade --force  # reinstall the latest version
 ```
 
-The updater selects the archive for the current operating system and CPU,
-verifies it against the release's `checksums.txt`, and confirms the extracted
-binary reports the release version before replacing the existing executable.
-Use `den upgrade --check` to check without downloading, or `--force` to
-reinstall the latest version.
+Interactive sessions also perform a non-blocking background update check (cached for 24 hours in `~/.cache/den/update-check.json`) and surface a quiet hint when a newer version is out. Disable automatic checks with `DEN_NO_UPDATE_CHECK=1` or `"updates": { "check": false }` in `den.jsonc`.
 
-## Build from source
+## Building from source
 
-**Requirements:** Zig 0.17-dev or later; macOS, Linux, or BSD.
+**Requirements:** Zig **0.17.1** (pinned in `build.zig.zon`) on macOS, Linux, FreeBSD, or Windows.
 
 ```sh
-git clone https://github.com/stacksjs/den
+git clone https://github.com/den-shell/den.git
 cd den
-zig build -Doptimize=ReleaseSmall
-zig build install --prefix ~/.local   # installs to ~/.local/bin/den
+zig build -Doptimize=ReleaseSmall      # ~1.92 MB stripped release binary
+zig build install --prefix ~/.local    # installs to ~/.local/bin/den
 ```
 
-See [Building from Source](https://github.com/stacksjs/den#building-from-source) and the [Architecture](./ARCHITECTURE.md) docs for more.
+Release builds automatically strip symbols and unwind tables (pass `-Dstrip=false` to keep debug symbols). Linux `musl` targets default to static linkage automatically. See [Architecture](./ARCHITECTURE.md) and [Testing](./TESTING.md) if you plan to contribute.
 
-## Use Den as your login shell
+## Setting Den as your login shell
 
-1. Add Den to the list of allowed shells:
+You can switch automatically with `den set-shell`, or configure `/etc/shells` manually:
+
+1. Register Den as an allowed login shell:
 
    ```sh
    echo "$(command -v den)" | sudo tee -a /etc/shells
    ```
 
-2. Set it as your default shell:
+2. Set Den as your default shell:
 
    ```sh
    chsh -s "$(command -v den)"
    ```
 
-3. Open a new terminal. Den will source `~/.denrc` on startup — see [Configuration](./config.md).
+3. Open a new terminal. Coming from zsh? Run `den import-zsh` to preview and migrate your `~/.zshenv`, `~/.zprofile`, and `~/.zshrc` into `~/.denenv`, `~/.denprofile`, and `~/.denrc`.
 
 ::: tip
-Keep your previous shell available as a fallback (it stays in `/etc/shells`). To revert: `chsh -s /bin/zsh`.
+Your previous shell stays listed in `/etc/shells`, so you can switch back at any time with `chsh -s /bin/zsh` (or `/bin/bash`).
 :::
 
 ## Next steps
 
-- [Introduction](./intro.md) — what Den is and why
-- [Quick Start](./guide/quick-start.md) — your first session
-- [Configuration](./config.md) — `~/.denrc` and `den.jsonc`
-- [Quick Reference](./QUICK_REFERENCE.md) — cheat sheet
+- [Quick Start](./guide/quick-start.md) — try interactive editing, pipelines, and structured data
+- [Usage](./usage.md) — CLI flags, scripts, and subcommands
+- [Configuration](./config.md) — `~/.denenv`, `~/.denrc`, and `den.jsonc`
+- [Migration](./ZSH_MIGRATION.md) — moving cleanly from zsh or bash

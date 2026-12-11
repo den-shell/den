@@ -1,0 +1,97 @@
+name: Docs
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - '.config/bunpress.ts'
+      - '.github/workflows/docs.yml'
+      - 'package.json'
+      - 'bun.lock'
+
+  pull_request:
+    branches:
+      - main
+    paths:
+      - 'docs/**'
+      - '.config/bunpress.ts'
+      - '.github/workflows/docs.yml'
+      - 'package.json'
+      - 'bun.lock'
+
+  workflow_dispatch:
+
+concurrency:
+  group: docs-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    name: Build & Deploy den-shell.org
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Cache node_modules
+        uses: actions/cache@v5
+        with:
+          path: node_modules
+          key: ${{ runner.os }}-node-modules-${{ hashFiles('bun.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-node-modules-
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build documentation
+        run: bun run build:docs
+
+      - name: Verify build output
+        run: |
+          test -f docs/dist/.bunpress/index.html \
+            || { echo "::error::build produced no index.html"; exit 1; }
+          test -f docs/dist/.bunpress/sitemap.xml \
+            || { echo "::error::build produced no sitemap.xml"; exit 1; }
+          echo "Built $(find docs/dist/.bunpress -name '*.html' | wc -l) HTML pages"
+
+      - name: Preview deploy plan
+        if: github.event_name == 'pull_request'
+        run: bun --bun bunpress deploy --dry-run --skip-dns --skip-build
+
+      - name: Deploy den-shell.org
+        if: github.event_name != 'pull_request'
+        run: bun --bun bunpress deploy --skip-build --verbose
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PORKBUN_API_KEY: ${{ secrets.PORKBUN_API_KEY }}
+          PORKBUN_SECRET_KEY: ${{ secrets.PORKBUN_SECRET_KEY }}
+
+      - name: Verify live site
+        if: github.event_name != 'pull_request'
+        run: |
+          for attempt in 1 2 3 4 5 6; do
+            home_code=$(curl -sL -o /dev/null -w '%{http_code}' https://den-shell.org/ --max-time 20 || true)
+            doc_code=$(curl -sL -o /dev/null -w '%{http_code}' https://den-shell.org/intro --max-time 20 || true)
+            if [ "$home_code" = "200" ] && [ "$doc_code" = "200" ]; then
+              echo "den-shell.org is live (home=$home_code, /intro=$doc_code)"
+              exit 0
+            fi
+            echo "attempt $attempt: home=$home_code, /intro=$doc_code — retrying..."
+            sleep 10
+          done
+          echo "::error::den-shell.org did not return HTTP 200 after deploy"
+          exit 1

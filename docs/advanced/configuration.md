@@ -2,16 +2,20 @@
 
 This page covers patterns beyond the [Configuration reference](../config.md): layered config, project-local overrides, and sharing settings with other shells.
 
-## Layered config (project-local overrides)
+## Config discovery and explicit overrides
 
-Den loads `den.jsonc` from the first location that exists, checked in order:
+Den loads `den.jsonc` from the first user-owned location that exists:
 
-1. `./den.jsonc`
-2. `./config/den.jsonc`
-3. `./.config/den.jsonc`
+1. `$XDG_CONFIG_HOME/den/den.jsonc` (when `XDG_CONFIG_HOME` is set)
+2. `$XDG_CONFIG_HOME/den.jsonc`
+3. `~/.config/den/den.jsonc`
 4. `~/.config/den.jsonc`
 
-That means a repository can ship its own `den.jsonc` (e.g. a project-specific prompt or alias set) that takes effect whenever you work inside it, falling back to your personal config elsewhere.
+For security, Den **never** auto-loads untrusted project-local `./den.jsonc` files from your current working directory. To run a workspace with a dedicated configuration, pass it explicitly:
+
+```bash
+den --config ./den.jsonc
+```
 
 ## Splitting `~/.denrc`
 

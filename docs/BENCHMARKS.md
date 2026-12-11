@@ -31,7 +31,7 @@ Den is the stripped `ReleaseSmall` build.
 | Metric | Den | Bash 3.2 | Zsh 5.9 |
 |---|---|---|---|
 | **Startup** (`-c true`) | **2.4 ms** | 1.7 ms | 3.1 ms |
-| **Command exec** (per external cmd) | **~0.9–1.1 ms** | ~1.6 ms | ~1.7–1.9 ms |
+| **Command exec** (per external cmd) | **0.9–1.1 ms** | 1.6 ms | 1.7–1.9 ms |
 | **Idle memory** (clean config) | **2.5 MiB** (2,592 KiB) | 2.6 MiB (2,656 KiB) | 2.7 MiB (2,736 KiB) |
 | **Binary size** | **1.92 MB** | 1.96 MB | 2.05 MB |
 | **Dynamic libraries** | **1** (libSystem) | 2 | 4 |
@@ -46,7 +46,7 @@ Den is the stripped `ReleaseSmall` build.
 - **Binary size** dropped from 2.34 MB to **1.92 MB** stripped (smaller than system `/bin/bash` and `/bin/zsh`) by enabling `link_gc_sections`, `discard_local_symbols`, `dead_strip_dylibs`, `.unwind_tables = .none`, and `.omit_frame_pointer = true` on release builds, while keeping all 163 built-in commands, `zunic` Unicode tables, WASM, LSP, AI, and the SHA-256 self-updater.
 - **Dependencies** remain Den's cleanest win: **1** (`libSystem` / libc) on macOS and **0** on static Linux `musl` builds, vs 2 for bash and 4 for zsh.
 
-Reducing startup time and footprint further is tracked on the [roadmap](../.github/ROADMAP.md). CI enforces startup, idle memory, command exec, external `posix_spawnp`, and binary size budgets on both Linux and macOS in `.github/workflows/performance.yml`. If you reproduce materially different numbers, please open an issue with your environment.
+Reducing startup time and footprint further is tracked on the [roadmap](https://github.com/den-shell/den/blob/main/.github/ROADMAP.md). CI enforces startup, idle memory, command exec, external `posix_spawnp`, and binary size budgets on both Linux and macOS in `.github/workflows/performance.yml`. If you reproduce materially different numbers, please open an issue with your environment.
 
 ## Reproducing
 
@@ -64,7 +64,7 @@ hyperfine -N --warmup 30 './zig-out/bin/den -c true' 'bash -c true' 'zsh -c true
 
 ## Internal micro-benchmarks
 
-Den also ships Zig micro-benchmarks for its own subsystems (startup, command execution, history, completion, prompt, CPU, memory, concurrency) under [`bench/`](../bench). These measure Den's internals in isolation — they are not cross-shell comparisons:
+Den also ships Zig micro-benchmarks for its own subsystems (startup, command execution, history, completion, prompt, CPU, memory, concurrency) under [`bench/`](https://github.com/den-shell/den/tree/main/bench). These measure Den's internals in isolation — they are not cross-shell comparisons:
 
 ```sh
 zig build bench            # build the benchmark executables

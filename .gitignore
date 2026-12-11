@@ -9,6 +9,10 @@ lib-cov
 logs
 node_modules
 temp
+.env
+.env.local
+.env.keys
+docs/dist
 docs/.vitepress/cache
 /main
 /.zig-cache

@@ -1,6 +1,6 @@
 # Performance Tuning
 
-Den is fast out of the box (~5ms startup, ~2MB idle). This page covers practical
+Den is fast out of the box (~2.4 ms cold startup, ~0.9–1.1 ms external spawns via `posix_spawnp`, 2.5 MiB idle RSS). This page covers practical
 knobs; for the engineering behind the numbers see [Benchmarks](../BENCHMARKS.md),
 [Algorithms](../ALGORITHMS.md), [CPU Optimization](../CPU_OPTIMIZATION.md),
 [Memory Optimization](../MEMORY_OPTIMIZATION.md), and [Concurrency](../CONCURRENCY.md).
@@ -13,7 +13,7 @@ A debug build is large and slow; always run an optimized build as your shell:
 zig build -Doptimize=ReleaseSmall
 ```
 
-This produces a stripped ~1.3MB binary. (`-Doptimize=ReleaseFast` is larger but tuned for max speed; a default `zig build` is a multi-megabyte debug binary for development only.)
+This produces a stripped ~1.92 MB binary (smaller than system bash and zsh). (`-Doptimize=ReleaseFast` is larger but tuned for max speed; a default `zig build` is a multi-megabyte debug binary for development only.)
 
 ## Keep startup lean
 

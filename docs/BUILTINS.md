@@ -1798,5 +1798,5 @@ The shell properly handles POSIX signals:
 ## See Also
 
 - [Shell Configuration](./config.md)
-- [Plugin Development](../PLUGIN_DEVELOPMENT.md)
+- [Plugin Development](./PLUGIN_DEVELOPMENT.md)
 - [Command Execution](./ARCHITECTURE.md#command-execution)

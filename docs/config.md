@@ -28,18 +28,22 @@ see [Migrating from zsh](#migrating-from-zsh) below.
 
 `--norc` skips all three scripts and `den.jsonc`.
 
-A fully-commented example config ships in the repo root: [`den.jsonc`](https://github.com/stacksjs/den/blob/main/den.jsonc).
+A fully-commented example config ships in the repo root: [`den.jsonc`](https://github.com/den-shell/den/blob/main/den.jsonc).
 
 ## File locations
 
-`den.jsonc` is loaded from the first of these that exists:
+`den.jsonc` is loaded from the first user-owned location that exists:
 
-1. `./den.jsonc` (project-local)
-2. `./config/den.jsonc`
-3. `./.config/den.jsonc`
-4. `~/.config/den.jsonc` (user home)
+1. `$XDG_CONFIG_HOME/den/den.jsonc` (when `XDG_CONFIG_HOME` is set)
+2. `$XDG_CONFIG_HOME/den.jsonc`
+3. `~/.config/den/den.jsonc`
+4. `~/.config/den.jsonc`
 
-This lets a project ship its own shell config that overrides your personal one when you `cd` into it.
+You can also pass an explicit file with `den --config /path/to/den.jsonc`.
+
+::: warning Security
+Den **never** auto-loads untrusted project-local `./den.jsonc` files from the current working directory. If you want a custom config for a specific workspace, pass it explicitly with `--config`.
+:::
 
 ## The shell scripts
 
@@ -185,6 +189,16 @@ See [Tab Completion](./TAB_COMPLETION.md) and [Autocompletion](./AUTOCOMPLETION.
     "prompt": "➜",
     "continuation": "…"
   }
+}
+```
+
+### Updates
+
+Control the non-blocking 24-hour background update check for interactive shells:
+
+```jsonc
+"updates": {
+  "check": true   // set to false (or export DEN_NO_UPDATE_CHECK=1) to disable
 }
 ```
 

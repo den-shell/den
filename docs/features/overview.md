@@ -2,7 +2,7 @@
 
 Den provides a comprehensive set of shell features for interactive use and scripting.
 
-**Focused guides:** [Pipelines](./pipelines.md) · [Redirections](./redirections.md) · [Job Control](./job-control.md) · [Expansions](./expansions.md) · [Scripting](../SCRIPTING.md) · [Builtins](../BUILTINS.md)
+**Focused guides:** [Pipelines](./pipelines.md) · [Structured Data](./structured-data.md) · [Redirections](./redirections.md) · [Job Control](./job-control.md) · [Expansions](./expansions.md) · [Scripting](../SCRIPTING.md) · [Builtins](../BUILTINS.md)
 
 ## Core Shell Capabilities
 
@@ -227,54 +227,52 @@ unalias ll
 
 ## Built-in Commands
 
-Den includes 58 built-in commands organized by category:
+Den ships **163 built-in commands** (defined in `src/utils/builtin_names.zig`) organized by category:
 
 | Category | Commands |
-|----------|----------|
-| **Core** | `exit`, `help`, `true`, `false` |
+| --- | --- |
+| **Core** | `exit`, `help`, `true`, `false`, `:` |
 | **File System** | `cd`, `pwd`, `pushd`, `popd`, `dirs`, `realpath` |
-| **Environment** | `env`, `export`, `set`, `unset` |
-| **Introspection** | `alias`, `unalias`, `type`, `which` |
-| **Job Control** | `jobs`, `fg`, `bg` |
-| **History** | `history`, `complete` |
-| **Scripting** | `source`, `.`, `read`, `test`, `[`, `eval`, `shift`, `command` |
-| **Path Utils** | `basename`, `dirname` |
-| **Output** | `echo`, `printf` |
-| **System** | `time`, `sleep`, `umask`, `hash` |
-| **Info** | `clear`, `uname`, `whoami` |
-| **Script Control** | `return`, `break`, `continue`, `local`, `declare`, `readonly` |
-| **Job Management** | `kill`, `wait`, `disown` |
-| **Advanced** | `exec`, `builtin`, `trap`, `getopts`, `times` |
+| **Environment** | `env`, `export`, `set`, `unset`, `shopt` |
+| **Introspection** | `alias`, `unalias`, `type`, `which`, `enable`, `caller` |
+| **Job Control** | `jobs`, `fg`, `bg`, `kill`, `wait`, `disown`, `coproc` |
+| **History & Completion** | `history`, `complete`, `compgen`, `compdef`, `compinit`, `bashcompinit` |
+| **Scripting** | `source`, `.`, `read`, `test`, `[`, `[[`, `eval`, `shift`, `command`, `return`, `break`, `continue`, `local`, `declare`, `typeset`, `readonly`, `let`, `getopts`, `mapfile`, `readarray` |
+| **Structured Data** | `from`, `to`, `table`, `grid`, `where`, `select`, `reject`, `get`, `first`, `last`, `skip`, `take`, `length`, `flatten`, `uniq`, `sort-by`, `reverse`, `transpose`, `group-by`, `str`, `path`, `math`, `into`, `encode`, `decode`, `detect`, `par-each` |
+| **Output & Coreutils** | `echo`, `printf`, `basename`, `dirname`, `ls`, `grep`, `find`, `tree`, `date`, `seq`, `base64`, `uuid`, `json`, `calc`, `http`, `parallel` |
+| **System & Diagnostics** | `time`, `times`, `timeout`, `sleep`, `umask`, `hash`, `clear`, `uname`, `whoami`, `watch`, `bench`, `sys-stats`, `netstats`, `net-check`, `log-tail`, `proc-monitor`, `log-parse` |
+| **Advanced & zsh** | `exec`, `builtin`, `trap`, `hook`, `reload`, `setopt`, `unsetopt`, `bindkey`, `zle`, `zstyle`, `add-zsh-hook`, `autoload`, `emulate`, `is-at-least`, `zmodload`, `ai`, `wasm` |
 
 ## Performance Characteristics
 
-Measured on an Apple M3 Pro (see [Benchmarks](../BENCHMARKS.md) for methodology; reproduce with `scripts/bench.sh comparison`):
+Measured on an Apple M3 Pro (macOS arm64; see [Benchmarks](../BENCHMARKS.md) for methodology and reproduce with `scripts/bench.sh comparison`):
 
-| Metric | Den |
-|---------|-------------|
-| Startup (`-c true`) | ~3.9 ms |
-| Command exec (per external cmd) | ~2 ms |
-| Idle memory (clean config) | ~4.6 MB |
-| Binary size (ReleaseSmall, stripped) | ~1.33 MB |
+| Metric | Den | Bash 3.2 | Zsh 5.9 |
+| --- | --- | --- | --- |
+| Startup (`-c true`) | **2.4 ms** | 1.7 ms | 3.1 ms |
+| Command exec (per external cmd) | **0.9–1.1 ms** | 1.6 ms | 1.7–1.9 ms |
+| Idle memory (clean config) | **2.5 MiB** | 2.6 MiB | 2.7 MiB |
+| Binary size (`ReleaseSmall`, stripped) | **1.92 MB** | 1.96 MB | 2.05 MB |
+| Dynamic libraries | **1** (libc) | 2 | 4 |
 
 ## Feature Comparison
 
 | Feature | Den | Bash | Zsh | Fish |
-|---------|-----|------|-----|------|
-| Pipelines | Yes | Yes | Yes | Yes |
-| Job Control | Yes | Yes | Yes | Yes |
-| Tab Completion | Yes | Yes | Yes | Yes |
-| Command History | Yes | Yes | Yes | Yes |
-| Glob Expansion | Yes | Yes | Yes | Yes |
-| Brace Expansion | Yes | Yes | Yes | Limited |
-| Arithmetic | Yes | Yes | Yes | Limited |
-| Command Substitution | Yes | Yes | Yes | Yes |
-| Arrays | No | Yes | Yes | Yes |
-| Functions | Limited | Yes | Yes | Yes |
+| --- | --- | --- | --- | --- |
+| POSIX pipelines & redirections | Yes | Yes | Yes | Partial |
+| Structured data pipelines | Yes | No | No | No |
+| Job control | Yes | Yes | Yes | Yes |
+| Autosuggestions & syntax highlighting | Built-in | Plugin | Plugin | Built-in |
+| Navigable completion grid | Built-in | No | Built-in | Built-in |
+| Arrays & associative arrays | Yes | Yes | Yes | Lists |
+| Functions & traps | Yes | Yes | Yes | Yes |
+| WASM plugins & LSP server | Built-in | No | No | No |
+| Single static binary | Yes | No | No | No |
 
 ## Next Steps
 
-- [Pipelines](/features/pipelines) - Deep dive into pipelines
-- [Redirections](/features/redirections) - I/O redirection details
-- [Job Control](/features/job-control) - Managing background processes
-- [Expansions](/features/expansions) - All expansion types
+- [Pipelines](/features/pipelines) — deep dive into concurrent pipelines
+- [Structured Data](/features/structured-data) — JSON, CSV, TOML, YAML, and table transforms
+- [Redirections](/features/redirections) — I/O redirection details
+- [Job Control](/features/job-control) — managing background processes
+- [Expansions](/features/expansions) — variable, arithmetic, brace, tilde, and glob expansion

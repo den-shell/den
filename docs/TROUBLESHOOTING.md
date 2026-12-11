@@ -751,7 +751,7 @@ cat ~/.config/den/den.jsonc
 
 ### Where to Get Help
 
-1. **Documentation:** Check [docs/](./README.md)
+1. **Documentation:** Check the [Introduction](./intro.md) and [Quick Reference](./QUICK_REFERENCE.md)
 2. **GitHub Issues:** [Report bugs](https://github.com/anthropics/den/issues)
 3. **Discussions:** Ask questions in GitHub Discussions
 

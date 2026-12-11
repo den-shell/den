@@ -160,6 +160,6 @@ otool -L ./zig-out/bin/den | grep -v /usr/lib | grep -v /System
 ## See Also
 
 - [Architecture](./ARCHITECTURE.md)
-- [Building](../README.md#building)
+- [Building from Source](./install.md#building-from-source)
 - [Memory Optimization](./MEMORY_OPTIMIZATION.md)
 - [Benchmarks](./BENCHMARKS.md)

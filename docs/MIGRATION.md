@@ -532,7 +532,7 @@ zig build -Doptimize=ReleaseFast
 
 ## Getting Help
 
-- **Documentation**: See [docs/](./README.md)
+- **Documentation**: See the [Introduction](./intro.md) and [Configuration](./config.md) guides
 - **Troubleshooting**: See [TROUBLESHOOTING.md](./TROUBLESHOOTING.md)
 - **Issues**: Report at <https://github.com/anthropics/den/issues>
 - **Discussions**: Ask questions in GitHub Discussions

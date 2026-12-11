@@ -1,0 +1,860 @@
+/**
+ * Den Shell's custom theme and home page layout over BunPress.
+ *
+ * Aesthetic: Precision terminal craft — crisp mineral slate in light mode,
+ * deep obsidian in dark mode, paired with electric emerald (#10b981) accents,
+ * dark ink terminal panels in both modes, and JetBrains Mono + Space Grotesk.
+ */
+
+/* ── Tokens ─────────────────────────────────────────────────────────────── */
+
+:root {
+  --bp-c-bg: #f6f8fb;
+  --bp-c-bg-alt: #eef2f7;
+  --bp-c-bg-soft: #f0f4f8;
+  --bp-c-bg-elv: #ffffff;
+
+  --bp-c-text-1: #0f172a;
+  --bp-c-text-2: #475569;
+  --bp-c-text-3: #64748b;
+
+  --bp-c-divider: #dde5ef;
+  --bp-c-border: #cbd5e1;
+  --bp-c-gutter: #e2e8f0;
+
+  --bp-c-brand-1: #047857;
+  --bp-c-brand-2: #065f46;
+  --bp-c-brand-3: #10b981;
+  --bp-c-brand-soft: rgba(16, 185, 129, 0.13);
+
+  --den-emerald: #10b981;
+  --den-emerald-bright: #34d399;
+  --den-emerald-deep: #047857;
+  --den-cobalt: #2563eb;
+  --den-ink: #0b1120;
+  --den-ink-soft: #11192c;
+  --den-grid: rgba(15, 23, 42, 0.055);
+  --den-card-bg: #ffffff;
+  --den-card-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --den-card-shadow-hover: 0 14px 32px -14px rgba(15, 23, 42, 0.2);
+
+  --den-code-bg: #0b1120;
+  --den-code-head: #11192c;
+  --den-code-border: rgba(148, 163, 184, 0.22);
+
+  --den-font-display: 'Space Grotesk', 'Inter', ui-sans-serif, system-ui, sans-serif;
+  --bp-font-family-base: 'Inter', ui-sans-serif, system-ui, -apple-system, sans-serif;
+  --bp-font-family-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  --bp-button-brand-bg: var(--den-emerald);
+  --bp-button-brand-border: var(--den-emerald);
+  --bp-button-brand-text: #04130d;
+  --bp-button-brand-hover-bg: #14c98e;
+  --bp-button-brand-hover-border: #14c98e;
+  --bp-button-brand-hover-text: #04130d;
+  --bp-button-brand-active-bg: #059669;
+  --bp-button-brand-active-border: #059669;
+
+  --bp-code-block-bg: var(--den-code-bg);
+  --bp-nav-height: 68px;
+}
+
+html.dark {
+  --bp-c-bg: #0a0e17;
+  --bp-c-bg-alt: #0f1523;
+  --bp-c-bg-soft: #131b2c;
+  --bp-c-bg-elv: #111827;
+
+  --bp-c-text-1: #f1f5f9;
+  --bp-c-text-2: #94a3b8;
+  --bp-c-text-3: #64748b;
+
+  --bp-c-divider: #1e293b;
+  --bp-c-border: #283548;
+  --bp-c-gutter: #172033;
+
+  --bp-c-brand-1: #34d399;
+  --bp-c-brand-2: #6ee7b7;
+  --bp-c-brand-3: #10b981;
+  --bp-c-brand-soft: rgba(52, 211, 153, 0.14);
+
+  --den-grid: rgba(148, 163, 184, 0.065);
+  --den-card-bg: #0f1625;
+  --den-card-shadow: none;
+  --den-card-shadow-hover: 0 18px 38px -16px rgba(0, 0, 0, 0.7);
+
+  --den-code-bg: #070b12;
+  --den-code-head: #0d1320;
+  --den-code-border: rgba(148, 163, 184, 0.14);
+  --bp-code-block-bg: #070b12;
+}
+
+/* ── Global Canvas & Typography ─────────────────────────────────────────── */
+
+body {
+  background-color: var(--bp-c-bg);
+  background-image: radial-gradient(var(--den-grid) 1px, transparent 1px);
+  background-size: 24px 24px;
+  background-position: -1px -1px;
+  background-attachment: fixed;
+  -webkit-font-smoothing: antialiased;
+}
+
+body ::selection {
+  background: rgba(16, 185, 129, 0.28);
+}
+
+body :focus-visible {
+  outline: 2px solid var(--den-emerald);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+body h1,
+body h2,
+body h3,
+body h4,
+body .BPHero-text,
+body .BPHero-name,
+body .BPFeature-title,
+body .BPNavBarTitle-text {
+  font-family: var(--den-font-display);
+  letter-spacing: -0.024em;
+}
+
+/* ── Navbar ─────────────────────────────────────────────────────────────── */
+
+.Layout .BPNav {
+  background: color-mix(in srgb, var(--bp-c-bg) 82%, transparent);
+  backdrop-filter: saturate(1.6) blur(16px);
+  -webkit-backdrop-filter: saturate(1.6) blur(16px);
+  border-bottom: 1px solid var(--bp-c-divider);
+}
+
+.BPNav .BPNavBarTitle {
+  gap: 10px;
+}
+
+.BPNav .BPNavBarTitle-logo {
+  height: 26px;
+  width: auto;
+  transition: filter 0.2s ease;
+}
+
+html.dark .BPNav .BPNavBarTitle-logo {
+  filter: brightness(0) invert(1);
+}
+
+.BPNav .BPNavBarTitle-text {
+  font-weight: 700;
+  font-size: 18px;
+  letter-spacing: -0.03em;
+}
+
+.BPNav .BPNavBarMenu-link,
+.BPNav .BPNavBarMenu-group-button {
+  font-size: 14.5px;
+  font-weight: 500;
+}
+
+.BPNav .BPNavBarSearch {
+  border-radius: 999px;
+  border-color: var(--bp-c-divider);
+  background: var(--bp-c-bg-elv);
+}
+
+.BPNav .BPMega {
+  border-radius: 16px;
+  border: 1px solid var(--bp-c-border);
+  box-shadow: 0 24px 60px -24px rgba(15, 23, 42, 0.32);
+}
+
+.BPNav .BPMega-group-title {
+  font-family: var(--bp-font-family-mono);
+  font-size: 10.5px;
+  letter-spacing: 0.14em;
+  color: var(--bp-c-text-3);
+}
+
+.BPNav .BPMega-item:hover {
+  background: var(--bp-c-brand-soft);
+}
+
+.BPNav .BPMega-footer {
+  background: var(--bp-c-bg-alt);
+}
+
+/* ── Home Hero ──────────────────────────────────────────────────────────── */
+
+.BPHome .BPHomeHero {
+  position: relative;
+  overflow: hidden;
+  padding-top: 48px;
+  padding-bottom: 52px;
+}
+
+.BPHome .BPHomeHero::before {
+  content: '';
+  position: absolute;
+  inset: -45% 25% 15% -25%;
+  background:
+    radial-gradient(closest-side at 35% 45%, rgba(16, 185, 129, 0.20), transparent 72%),
+    radial-gradient(closest-side at 75% 35%, rgba(37, 99, 235, 0.13), transparent 70%);
+  pointer-events: none;
+  z-index: 0;
+}
+
+html.dark .BPHome .BPHomeHero::before {
+  background:
+    radial-gradient(closest-side at 35% 45%, rgba(16, 185, 129, 0.22), transparent 72%),
+    radial-gradient(closest-side at 80% 40%, rgba(59, 130, 246, 0.16), transparent 70%);
+}
+
+.BPHome .BPHomeHero > * {
+  position: relative;
+  z-index: 1;
+}
+
+.BPHomeHero .BPHero-announcement {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 12px 5px 6px;
+  border-radius: 999px;
+  border: 1px solid var(--bp-c-border);
+  background: var(--den-card-bg);
+  color: var(--bp-c-text-2);
+  font-size: 13px;
+  font-weight: 500;
+  text-decoration: none;
+  transition: border-color 0.2s ease, transform 0.2s ease, box-shadow 0.2s ease;
+  box-shadow: var(--den-card-shadow);
+}
+
+.BPHomeHero .BPHero-announcement:hover {
+  border-color: var(--den-emerald);
+  color: var(--bp-c-text-1);
+  transform: translateY(-1px);
+}
+
+.BPHomeHero .BPHero-announcement-tag {
+  font-family: var(--bp-font-family-mono);
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--bp-c-brand-soft);
+  color: var(--bp-c-brand-1);
+}
+
+.BPHomeHero .BPHero-name {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 9px;
+  margin: 22px 0 14px;
+  font-family: var(--bp-font-family-mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.18em;
+  text-transform: uppercase;
+  color: var(--den-emerald-deep);
+  background: none;
+  -webkit-background-clip: initial;
+  background-clip: initial;
+  -webkit-text-fill-color: currentColor;
+}
+
+html.dark .BPHomeHero .BPHero-name {
+  color: var(--den-emerald-bright);
+}
+
+.BPHomeHero .BPHero-name::before {
+  content: '';
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: var(--den-emerald);
+  box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.24);
+}
+
+.BPHomeHero .BPHero-text {
+  font-size: clamp(2.5rem, 5.1vw, 3.85rem);
+  line-height: 1.04;
+  font-weight: 700;
+  letter-spacing: -0.036em;
+  color: var(--bp-c-text-1);
+  margin: 0;
+}
+
+.BPHomeHero .BPHero-tagline {
+  font-size: clamp(1.02rem, 1.4vw, 1.18rem);
+  line-height: 1.62;
+  color: var(--bp-c-text-2);
+  margin-top: 18px;
+  max-width: 56ch;
+}
+
+.BPHomeHero .BPHero-actions {
+  margin-top: 28px;
+  gap: 12px;
+}
+
+.BPHomeHero .BPHero-actions .BPButton {
+  border-radius: 10px;
+  padding: 0 22px;
+  line-height: 44px;
+  font-weight: 600;
+  font-size: 15px;
+  transition: transform 0.18s ease, box-shadow 0.18s ease, background-color 0.18s ease, border-color 0.18s ease;
+}
+
+.BPHomeHero .BPHero-actions .BPButton.brand {
+  box-shadow: 0 8px 24px -8px rgba(16, 185, 129, 0.55);
+}
+
+.BPHomeHero .BPHero-actions .BPButton.brand:hover {
+  transform: translateY(-1px);
+  box-shadow: 0 12px 28px -8px rgba(16, 185, 129, 0.65);
+}
+
+.BPHomeHero .BPHero-actions .BPButton.alt {
+  background: var(--den-card-bg);
+  border-color: var(--bp-c-border);
+  color: var(--bp-c-text-1);
+}
+
+.BPHomeHero .BPHero-actions .BPButton.alt:hover {
+  border-color: var(--den-emerald);
+  transform: translateY(-1px);
+}
+
+/* ── Hero Terminal Window (.BPHeroCode) ─────────────────────────────────── */
+
+.BPHomeHero .BPHeroCode {
+  background: var(--den-code-bg);
+  border: 1px solid var(--den-code-border);
+  border-radius: 14px;
+  box-shadow:
+    0 24px 60px -20px rgba(2, 6, 23, 0.45),
+    0 0 0 1px rgba(16, 185, 129, 0.12);
+  overflow: hidden;
+}
+
+.BPHomeHero .BPHeroCode-bar {
+  background: var(--den-code-head);
+  border-bottom: 1px solid rgba(148, 163, 184, 0.14);
+  padding: 0 14px;
+  min-height: 42px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.BPHomeHero .BPHeroCode-bar::before {
+  content: '';
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: #ef4444;
+  box-shadow: 16px 0 0 #f59e0b, 32px 0 0 #10b981;
+  margin-right: 40px;
+  flex-shrink: 0;
+  opacity: 0.85;
+}
+
+.BPHomeHero .BPHeroCode-tab {
+  font-family: var(--bp-font-family-mono);
+  font-size: 12px;
+  color: #94a3b8;
+  padding: 10px 10px;
+  border-bottom: 2px solid transparent;
+  transition: color 0.15s ease, border-color 0.15s ease;
+}
+
+.BPHomeHero .BPHeroCode-tab:hover {
+  color: #e2e8f0;
+}
+
+.BPHomeHero .BPHeroCode-tab[aria-selected="true"],
+.BPHomeHero .BPHeroCode-tab.active {
+  color: #34d399;
+  border-bottom-color: #10b981;
+}
+
+.BPHomeHero .BPHeroCode pre {
+  margin: 0 !important;
+  border-radius: 0 !important;
+  background: var(--den-code-bg) !important;
+}
+
+.BPHomeHero .BPHeroCode pre code {
+  padding: 18px 20px !important;
+  font-size: 13px !important;
+  line-height: 1.65 !important;
+  color: #e2e8f0;
+}
+
+/* ── Bento Feature Grid ─────────────────────────────────────────────────── */
+
+.BPHome .BPHomeFeatures {
+  padding: 8px 20px 32px;
+}
+
+@media (min-width: 640px) {
+  .BPHome .BPHomeFeatures {
+    padding: 8px 24px 40px;
+  }
+}
+
+@media (min-width: 960px) {
+  .BPHome .BPHomeFeatures {
+    padding: 8px 64px 48px;
+  }
+}
+
+.BPFeatures .BPFeature {
+  background: var(--den-card-bg);
+  border: 1px solid var(--bp-c-divider);
+  border-radius: 14px;
+  padding: 24px;
+  box-shadow: var(--den-card-shadow);
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.BPFeatures .BPFeature:hover {
+  border-color: color-mix(in srgb, var(--den-emerald) 55%, var(--bp-c-border));
+  box-shadow: var(--den-card-shadow-hover);
+  transform: translateY(-2px);
+}
+
+.BPFeatures .BPFeature-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--bp-c-brand-soft);
+  font-size: 19px;
+  margin-bottom: 14px;
+}
+
+.BPFeatures .BPFeature-title {
+  font-size: 17px;
+  font-weight: 600;
+  color: var(--bp-c-text-1);
+}
+
+.BPFeatures .BPFeature-details {
+  font-size: 14.5px;
+  line-height: 1.65;
+  color: var(--bp-c-text-2);
+}
+
+.BPFeatures .BPFeature-link {
+  color: var(--bp-c-brand-1);
+  font-weight: 600;
+  font-size: 13.5px;
+}
+
+/* ── Home Markdown Content Container ────────────────────────────────────── */
+
+.BPHome .BPHomeContent,
+.BPHome .vp-doc,
+.BPHome .bp-doc {
+  max-width: 1152px;
+  margin: 0 auto;
+  padding: 0 20px 28px;
+}
+
+@media (min-width: 640px) {
+  .BPHome .BPHomeContent,
+  .BPHome .vp-doc,
+  .BPHome .bp-doc {
+    padding: 0 24px 32px;
+  }
+}
+
+@media (min-width: 960px) {
+  .BPHome .BPHomeContent,
+  .BPHome .vp-doc,
+  .BPHome .bp-doc {
+    padding: 0 64px 36px;
+  }
+}
+
+.BPHome .bp-doc h2 {
+  font-size: clamp(1.55rem, 2.5vw, 2.05rem);
+  font-weight: 700;
+  border-top: 1px solid var(--bp-c-divider);
+  padding-top: 36px;
+  margin-top: 52px;
+  margin-bottom: 18px;
+}
+
+.BPHome .bp-doc h2:first-of-type {
+  border-top: none;
+  padding-top: 12px;
+  margin-top: 16px;
+}
+
+/* ── Custom Home Components ─────────────────────────────────────────────── */
+
+/* Live Benchmark Telemetry Strip */
+.DenMetrics {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+  margin: 8px 0 36px;
+}
+
+@media (min-width: 768px) {
+  .DenMetrics {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.DenMetric {
+  background: var(--den-card-bg);
+  border: 1px solid var(--bp-c-divider);
+  border-radius: 14px;
+  padding: 20px 22px;
+  box-shadow: var(--den-card-shadow);
+  position: relative;
+  overflow: hidden;
+}
+
+.DenMetric::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 2px;
+  background: linear-gradient(90deg, var(--den-emerald), var(--den-cobalt));
+  opacity: 0.7;
+}
+
+.DenMetric-value {
+  display: block;
+  font-family: var(--bp-font-family-mono);
+  font-size: clamp(1.6rem, 2.4vw, 2.1rem);
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--bp-c-text-1);
+  line-height: 1.15;
+}
+
+.DenMetric-label {
+  display: block;
+  margin-top: 6px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--bp-c-brand-1);
+}
+
+.DenMetric-sub {
+  display: block;
+  margin-top: 4px;
+  font-size: 12.5px;
+  color: var(--bp-c-text-2);
+  line-height: 1.45;
+}
+
+/* Quick Start Path Cards */
+.DenPaths {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 16px;
+  margin: 22px 0 32px;
+}
+
+@media (min-width: 768px) {
+  .DenPaths {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.DenPaths a {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 22px 24px;
+  border-radius: 14px;
+  border: 1px solid var(--bp-c-divider);
+  background: var(--den-card-bg);
+  text-decoration: none !important;
+  color: inherit;
+  box-shadow: var(--den-card-shadow);
+  transition: transform 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.DenPaths a::after {
+  content: none !important;
+}
+
+.DenPaths a:hover {
+  border-color: var(--den-emerald);
+  transform: translateY(-2px);
+  box-shadow: var(--den-card-shadow-hover);
+}
+
+.DenPaths strong {
+  font-family: var(--den-font-display);
+  font-size: 16.5px;
+  font-weight: 600;
+  color: var(--bp-c-text-1);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.DenPaths strong span {
+  color: var(--bp-c-brand-1);
+  transition: transform 0.2s ease;
+}
+
+.DenPaths a:hover strong span {
+  transform: translateX(3px);
+}
+
+.DenPaths > a > span {
+  font-size: 14px;
+  line-height: 1.55;
+  color: var(--bp-c-text-2);
+  flex: 1;
+}
+
+.DenPaths code {
+  align-self: flex-start;
+  margin-top: 4px;
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-family: var(--bp-font-family-mono);
+  font-size: 12.5px;
+  background: var(--bp-c-bg-soft);
+  color: var(--bp-c-brand-1);
+  border: 1px solid var(--bp-c-divider);
+}
+
+/* Signoff Terminal Banner */
+.DenSignoff {
+  margin: 56px 0 12px;
+  padding: 32px 28px;
+  border-radius: 16px;
+  border: 1px solid var(--den-code-border);
+  background: var(--den-code-bg);
+  color: #e2e8f0;
+  text-align: center;
+  position: relative;
+  overflow: hidden;
+}
+
+.DenSignoff::before {
+  content: '';
+  position: absolute;
+  inset: -50% 10% auto 10%;
+  height: 220px;
+  background: radial-gradient(closest-side, rgba(16, 185, 129, 0.22), transparent);
+  pointer-events: none;
+}
+
+.DenSignoff pre {
+  background: transparent !important;
+  border: none !important;
+  box-shadow: none !important;
+  margin: 0 auto 14px !important;
+  max-width: fit-content;
+  overflow: visible;
+}
+
+.DenSignoff pre[data-lang]::before,
+.DenSignoff .copy-code-button {
+  display: none !important;
+}
+
+.DenSignoff pre code {
+  color: #34d399 !important;
+  padding: 0 !important;
+  font-size: 13px !important;
+  line-height: 1.35 !important;
+}
+
+.DenSignoff pre code .token {
+  color: #34d399 !important;
+}
+
+.DenSignoff figcaption {
+  position: relative;
+  font-size: 14.5px;
+  color: #94a3b8;
+}
+
+.DenSignoff figcaption a {
+  color: #34d399;
+  font-weight: 500;
+}
+
+/* ── Dark Code Panels in Both Light & Dark Modes ────────────────────────── */
+
+.bp-doc pre,
+.bp-doc pre[data-lang],
+article pre,
+article pre[data-lang] {
+  background-color: var(--den-code-bg) !important;
+  color: #e2e8f0 !important;
+  border: 1px solid var(--den-code-border);
+  border-radius: 12px;
+}
+
+.bp-doc pre code,
+article pre code,
+.BPHeroCode pre code {
+  color: #e2e8f0;
+}
+
+/* Keep high-contrast GitHub Dark syntax tokens on dark code panels in both light and dark mode */
+.BPHeroCode pre .token,
+.bp-doc pre .token,
+article pre .token {
+  color: #e2e8f0 !important;
+}
+
+.BPHeroCode pre .token[class*='comment'],
+.bp-doc pre .token[class*='comment'],
+article pre .token[class*='comment'] {
+  color: #8b949e !important;
+}
+
+.BPHeroCode pre .token[class*='keyword'],
+.BPHeroCode pre .token[class*='storage'],
+.bp-doc pre .token[class*='keyword'],
+.bp-doc pre .token[class*='storage'],
+article pre .token[class*='keyword'],
+article pre .token[class*='storage'] {
+  color: #ff7b72 !important;
+}
+
+.BPHeroCode pre .token[class*='string'],
+.bp-doc pre .token[class*='string'],
+article pre .token[class*='string'] {
+  color: #a5d6ff !important;
+}
+
+.BPHeroCode pre .token[class*='entity-name-function'],
+.BPHeroCode pre .token[class*='support-function'],
+.bp-doc pre .token[class*='entity-name-function'],
+.bp-doc pre .token[class*='support-function'],
+article pre .token[class*='entity-name-function'],
+article pre .token[class*='support-function'] {
+  color: #d2a8ff !important;
+}
+
+.BPHeroCode pre .token[class*='constant'],
+.BPHeroCode pre .token[class*='entity-other-attribute'],
+.bp-doc pre .token[class*='constant'],
+.bp-doc pre .token[class*='entity-other-attribute'],
+article pre .token[class*='constant'],
+article pre .token[class*='entity-other-attribute'] {
+  color: #79c0ff !important;
+}
+
+.BPHeroCode pre .token[class*='variable'],
+.BPHeroCode pre .token[class*='entity-name-type'],
+.BPHeroCode pre .token[class*='support-type'],
+.BPHeroCode pre .token[class*='support-class'],
+.bp-doc pre .token[class*='variable'],
+.bp-doc pre .token[class*='entity-name-type'],
+.bp-doc pre .token[class*='support-type'],
+.bp-doc pre .token[class*='support-class'],
+article pre .token[class*='variable'],
+article pre .token[class*='entity-name-type'],
+article pre .token[class*='support-type'],
+article pre .token[class*='support-class'] {
+  color: #ffa657 !important;
+}
+
+.BPHeroCode pre .token[class*='entity-name-tag'],
+.BPHeroCode pre .token[class*='markup-inserted'],
+.bp-doc pre .token[class*='entity-name-tag'],
+.bp-doc pre .token[class*='markup-inserted'],
+article pre .token[class*='entity-name-tag'],
+article pre .token[class*='markup-inserted'] {
+  color: #7ee787 !important;
+}
+
+.bp-doc .copy-code-button {
+  background-color: rgba(255, 255, 255, 0.06);
+  border-color: rgba(148, 163, 184, 0.2);
+}
+
+.bp-doc .copy-code-button svg {
+  color: #cbd5e1;
+}
+
+/* Code group chrome to match dark panels */
+.bp-doc .bp-code-group,
+.bp-doc .vp-code-group {
+  border-radius: 12px;
+  overflow: hidden;
+  border: 1px solid var(--den-code-border);
+  background: var(--den-code-bg);
+}
+
+.bp-doc .bp-code-group pre,
+.bp-doc .vp-code-group pre {
+  border: none;
+  border-radius: 0;
+  margin: 0 !important;
+}
+
+/* ── Footer ─────────────────────────────────────────────────────────────── */
+
+.BPFooter {
+  border-top: 1px solid var(--bp-c-divider);
+  background: color-mix(in srgb, var(--bp-c-bg-alt) 65%, transparent);
+}
+
+.BPFooter .BPFooter-cols {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 28px;
+  text-align: left;
+  max-width: 960px;
+  margin: 0 auto 28px;
+}
+
+.BPFooter .BPFooter-col {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.BPFooter .BPFooter-col-label {
+  font-family: var(--bp-font-family-mono);
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.14em;
+  text-transform: uppercase;
+  color: var(--bp-c-text-3);
+  margin-bottom: 4px;
+}
+
+.BPFooter .BPFooter-col a {
+  font-size: 13.5px;
+  color: var(--bp-c-text-2);
+  text-decoration: none;
+  transition: color 0.15s ease;
+}
+
+.BPFooter .BPFooter-col a:hover {
+  color: var(--bp-c-brand-1);
+}
+
+.BPFooter .BPFooter-note {
+  display: block;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--bp-c-text-3);
+}

@@ -5,7 +5,7 @@
   "description": "A performant & customizable, cross-platform shell for your terminal.",
   "author": "Chris Breuer <chris@stacksjs.org>",
   "license": "MIT",
-  "homepage": "https://github.com/den-shell/den#readme",
+  "homepage": "https://den-shell.org",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/den-shell/den.git"
@@ -39,12 +39,14 @@
     "release:pantry": "pantry release patch --yes --publish",
     "release:artifacts": "pantry release --artifacts-only",
     "publish:zig": "pantry publish --zig",
-    "dev:docs": "bun --bun bunpress dev docs",
-    "build:docs": "bun --bun bunpress build docs",
-    "preview:docs": "bun --bun bunpress preview docs"
+    "dev:docs": "bun --bun bunpress dev",
+    "build:docs": "bun --bun bunpress build",
+    "preview:docs": "bun --bun bunpress preview",
+    "deploy:docs": "bun --bun bunpress deploy"
   },
   "devDependencies": {
-    "@stacksjs/bunpress": "^0.2.11",
+    "@stacksjs/bunpress": "^0.2.42",
+    "@stacksjs/ts-cloud": "^0.16.169",
     "better-dx": "^0.2.15"
   },
   "git-hooks": {

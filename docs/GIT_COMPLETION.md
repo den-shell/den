@@ -234,4 +234,4 @@ Potential improvements for future versions:
 
 - [Quick Reference](QUICK_REFERENCE.md) - Complete keybinding reference
 - [Line Editing](LINE_EDITING.md) - Advanced line editing features
-- [Tab Completion](../README.md#tab-completion) - General tab completion features
+- [Tab Completion](./TAB_COMPLETION.md) - General tab completion features

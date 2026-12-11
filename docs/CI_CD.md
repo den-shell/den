@@ -526,6 +526,6 @@ Automated security scanning:
 
 ## See Also
 
-- [Contributing Guidelines](../CONTRIBUTING.md)
-- [Release Process](../README.md#releases)
+- [Contributing Guidelines](./CONTRIBUTING.md)
+- [Releases](https://github.com/den-shell/den/releases)
 - [Build System](./ARCHITECTURE.md#build-system)

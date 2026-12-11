@@ -279,9 +279,9 @@ Potential improvements for history substring search:
 
 ## See Also
 
-- [Command History](./HISTORY.md) - General history documentation
-- [ZSH Comparison](./ZSH_COMPARISON.md) - Feature comparison with zsh
-- [Keyboard Shortcuts](./KEYBINDINGS.md) - All keyboard shortcuts
+- [Command History](./config.md#history) - General history configuration
+- [zsh Compatibility](./ZSH_MIGRATION.md) - Feature comparison and migration from zsh
+- [Keyboard Shortcuts](./LINE_EDITING.md) - All keyboard shortcuts and keybindings
 - Source: `src/utils/terminal.zig` (lines 704-791)
 
 ## Technical Notes

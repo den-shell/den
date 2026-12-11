@@ -4,17 +4,16 @@ Get up and running with Den in minutes.
 
 ## Running Den
 
-After building Den, start it interactively:
+After installing Den, start an interactive session:
 
 ```bash
-./zig-out/bin/den
+den
 ```
 
-You'll get a prompt (the default is a two-line prompt ending in `❯`):
+You'll get a clean prompt starting with `➜` (with current directory and async git status when inside a repository):
 
-```
-~/projects
-❯
+```text
+➜  ~/projects git:(main)
 ```
 
 ## Basic Commands
@@ -142,7 +141,7 @@ backup-20241025
 Create a file `hello.sh`:
 
 ```bash
-# !/usr/bin/env den
+#!/usr/bin/env den
 
 echo "Hello from Den!"
 echo "Current directory: $(pwd)"
@@ -242,9 +241,19 @@ Get help for a specific command:
 ❯ help export
 ```
 
+## Structured Data in One Line
+
+Den also speaks JSON, CSV, TOML, and YAML natively in pipelines:
+
+```bash
+cat package.json | from json | get scripts | table
+ls | where size > 1000 | select name size | table
+```
+
 ## Next Steps
 
-- [Configuration](/guide/configuration) - Customize Den
-- [Custom Commands](/guide/custom-commands) - Create aliases and scripts
-- [Features](/features/overview) - Explore all capabilities
-- [Builtins Reference](/builtins/reference) - All 58 built-in commands
+- [Configuration](/config) — set up `~/.denenv`, `~/.denrc`, and `den.jsonc`
+- [Custom Commands](/guide/custom-commands) — create aliases, functions, and scripts
+- [Features Overview](/features/overview) — explore all core capabilities
+- [Structured Data](/features/structured-data) — native JSON/CSV/TOML/YAML pipelines
+- [Builtins Reference](/BUILTINS) — all 163 built-in commands

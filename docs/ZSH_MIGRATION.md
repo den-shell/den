@@ -463,7 +463,7 @@ man den
 
 ## Resources
 
-- [Den Documentation](https://den.sh/docs)
+- [Den Documentation](https://den-shell.org)
 - [Bash Migration Guide](./BASH_MIGRATION.md)
 - [Feature Comparison](./FEATURES.md)
 - [Configuration Guide](./config.md)

@@ -11,7 +11,7 @@ Den combines the familiarity of traditional shells with a modern, batteries-incl
 - 🧩 **Extensible** — WASM plugins, AI-assisted completions, distributed sessions, an LSP server, and a built-in SHA-256 verified self-updater (`den upgrade`)
 - ✅ **Compatible** — POSIX-compliant with a zsh compatibility layer (`den import-zsh`) and a bash migration path
 
-📖 **Full documentation lives in [`./docs`](docs/) — every feature below links to its dedicated page.**
+📖 **Full documentation lives at [den-shell.org](https://den-shell.org) (powered by [`./docs`](docs/) via BunPress) — every feature below links to its dedicated page.**
 
 ## Table of Contents
 

@@ -216,6 +216,6 @@ cd /tmp/test_completion
 
 ## See Also
 
-- [Tab Completion](./COMPLETION.md) - General completion documentation
-- [ZSH Comparison](./ZSH_COMPARISON.md) - Feature comparison with zsh
+- [Tab Completion](./TAB_COMPLETION.md) - General completion documentation
+- [zsh Compatibility](./ZSH_MIGRATION.md) - Feature comparison and migration from zsh
 - Source: `src/utils/completion.zig`

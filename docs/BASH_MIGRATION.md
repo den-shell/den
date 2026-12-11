@@ -309,7 +309,7 @@ man den
 
 ## Resources
 
-- [Den Documentation](https://den.sh/docs)
+- [Den Documentation](https://den-shell.org)
 - [Feature Comparison](./FEATURES.md)
 - [Configuration Guide](./config.md)
 - [Troubleshooting](./TROUBLESHOOTING.md)

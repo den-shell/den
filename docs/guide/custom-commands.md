@@ -314,4 +314,4 @@ alias dps='docker ps --format "table {{.Names}}\t{{.Status}}"'
 
 ## Next Steps
 
-Learn about [Scripting](/guide/scripting) to write more complex automation.
+Learn about [Scripting](/SCRIPTING) to write more complex automation.
