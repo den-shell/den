@@ -623,6 +623,21 @@ pub fn build(b: *std.Build) void {
     const e2e_test_step = b.step("test-e2e", "Run end-to-end tests");
     e2e_test_step.dependOn(&run_e2e_tests.step);
 
+    // Pantry integration E2E tests
+    const pantry_test_module = b.createModule(.{
+        .root_source_file = b.path("tests/test_pantry.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+    });
+    const pantry_tests = b.addTest(.{
+        .root_module = pantry_test_module,
+    });
+    const run_pantry_tests = b.addRunArtifact(pantry_tests);
+    bindDenBinary(run_pantry_tests, install_den, den_bin);
+    const pantry_test_step = b.step("test-pantry", "Run Pantry integration E2E tests");
+    pantry_test_step.dependOn(&run_pantry_tests.step);
+
     // REPL tests
     const repl_test_module = b.createModule(.{
         .root_source_file = b.path("tests/test_repl.zig"),
@@ -1408,6 +1423,7 @@ pub fn build(b: *std.Build) void {
     all_tests_step.dependOn(&run_completion_unit_tests.step);
     all_tests_step.dependOn(&run_spawn_tests.step);
     all_tests_step.dependOn(&run_suffix_alias_tests.step);
+    all_tests_step.dependOn(&run_pantry_tests.step);
 
     // ==================== Examples ====================
 
