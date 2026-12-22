@@ -202,6 +202,34 @@ Control the non-blocking 24-hour background update check for interactive shells:
 }
 ```
 
+### Pantry (Optional)
+
+Den can optionally integrate with [Pantry](https://github.com/pantry-pm/pantry) to automatically install, activate, and deactivate project-scoped system dependencies, shared libraries, environment variables, and managed services as you `cd` / `pushd` / `popd` between directories. It is **disabled by default** with zero runtime cost when off.
+
+```jsonc
+"pantry": {
+  "enabled": false,       // opt-in (override with DEN_PANTRY=1 or --pantry / --no-pantry)
+  "auto_install": true,   // auto-install cold Pantry projects on enter (or PANTRY_NO_AUTO_INSTALL=1)
+  "auto_activate": true,  // auto-activate/deactivate on cd, pushd, popd, and startup
+  "mode": "optout",       // "optout" (activate unless autoActivate: false) | "optin" (require autoActivate: true)
+  "global_bin": true,     // keep ~/.local/share/pantry/global/bin on PATH when enabled
+  "quiet": false,         // suppress activation notices (or PANTRY_QUIET=1)
+  "binary": null          // explicit path to `pantry` binary (default: PANTRY_BIN -> PATH -> global bin)
+}
+```
+
+Enablement precedence: `den.jsonc` (`pantry.enabled`) < `DEN_PANTRY` env var (`1`/`true`/`yes`/`on` or `0`/`false`/`no`/`off`) < CLI flags (`--pantry` / `--no-pantry`).
+
+Inside a Den session, use the `pantry-env` builtin to inspect or control the integration without shadowing the `pantry` CLI binary:
+
+- `pantry-env [status]` — show integration status, active project, manifest, paths, and dependencies
+- `pantry-env on` / `off` — enable or disable Pantry integration for the current session
+- `pantry-env activate [dir] [--no-install]` — explicitly activate a project (bypasses `autoActivate: false` / `optin`)
+- `pantry-env deactivate` — surgically strip Pantry's `PATH`, library path, and project `env:` changes
+- `pantry-env reload` — re-evaluate the current directory and refresh the environment
+
+You can also display the active Pantry project name in your prompt using the `{pantry}` placeholder.
+
 ### Expansion
 
 Caps on Den's expansion caches (advanced tuning):

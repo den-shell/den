@@ -7,7 +7,7 @@ Den combines the familiarity of traditional shells with a modern, batteries-incl
 - ⚡ **Instant startup & fast execution** — ~2.4 ms cold start (`-c true`, faster than zsh) and ~1.0 ms external command spawns via `posix_spawnp` (faster than both bash and zsh)
 - 📦 **Self-contained & lean** — a single **1.92 MB** stripped binary (smaller than system bash/zsh), **2.5 MiB** idle RSS, linking only libc on macOS and **0** dynamic libraries on static Linux musl
 - 🛡️ **Memory safe** — Zig's compile-time safety prevents whole classes of bugs
-- 🎯 **Feature rich** — 163 builtins (POSIX core, structured data pipelines, coreutils, zsh widgets), job control, persistent history, completion, and a full line editor — no plugin manager required
+- 🎯 **Feature rich** — 164 builtins (POSIX core, structured data pipelines, coreutils, zsh widgets, optional Pantry integration), job control, persistent history, completion, and a full line editor — no plugin manager required
 - 🧩 **Extensible** — WASM plugins, AI-assisted completions, distributed sessions, an LSP server, and a built-in SHA-256 verified self-updater (`den upgrade`)
 - ✅ **Compatible** — POSIX-compliant with a zsh compatibility layer (`den import-zsh`) and a bash migration path
 
@@ -159,7 +159,7 @@ Everything you can configure — prompt format, history behaviour, completion, c
 
 ### Built-in Commands
 
-Den ships **163 built-in commands** (defined in [`src/utils/builtin_names.zig`](src/utils/builtin_names.zig)). The complete reference — flags, behaviour, and examples for each — is in [Builtins](docs/BUILTINS.md) (run `help` inside Den for a quick summary).
+Den ships **164 built-in commands** (defined in [`src/utils/builtin_names.zig`](src/utils/builtin_names.zig)). The complete reference — flags, behaviour, and examples for each — is in [Builtins](docs/BUILTINS.md) (run `help` inside Den for a quick summary).
 
 - **Core**: `exit`, `help`, `true`, `false`, `:`
 - **File system**: `cd`, `pwd`, `pushd`, `popd`, `dirs`, `realpath`
@@ -172,7 +172,7 @@ Den ships **163 built-in commands** (defined in [`src/utils/builtin_names.zig`](
 - **Structured data & transforms**: `from`/`to` (`json`, `csv`, `toml`, `yaml`), `table`, `grid`, `where`, `select`, `reject`, `get`, `first`, `last`, `skip`, `take`, `length`, `flatten`, `uniq`, `sort-by`, `reverse`, `transpose`, `group-by`, `str`, `path`, `math`, `encode`, `decode`, `json`, `calc`
 - **System & diagnostics**: `time`, `times`, `timeout`, `sleep`, `umask`, `hash`, `clear`, `uname`, `whoami`, `watch`, `sys-stats`, `netstats`, `net-check`, `log-tail`, `proc-monitor`, `log-parse`
 - **Advanced execution**: `exec`, `builtin`, `trap`, `hook`, `reload`
-- **zsh & extended**: `setopt`, `unsetopt`, `bindkey`, `zle`, `zstyle`, `add-zsh-hook`, `autoload`, `emulate`, `is-at-least`, `zmodload`, `ai`, `wasm`
+- **zsh & extended**: `setopt`, `unsetopt`, `bindkey`, `zle`, `zstyle`, `add-zsh-hook`, `autoload`, `emulate`, `is-at-least`, `zmodload`, `ai`, `wasm`, `pantry-env`
 
 > Den also provides fast built-in implementations of common coreutils (`grep`, `ls`, `find`, `date`, `seq`, `base64`, `tree`, …). When invoked with options the builtin doesn't implement, Den transparently falls back to the real tool on `$PATH`, so advanced usage always works.
 
@@ -206,6 +206,7 @@ greet world
 | [AI-assisted completions](docs/EXTENDED_FEATURES.md) | `ai <describe a command>` (OpenAI/Anthropic-compatible) |
 | [Distributed sessions](docs/EXTENDED_FEATURES.md) | `den --serve` / `den --connect` (loopback-only by default) |
 | [Language Server](docs/EXTENDED_FEATURES.md) | `den --lsp` for editor integration |
+| [Pantry integration](docs/config.md#pantry-optional) | Optional native system-dependency auto-management (`--pantry`, `pantry-env`, `{pantry}` prompt) |
 
 ## Compatibility & Migration
 
