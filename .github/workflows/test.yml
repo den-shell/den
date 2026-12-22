@@ -89,6 +89,7 @@ jobs:
           zig build test-operators
           zig build test-alias
           zig build test-suffix-alias
+          zig build test-pantry
 
       - name: Run new-feature subsystem tests (zsh/AI/sessions/wasm)
         run: zig build test-features
