@@ -560,6 +560,7 @@ pub fn builtinHelp(shell: *Shell, cmd: *types.ParsedCommand) !void {
     try IO.print("\nExtras:\n", .{});
     try IO.print("  ai [prompt]       AI-assisted completions and suggestions\n", .{});
     try IO.print("  wasm cmd          Manage WebAssembly plugins\n", .{});
+    try IO.print("  pantry-env [cmd]  Inspect and control optional Pantry integration\n", .{});
     try IO.print("  coproc [n] cmd    Run a command as a coprocess with two pipes\n", .{});
     try IO.print("  bench [-r n] cmd  Benchmark a command over several rounds\n", .{});
     try IO.print("  parallel cmd      Run commands in parallel (stub)\n", .{});
@@ -571,7 +572,8 @@ pub fn builtinHelp(shell: *Shell, cmd: *types.ParsedCommand) !void {
 
     // Counts the entries actually listed above, which is now every builtin:
     // `compgen -b` and this agree, and tests/test_builtins.zig checks it.
-    try IO.print("\nTotal: 163 builtin commands available\n", .{});
+    const builtin_names = @import("../utils/builtin_names.zig");
+    try IO.print("\nTotal: {d} builtin commands available\n", .{builtin_names.all.len});
     try IO.print("For more help, use 'man bash' or visit docs.den.sh\n", .{});
 }
 

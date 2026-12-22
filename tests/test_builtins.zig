@@ -3056,5 +3056,5 @@ test "help's total matches what it lists" {
     defer allocator.free(r.stdout);
     defer allocator.free(r.stderr);
 
-    try test_utils.TestAssert.expectContains(r.stdout, "listed=163 stated=163");
+    try test_utils.TestAssert.expectContains(r.stdout, "listed=164 stated=164");
 }
