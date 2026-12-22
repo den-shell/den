@@ -60,6 +60,7 @@ Den ships a handful of dedicated CLI subcommands alongside the shell itself:
 | `-i`, `--interactive` | Force interactive mode |
 | `--norc` | Skip loading `~/.denenv`, `~/.denprofile`, `~/.denrc`, and `den.jsonc` |
 | `--config <path>` | Load an explicit `den.jsonc` configuration file |
+| `--pantry` / `--no-pantry` | Enable or disable optional native [Pantry](./config.md#pantry-optional) integration (overrides config and `DEN_PANTRY`) |
 | `-v`, `--version` | Print version information |
 | `--serve` / `--connect` | Start or join a [distributed session](./EXTENDED_FEATURES.md) |
 | `--lsp` | Run the [language server](./EXTENDED_FEATURES.md) over stdio for editor integration |
@@ -80,4 +81,4 @@ See [Configuration](./config.md) for full details.
 - [Quick Start](./guide/quick-start.md) — hands-on walkthrough
 - [Features Overview](./features/overview.md) — core shell, expansions, and comparisons
 - [Structured Data](./features/structured-data.md) — native JSON, CSV, TOML, and YAML pipelines
-- [Builtins Reference](./BUILTINS.md) — all 163 built-in commands
+- [Builtins Reference](./BUILTINS.md) — all 164 built-in commands

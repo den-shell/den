@@ -75,9 +75,9 @@
       "source": "pantry",
       "resolved": "registry:typescript@5.9.3"
     },
-    "ziglang.org@0.17.0-dev.607+456b2ec07": {
+    "ziglang.org@0.17.1": {
       "name": "ziglang.org",
-      "version": "0.17.0-dev.607+456b2ec07",
+      "version": "0.17.1",
       "source": "ziglang"
     }
   }

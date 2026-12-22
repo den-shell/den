@@ -41,6 +41,7 @@ Den Shell provides a comprehensive set of built-in commands that are optimized f
   - [export - Set Environment Variables](#export---set-environment-variables)
   - [alias - Create Command Aliases](#alias---create-command-aliases)
   - [reload - Reload Configuration](#reload---reload-configuration)
+  - [pantry-env - Optional Pantry Environment Control](#pantry-env---optional-pantry-environment-control)
 - [macOS Commands](#macos-commands)
   - [copyssh - Copy SSH Key](#copyssh---copy-ssh-key)
   - [reloaddns - Reload DNS](#reloaddns---reload-dns)
@@ -1756,6 +1757,42 @@ shrug
 ```bash
 shrug
 # Copies ¯\*(ツ)*/¯ to clipboard
+```
+
+---
+
+### pantry-env - Optional Pantry Environment Control
+
+Inspect and control Den's optional native Pantry integration without shadowing the external `pantry` CLI binary.
+
+#### Syntax
+
+```bash
+pantry-env [status]
+pantry-env on | enable
+pantry-env off | disable
+pantry-env activate [dir] [--no-install | --install]
+pantry-env deactivate
+pantry-env reload
+```
+
+#### Subcommands
+
+- `status` (default): Show integration status, resolved `pantry` binary, active project, manifest, injected `PATH`/library directories, and declared dependencies.
+- `on` / `enable`: Enable Pantry auto-management for the current session and immediately evaluate the working directory.
+- `off` / `disable`: Deactivate any active project environment and disable Pantry for the current session.
+- `activate [dir] [--no-install]`: Explicitly activate a project directory, bypassing `autoActivate: false` and `optin` mode (`--no-install` skips auto-installing cold projects).
+- `deactivate`: Surgically remove Pantry's `PATH`, dynamic-linker library path, and project `env:` changes while preserving mid-session user edits.
+- `reload`: Clear cached project reports and re-evaluate the current directory.
+
+#### Examples
+
+```bash
+pantry-env status
+pantry-env on
+pantry-env activate ./services/api --no-install
+pantry-env reload
+pantry-env off
 ```
 
 ---
