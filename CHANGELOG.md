@@ -1,5 +1,9 @@
 # Changelog
 
+## v0.4.1 - 2026-12-22
+
+- fix(build): keep unwind tables on Windows release targets for SEH (949cdb8)
+
 ## v0.4.0 - 2026-12-22
 
 - fix(build): link libc for test-context-completion on Linux (fe07a9c)
