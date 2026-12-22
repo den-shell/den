@@ -209,18 +209,34 @@ fn forkAndExecPosix(allocator: std.mem.Allocator, opts: SpawnOptions) !posix.pid
         if (opts.stdin_fd) |fd| {
             if (fd != posix.STDIN_FILENO) {
                 if (std.c.dup2(fd, posix.STDIN_FILENO) < 0) std.c._exit(1);
-                _ = std.c.close(fd);
             }
         }
         if (opts.stdout_fd) |fd| {
             if (fd != posix.STDOUT_FILENO) {
                 if (std.c.dup2(fd, posix.STDOUT_FILENO) < 0) std.c._exit(1);
-                _ = std.c.close(fd);
             }
         }
         if (opts.stderr_fd) |fd| {
             if (fd != posix.STDERR_FILENO) {
                 if (std.c.dup2(fd, posix.STDERR_FILENO) < 0) std.c._exit(1);
+            }
+        }
+        // Close extra (non-stdio) source descriptors after all dup2 calls complete,
+        // so sharing one fd (e.g. /dev/null for stdout+stderr) or redirecting
+        // stdout to stderr works reliably.
+        if (opts.stdin_fd) |fd| {
+            if (fd > posix.STDERR_FILENO) _ = std.c.close(fd);
+        }
+        if (opts.stdout_fd) |fd| {
+            if (fd > posix.STDERR_FILENO and (opts.stdin_fd == null or fd != opts.stdin_fd.?)) {
+                _ = std.c.close(fd);
+            }
+        }
+        if (opts.stderr_fd) |fd| {
+            if (fd > posix.STDERR_FILENO and
+                (opts.stdin_fd == null or fd != opts.stdin_fd.?) and
+                (opts.stdout_fd == null or fd != opts.stdout_fd.?))
+            {
                 _ = std.c.close(fd);
             }
         }
