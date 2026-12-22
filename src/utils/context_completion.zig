@@ -128,6 +128,9 @@ pub const ContextCompletion = struct {
             .kubectl_subcommand => try self.completeKubectlSubcommands(context.prefix),
             .kubectl_resource => try self.completeKubectlResources(context.prefix),
             .kubectl_namespace => try self.completeKubectlNamespaces(context.prefix),
+            .pantry_env_subcommand => try self.completePantryEnvSubcommands(context.prefix),
+            .pantry_subcommand => try self.completePantrySubcommands(context.prefix),
+            .pantry_service => try self.completePantryServices(context.prefix),
             .environment_variable => try self.completeEnvVars(context.prefix),
             .variable_name => try self.completeVariableNames(context.prefix),
             .hostname => try self.completeHostnames(context.prefix),
@@ -156,6 +159,9 @@ pub const ContextCompletion = struct {
         kubectl_subcommand,
         kubectl_resource,
         kubectl_namespace,
+        pantry_env_subcommand,
+        pantry_subcommand,
+        pantry_service,
         environment_variable,
         variable_name,
         hostname,
@@ -401,6 +407,48 @@ pub const ContextCompletion = struct {
                     return .{
                         .kind = .kubectl_namespace,
                         .command = "kubectl",
+                        .prefix = current_word,
+                    };
+                }
+            }
+        }
+
+        // pantry-env builtin context
+        if (std.mem.eql(u8, cmd, "pantry-env")) {
+            if (word_count == 1 or (word_count == 2 and !has_trailing_space)) {
+                return .{
+                    .kind = .pantry_env_subcommand,
+                    .command = "pantry-env",
+                    .prefix = if (word_count > 1) words[1] else "",
+                };
+            }
+        }
+
+        // pantry CLI context
+        if (std.mem.eql(u8, cmd, "pantry")) {
+            if (word_count == 1 or (word_count == 2 and !has_trailing_space)) {
+                return .{
+                    .kind = .pantry_subcommand,
+                    .command = "pantry",
+                    .prefix = if (word_count > 1) words[1] else "",
+                };
+            }
+
+            if (word_count >= 2) {
+                const subcmd = words[1];
+                if (std.mem.eql(u8, subcmd, "start") or
+                    std.mem.eql(u8, subcmd, "stop") or
+                    std.mem.eql(u8, subcmd, "restart") or
+                    std.mem.eql(u8, subcmd, "status") or
+                    std.mem.eql(u8, subcmd, "logs") or
+                    std.mem.eql(u8, subcmd, "enable") or
+                    std.mem.eql(u8, subcmd, "disable") or
+                    std.mem.eql(u8, subcmd, "inspect") or
+                    std.mem.eql(u8, subcmd, "services:remove"))
+                {
+                    return .{
+                        .kind = .pantry_service,
+                        .command = "pantry",
                         .prefix = current_word,
                     };
                 }
@@ -897,6 +945,12 @@ pub const ContextCompletion = struct {
             &find_options
         else if (std.mem.eql(u8, command, "curl"))
             &curl_options
+        else if (std.mem.eql(u8, command, "pantry-env"))
+            &pantry_env_options
+        else if (std.mem.eql(u8, command, "pantry"))
+            &pantry_options
+        else if (std.mem.eql(u8, command, "den"))
+            &den_options
         else
             return &[_]CompletionItem{};
 
@@ -1117,6 +1171,178 @@ pub const ContextCompletion = struct {
                     };
                     count += 1;
                 }
+            }
+        }
+
+        const items = try self.allocator.alloc(CompletionItem, count);
+        @memcpy(items, items_buf[0..count]);
+        return items;
+    }
+
+    const pantry_env_options = [_]OptionDef{
+        .{ .name = "--no-install", .desc = "Skip automatic pantry install on activate" },
+        .{ .name = "--install", .desc = "Allow automatic pantry install on activate" },
+        .{ .name = "-h", .desc = "Show pantry-env help" },
+        .{ .name = "--help", .desc = "Show pantry-env help" },
+    };
+
+    const pantry_options = [_]OptionDef{
+        .{ .name = "-h", .desc = "Show help" },
+        .{ .name = "--help", .desc = "Show help" },
+        .{ .name = "-V", .desc = "Show version" },
+        .{ .name = "--version", .desc = "Show version" },
+        .{ .name = "--json", .desc = "Output machine-readable JSON" },
+        .{ .name = "--no-install", .desc = "Skip installing missing packages" },
+        .{ .name = "--dir", .desc = "Target project directory" },
+        .{ .name = "--yes", .desc = "Skip interactive confirmations" },
+        .{ .name = "--global", .desc = "Operate on global packages" },
+    };
+
+    const den_options = [_]OptionDef{
+        .{ .name = "--pantry", .desc = "Enable optional Pantry integration" },
+        .{ .name = "--no-pantry", .desc = "Disable Pantry integration" },
+        .{ .name = "--config", .desc = "Load explicit den.jsonc config file" },
+        .{ .name = "--norc", .desc = "Skip loading startup/config files" },
+        .{ .name = "-c", .desc = "Execute command string and exit" },
+        .{ .name = "-i", .desc = "Force interactive mode" },
+        .{ .name = "-l", .desc = "Start as a login shell" },
+        .{ .name = "--login", .desc = "Start as a login shell" },
+        .{ .name = "-v", .desc = "Print version" },
+        .{ .name = "--version", .desc = "Print version" },
+        .{ .name = "-h", .desc = "Show help" },
+        .{ .name = "--help", .desc = "Show help" },
+        .{ .name = "--serve", .desc = "Start distributed session server" },
+        .{ .name = "--connect", .desc = "Connect to distributed session server" },
+        .{ .name = "--lsp", .desc = "Run language server over stdio" },
+    };
+
+    fn completePantryEnvSubcommands(self: *ContextCompletion, prefix: []const u8) ![]CompletionItem {
+        const subcommands = [_]struct { name: []const u8, desc: []const u8 }{
+            .{ .name = "status", .desc = "Show integration status and active project" },
+            .{ .name = "on", .desc = "Enable Pantry integration for this session" },
+            .{ .name = "enable", .desc = "Enable Pantry integration for this session" },
+            .{ .name = "off", .desc = "Deactivate and disable Pantry for this session" },
+            .{ .name = "disable", .desc = "Deactivate and disable Pantry for this session" },
+            .{ .name = "activate", .desc = "Explicitly activate a project directory" },
+            .{ .name = "deactivate", .desc = "Deactivate the active project environment" },
+            .{ .name = "reload", .desc = "Re-evaluate and reload the current project" },
+            .{ .name = "help", .desc = "Show pantry-env usage" },
+        };
+
+        var items_buf: [16]CompletionItem = undefined;
+        var count: usize = 0;
+
+        for (subcommands) |sub| {
+            if (std.mem.startsWith(u8, sub.name, prefix)) {
+                if (count >= items_buf.len) break;
+                items_buf[count] = .{
+                    .text = try self.allocator.dupe(u8, sub.name),
+                    .description = sub.desc,
+                    .kind = .command,
+                };
+                count += 1;
+            }
+        }
+
+        const items = try self.allocator.alloc(CompletionItem, count);
+        @memcpy(items, items_buf[0..count]);
+        return items;
+    }
+
+    fn completePantrySubcommands(self: *ContextCompletion, prefix: []const u8) ![]CompletionItem {
+        const subcommands = [_]struct { name: []const u8, desc: []const u8 }{
+            .{ .name = "install", .desc = "Install project dependencies" },
+            .{ .name = "add", .desc = "Add and install a package" },
+            .{ .name = "remove", .desc = "Remove a package" },
+            .{ .name = "update", .desc = "Update packages" },
+            .{ .name = "outdated", .desc = "Check outdated dependencies" },
+            .{ .name = "list", .desc = "List installed packages" },
+            .{ .name = "tree", .desc = "Show dependency tree" },
+            .{ .name = "why", .desc = "Explain why a package is installed" },
+            .{ .name = "which", .desc = "Locate an executable" },
+            .{ .name = "search", .desc = "Search package registry" },
+            .{ .name = "info", .desc = "Show package info" },
+            .{ .name = "run", .desc = "Run a project script" },
+            .{ .name = "dev", .desc = "Run development script" },
+            .{ .name = "build", .desc = "Run build script" },
+            .{ .name = "test", .desc = "Run test script" },
+            .{ .name = "scripts", .desc = "List project scripts" },
+            .{ .name = "env", .desc = "Emit project environment" },
+            .{ .name = "services", .desc = "List available services" },
+            .{ .name = "start", .desc = "Start a managed service or group" },
+            .{ .name = "stop", .desc = "Stop a managed service or group" },
+            .{ .name = "restart", .desc = "Restart a managed service or group" },
+            .{ .name = "status", .desc = "Show service status" },
+            .{ .name = "logs", .desc = "View service logs" },
+            .{ .name = "enable", .desc = "Enable service auto-start" },
+            .{ .name = "disable", .desc = "Disable service auto-start" },
+            .{ .name = "inspect", .desc = "Inspect service config and status" },
+            .{ .name = "exec", .desc = "Run command in service environment" },
+            .{ .name = "services:ports", .desc = "Show per-project service port assignments" },
+            .{ .name = "services:prune", .desc = "Remove orphaned service units" },
+            .{ .name = "services:remove", .desc = "Unload and delete a service unit" },
+            .{ .name = "shell:integrate", .desc = "Install shell integration" },
+            .{ .name = "init", .desc = "Initialize a new Pantry project" },
+            .{ .name = "doctor", .desc = "Check Pantry environment health" },
+            .{ .name = "clean", .desc = "Clean project artifacts" },
+            .{ .name = "upgrade", .desc = "Upgrade Pantry CLI" },
+        };
+
+        var items_buf: [48]CompletionItem = undefined;
+        var count: usize = 0;
+
+        for (subcommands) |sub| {
+            if (std.mem.startsWith(u8, sub.name, prefix)) {
+                if (count >= items_buf.len) break;
+                items_buf[count] = .{
+                    .text = try self.allocator.dupe(u8, sub.name),
+                    .description = sub.desc,
+                    .kind = .command,
+                };
+                count += 1;
+            }
+        }
+
+        const items = try self.allocator.alloc(CompletionItem, count);
+        @memcpy(items, items_buf[0..count]);
+        return items;
+    }
+
+    fn completePantryServices(self: *ContextCompletion, prefix: []const u8) ![]CompletionItem {
+        const services = [_]struct { name: []const u8, desc: []const u8 }{
+            .{ .name = "postgres", .desc = "PostgreSQL database" },
+            .{ .name = "redis", .desc = "Redis cache/store" },
+            .{ .name = "mysql", .desc = "MySQL database" },
+            .{ .name = "mariadb", .desc = "MariaDB database" },
+            .{ .name = "mongodb", .desc = "MongoDB database" },
+            .{ .name = "meilisearch", .desc = "Meilisearch engine" },
+            .{ .name = "memcached", .desc = "Memcached cache" },
+            .{ .name = "nginx", .desc = "Nginx web server" },
+            .{ .name = "caddy", .desc = "Caddy web server" },
+            .{ .name = "typesense", .desc = "Typesense search engine" },
+            .{ .name = "valkey", .desc = "Valkey key-value store" },
+            .{ .name = "nats", .desc = "NATS messaging" },
+            .{ .name = "minio", .desc = "MinIO object storage" },
+            .{ .name = "mailpit", .desc = "Mailpit email testing" },
+            .{ .name = "ollama", .desc = "Ollama local LLM server" },
+            .{ .name = "db", .desc = "Service group: databases" },
+            .{ .name = "web", .desc = "Service group: web servers" },
+            .{ .name = "queue", .desc = "Service group: message queues" },
+            .{ .name = "monitoring", .desc = "Service group: observability" },
+        };
+
+        var items_buf: [32]CompletionItem = undefined;
+        var count: usize = 0;
+
+        for (services) |svc| {
+            if (std.mem.startsWith(u8, svc.name, prefix)) {
+                if (count >= items_buf.len) break;
+                items_buf[count] = .{
+                    .text = try self.allocator.dupe(u8, svc.name),
+                    .description = svc.desc,
+                    .kind = .command,
+                };
+                count += 1;
             }
         }
 
@@ -1384,4 +1610,57 @@ test "ContextCompletion: parse option context" {
     const context = completer.parseContext("ls -l", 5);
     try std.testing.expect(context.kind == .option_flag);
     try std.testing.expectEqualStrings("-l", context.prefix);
+}
+
+test "ContextCompletion: pantry-env, pantry, and den completions" {
+    const allocator = std.testing.allocator;
+    var completer = ContextCompletion.init(allocator);
+
+    // pantry-env subcommands
+    const pe_ctx = completer.parseContext("pantry-env ac", 13);
+    try std.testing.expect(pe_ctx.kind == .pantry_env_subcommand);
+    try std.testing.expectEqualStrings("ac", pe_ctx.prefix);
+    const pe_items = try completer.complete("pantry-env ac", 13);
+    defer {
+        for (pe_items) |item| allocator.free(item.text);
+        allocator.free(pe_items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pe_items.len);
+    try std.testing.expectEqualStrings("activate", pe_items[0].text);
+
+    // pantry-env flags
+    const pe_flag_items = try completer.complete("pantry-env activate --no", 24);
+    defer {
+        for (pe_flag_items) |item| allocator.free(item.text);
+        allocator.free(pe_flag_items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pe_flag_items.len);
+    try std.testing.expectEqualStrings("--no-install", pe_flag_items[0].text);
+
+    // pantry subcommands
+    const p_items = try completer.complete("pantry inst", 11);
+    defer {
+        for (p_items) |item| allocator.free(item.text);
+        allocator.free(p_items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), p_items.len);
+    try std.testing.expectEqualStrings("install", p_items[0].text);
+
+    // pantry services
+    const svc_items = try completer.complete("pantry start red", 16);
+    defer {
+        for (svc_items) |item| allocator.free(item.text);
+        allocator.free(svc_items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), svc_items.len);
+    try std.testing.expectEqualStrings("redis", svc_items[0].text);
+
+    // den CLI flags
+    const den_items = try completer.complete("den --pan", 9);
+    defer {
+        for (den_items) |item| allocator.free(item.text);
+        allocator.free(den_items);
+    }
+    try std.testing.expectEqual(@as(usize, 1), den_items.len);
+    try std.testing.expectEqualStrings("--pantry", den_items[0].text);
 }
