@@ -37,13 +37,14 @@ pub fn build(b: *std.Build) void {
 
     // Create a module for our source with target
     const is_release = optimize != .debug;
+    const omit_unwind = is_release and target.result.os.tag != .windows;
     const den_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .strip = strip,
-        .unwind_tables = if (is_release) .none else null,
-        .omit_frame_pointer = if (is_release) true else null,
+        .unwind_tables = if (omit_unwind) .none else null,
+        .omit_frame_pointer = if (omit_unwind) true else null,
     });
 
     // Compat module (Mutex, Condition, Instant replacements for Zig 0.16)
@@ -51,15 +52,15 @@ pub fn build(b: *std.Build) void {
         .root_source_file = b.path("src/utils/compat.zig"),
         .target = target,
         .optimize = optimize,
-        .unwind_tables = if (is_release) .none else null,
-        .omit_frame_pointer = if (is_release) true else null,
+        .unwind_tables = if (omit_unwind) .none else null,
+        .omit_frame_pointer = if (omit_unwind) true else null,
     });
     const windows_compat_module = b.createModule(.{
         .root_source_file = b.path("src/utils/windows_compat.zig"),
         .target = target,
         .optimize = optimize,
-        .unwind_tables = if (is_release) .none else null,
-        .omit_frame_pointer = if (is_release) true else null,
+        .unwind_tables = if (omit_unwind) .none else null,
+        .omit_frame_pointer = if (omit_unwind) true else null,
     });
     compat_module.link_libc = true;
     den_module.addImport("compat", compat_module);
@@ -155,28 +156,29 @@ pub fn build(b: *std.Build) void {
 
     inline for (targets, target_names) |t, name| {
         const release_target = b.resolveTargetQuery(t);
+        const release_omit_unwind = release_target.result.os.tag != .windows;
 
         const release_module = b.createModule(.{
             .root_source_file = b.path("src/main.zig"),
             .target = release_target,
             .optimize = .small,
             .strip = true, // distributed binaries: smallest + stripped
-            .unwind_tables = .none,
-            .omit_frame_pointer = true,
+            .unwind_tables = if (release_omit_unwind) .none else null,
+            .omit_frame_pointer = if (release_omit_unwind) true else null,
         });
         const release_compat_module = b.createModule(.{
             .root_source_file = b.path("src/utils/compat.zig"),
             .target = release_target,
             .optimize = .small,
-            .unwind_tables = .none,
-            .omit_frame_pointer = true,
+            .unwind_tables = if (release_omit_unwind) .none else null,
+            .omit_frame_pointer = if (release_omit_unwind) true else null,
         });
         const release_windows_compat_module = b.createModule(.{
             .root_source_file = b.path("src/utils/windows_compat.zig"),
             .target = release_target,
             .optimize = .small,
-            .unwind_tables = .none,
-            .omit_frame_pointer = true,
+            .unwind_tables = if (release_omit_unwind) .none else null,
+            .omit_frame_pointer = if (release_omit_unwind) true else null,
         });
         release_compat_module.link_libc = true;
         release_module.addImport("compat", release_compat_module);
