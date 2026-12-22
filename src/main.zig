@@ -47,4 +47,5 @@ test {
     _ = @import("utils/signals.zig");
     _ = @import("utils/terminal/escape.zig");
     _ = @import("types/config.zig");
+    _ = @import("pantry/mod.zig");
 }

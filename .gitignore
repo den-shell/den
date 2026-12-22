@@ -20,6 +20,5 @@ docs/.vitepress/cache
 /zig-pkg
 /pantry_modules
 /pantry
-pantry
 .claude/scheduled_tasks.lock
 .claude/settings.local.json
