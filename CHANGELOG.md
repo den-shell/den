@@ -1,5 +1,25 @@
 # Changelog
 
+## v0.4.0 - 2026-12-22
+
+- fix(build): link libc for test-context-completion on Linux (fe07a9c)
+- docs: document pantry-env builtin and CLI flags, refresh pantry.lock (fbba512)
+- test(pantry): add E2E test for zero-fork LRU cache and manifest invalidation (e78e851)
+- feat(completion): add context completion for pantry-env, pantry, and den flags (2c62c8f)
+- feat(pantry): add LRU report cache and pre-prompt manifest freshness check (86ed727)
+- fix(windows): support nullable SetEnvironmentVariableA and cross-platform spawn stdio (aa8f336)
+- ci(test): run test-pantry in GitHub Actions test workflow (04f2577)
+- fix(help): document pantry-env in help output and compute builtin count (ccc15fa)
+- docs: document optional Pantry integration and pantry-env builtin (66c55c5)
+- test(pantry): add hermetic E2E test suite for Pantry integration (ce63f98)
+- feat(prompt): add {pantry} placeholder for active Pantry project (022ae56)
+- feat(shell): wire Pantry lifecycle, CLI flags, and pantry-env builtin (64e3b51)
+- feat(pantry): add native optional Pantry manager for system deps (a28396d)
+- feat(config): add optional pantry configuration section and validation (ee20431)
+- fix(spawn): avoid closing stdio or shared fds after dup2 (598e2e4)
+- style(docs): refine Fox-in-Den logo assets, warm ember theme, and unified code-group UI (667915f)
+- feat(docs): launch den-shell.org site with custom BunPress theme and push-to-deploy CI (ae9a26f)
+
 ## v0.3.1 - 2026-12-10
 
 - fix(concurrency): synchronize ThreadPool.waitIdle under queue mutex to prevent early return race (47b2ca4)
