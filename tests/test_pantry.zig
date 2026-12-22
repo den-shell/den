@@ -525,3 +525,89 @@ test "Pantry E2E: config file, autoActivate opt-out/opt-in, DEN_PANTRY, and pant
     try std.testing.expectEqual(@as(u8, 0), res_disabled.exit_code);
     try std.testing.expect(std.mem.indexOf(u8, res_disabled.stdout, "Pantry integration: disabled") != null);
 }
+
+test "Pantry E2E: LRU cache avoids re-forking on hot project switches and invalidates on manifest edit" {
+    if (comptime builtin.os.tag == .windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    var tmp = try test_utils.TempDir.init(allocator);
+    defer tmp.deinit();
+
+    const stub_pantry = try installStubPantry(tmp.path);
+    defer allocator.free(stub_pantry);
+    const stub_log = try std.fs.path.join(allocator, &.{ tmp.path, "stub.log" });
+    defer allocator.free(stub_log);
+
+    const home_dir = try std.fs.path.join(allocator, &.{ tmp.path, "home" });
+    defer allocator.free(home_dir);
+    try std.Io.Dir.cwd().createDirPath(io, home_dir);
+
+    try writeFile(tmp.path, "proj-a/deps.yaml", "dependencies:\n  demo-a: 1.0.0\n", false);
+    try writeFile(tmp.path, "proj-a/pantry/.bin/tool-a", "#!/bin/sh\necho from-a\n", true);
+    try writeFile(tmp.path, "proj-a/.stub-env.json", "[{\"key\":\"CACHE_VER\",\"value\":\"v1\"}]", false);
+
+    try writeFile(tmp.path, "proj-b/deps.yaml", "dependencies:\n  demo-b: 1.0.0\n", false);
+    try writeFile(tmp.path, "proj-b/pantry/.bin/tool-b", "#!/bin/sh\necho from-b\n", true);
+    try writeFile(tmp.path, "proj-b/.stub-env.json", "[{\"key\":\"CACHE_VER\",\"value\":\"b1\"}]", false);
+
+    const real_root = try std.Io.Dir.cwd().realPathFileAlloc(io, tmp.path, allocator);
+    defer allocator.free(real_root);
+
+    // 1. Toggle A -> B -> A -> B -> A: each project should query `pantry env` only ONCE
+    // 2. Edit proj-a/deps.yaml (size changes) + .stub-env.json -> switch B -> A -> must re-query and see v2!
+    const script = try std.fmt.allocPrint(allocator,
+        \\set -e
+        \\cd "{0s}/proj-a"
+        \\[ "$CACHE_VER" = "v1" ]
+        \\[ "$(tool-a)" = "from-a" ]
+        \\cd "{0s}/proj-b"
+        \\[ "$CACHE_VER" = "b1" ]
+        \\[ "$(tool-b)" = "from-b" ]
+        \\cd "{0s}/proj-a"
+        \\[ "$CACHE_VER" = "v1" ]
+        \\[ "$(tool-a)" = "from-a" ]
+        \\cd "{0s}/proj-b"
+        \\[ "$CACHE_VER" = "b1" ]
+        \\cd "{0s}/proj-a"
+        \\[ "$CACHE_VER" = "v1" ]
+        \\# Now mutate proj-a manifest (changes size) and stub env output
+        \\printf 'dependencies:\n  demo-a: 2.0.0\n  extra: 1.0.0\n' > "{0s}/proj-a/deps.yaml"
+        \\printf '[{{"key":"CACHE_VER","value":"v2"}}]' > "{0s}/proj-a/.stub-env.json"
+        \\cd "{0s}/proj-b"
+        \\cd "{0s}/proj-a"
+        \\[ "$CACHE_VER" = "v2" ]
+        \\echo "LRU_CACHE_OK"
+    , .{real_root});
+    defer allocator.free(script);
+
+    const res = try runDen(
+        allocator,
+        &.{ "--norc", "--pantry" },
+        script,
+        tmp.path,
+        &.{
+            .{ .k = "HOME", .v = home_dir },
+            .{ .k = "PANTRY_BIN", .v = stub_pantry },
+            .{ .k = "PANTRY_QUIET", .v = "1" },
+            .{ .k = "STUB_LOG", .v = stub_log },
+        },
+    );
+    defer res.deinit(allocator);
+
+    if (res.exit_code != 0) {
+        std.debug.print("stdout:\n{s}\nstderr:\n{s}\n", .{ res.stdout, res.stderr });
+    }
+    try std.testing.expectEqual(@as(u8, 0), res.exit_code);
+    try std.testing.expect(std.mem.indexOf(u8, res.stdout, "LRU_CACHE_OK") != null);
+
+    // Exactly 3 `env` invocations across 7 directory enters:
+    //   1 for proj-a (initial), 1 for proj-b (initial), 0 for the 4 cached switches, 1 for proj-a after manifest edit!
+    const log = try readFileAlloc(allocator, tmp.path, "stub.log");
+    defer allocator.free(log);
+    var env_calls: usize = 0;
+    var lines = std.mem.splitScalar(u8, log, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "env ")) env_calls += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), env_calls);
+}
