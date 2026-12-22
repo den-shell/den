@@ -143,6 +143,18 @@ pub fn updatePromptContext(self: *Shell) !void {
     }
     self.prompt_context.package_version = shell_mod.detectPackageVersion(self.allocator, cwd) catch null;
 
+    // Active Pantry environment indicator (instant — reads in-memory state/env, zero forks)
+    if (self.prompt_context.pantry_project) |old_proj| {
+        self.allocator.free(old_proj);
+        self.prompt_context.pantry_project = null;
+    }
+    if (self.pantry.active_project orelse self.environment.get("PANTRY_CURRENT_PROJECT")) |proj_path| {
+        const proj_name = std.fs.path.basename(proj_path);
+        if (proj_name.len > 0) {
+            self.prompt_context.pantry_project = self.allocator.dupe(u8, proj_name) catch null;
+        }
+    }
+
     // Detect primary package manager (bun takes precedence over node)
     const has_bun_lock = hasBunLock(self, cwd);
 

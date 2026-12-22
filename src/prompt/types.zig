@@ -107,6 +107,7 @@ pub const PromptContext = struct {
 
     // Package info
     package_version: ?[]const u8,
+    pantry_project: ?[]const u8 = null,
 
     // Battery
     battery_percent: ?u8,
@@ -148,6 +149,7 @@ pub const PromptContext = struct {
             .go_version = null,
             .rust_version = null,
             .package_version = null,
+            .pantry_project = null,
             .battery_percent = null,
             .current_time = 0, // Will be updated when needed
             .custom_data = std.StringHashMap([]const u8).init(allocator),
@@ -174,6 +176,7 @@ pub const PromptContext = struct {
         if (self.go_version) |v| self.allocator.free(v);
         if (self.rust_version) |v| self.allocator.free(v);
         if (self.package_version) |v| self.allocator.free(v);
+        if (self.pantry_project) |v| self.allocator.free(v);
 
         var iter = self.custom_data.iterator();
         while (iter.next()) |entry| {

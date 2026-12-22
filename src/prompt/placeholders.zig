@@ -62,6 +62,7 @@ pub const PlaceholderRegistry = struct {
         try self.register("rust", expandRust);
         try self.register("zig", expandZig);
         try self.register("runtimes", expandRuntimes);
+        try self.register("pantry", expandPantry);
         try self.register("battery", expandBattery);
     }
 };
@@ -561,6 +562,16 @@ fn expandRuntimes(ctx: *const PromptContext, allocator: std.mem.Allocator) ![]co
     return try result.toOwnedSlice(allocator);
 }
 
+fn expandPantry(ctx: *const PromptContext, allocator: std.mem.Allocator) ![]const u8 {
+    if (ctx.pantry_project) |proj| {
+        if (proj.len > 0) {
+            // ⚡ <project> in bold cyan
+            return try std.fmt.allocPrint(allocator, " \x1b[1;36m\xe2\x9a\xa1 {s}\x1b[0m", .{proj});
+        }
+    }
+    return try allocator.dupe(u8, "");
+}
+
 fn expandBattery(ctx: *const PromptContext, allocator: std.mem.Allocator) ![]const u8 {
     if (ctx.battery_percent) |pct| {
         if (pct < 10) {
@@ -916,4 +927,19 @@ test "expandRuntimes empty when none" {
     const result = try expandRuntimes(&ctx, allocator);
     defer allocator.free(result);
     try std.testing.expectEqualStrings("", result);
+}
+
+test "expandPantry renders active project and empty when inactive" {
+    const allocator = std.testing.allocator;
+    var ctx = PromptContext.init(allocator);
+
+    const empty_res = try expandPantry(&ctx, allocator);
+    defer allocator.free(empty_res);
+    try std.testing.expectEqualStrings("", empty_res);
+
+    ctx.pantry_project = "my-app";
+    const active_res = try expandPantry(&ctx, allocator);
+    defer allocator.free(active_res);
+    try std.testing.expect(std.mem.indexOf(u8, active_res, "my-app") != null);
+    try std.testing.expect(std.mem.indexOf(u8, active_res, "\xe2\x9a\xa1") != null);
 }
