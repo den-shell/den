@@ -926,6 +926,19 @@ pub fn validateConfig(allocator: std.mem.Allocator, config: DenConfig) !Validati
         }
     }
 
+    // ========================================
+    // Pantry validation
+    // ========================================
+    if (config.pantry.binary) |bin_path| {
+        if (bin_path.len == 0) {
+            try errors.append(allocator, ConfigError{
+                .field = "pantry.binary",
+                .message = "Pantry binary path cannot be empty (use null for automatic lookup)",
+                .severity = .err,
+            });
+        }
+    }
+
     return ValidationResult{
         .valid = errors.items.len == 0,
         .errors = try errors.toOwnedSlice(allocator),
@@ -1151,4 +1164,22 @@ test "DenConfig default values are reasonable" {
     try std.testing.expect(config.history.max_entries > 0);
     // Completion should have positive max suggestions
     try std.testing.expect(config.completion.max_suggestions > 0);
+}
+
+test "validateConfig - empty pantry.binary fails" {
+    const allocator = std.testing.allocator;
+    var config = DenConfig{};
+    config.pantry.enabled = true;
+    config.pantry.binary = "";
+    var result = try validateConfig(allocator, config);
+    defer result.deinit();
+    try std.testing.expect(!result.valid);
+    var found_pantry_error = false;
+    for (result.errors) |err| {
+        if (std.mem.eql(u8, err.field, "pantry.binary")) {
+            found_pantry_error = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_pantry_error);
 }

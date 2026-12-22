@@ -16,6 +16,7 @@ pub const HistoryConfig = config.HistoryConfig;
 pub const CompletionConfig = config.CompletionConfig;
 pub const ThemeConfig = config.ThemeConfig;
 pub const EnvironmentConfig = config.EnvironmentConfig;
+pub const PantryConfig = config.PantryConfig;
 
 pub const ParsedCommand = command.ParsedCommand;
 pub const CommandType = command.CommandType;

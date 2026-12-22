@@ -176,5 +176,19 @@
     //   { "key": "^X^Z", "action": "fg\\n", "string": true },
     //   { "key": "jj", "action": "vi-cmd-mode", "keymap": "viins" }
     // ]
+  },
+
+  // Optional Pantry integration (auto-manage per-project system deps & services)
+  // Disabled by default; set "enabled": true (or launch with `den --pantry` / `DEN_PANTRY=1`)
+  "pantry": {
+    "enabled": false,
+    "auto_install": true,
+    "auto_activate": true,
+    // "optout": activate unless project sets autoActivate: false
+    // "optin": activate only when project sets autoActivate: true
+    "mode": "optout",
+    "global_bin": true,
+    "quiet": false,
+    "binary": null
   }
 }

@@ -19,6 +19,37 @@ pub const DenConfig = struct {
     zsh: ZshCompatConfig = .{},
     ai: AiConfig = .{},
     updates: UpdateConfig = .{},
+    pantry: PantryConfig = .{},
+};
+
+/// Optional Pantry integration for automatic system dependency and service management.
+pub const PantryConfig = struct {
+    /// Master toggle — Pantry support is optional and disabled by default.
+    /// Can also be enabled per-session via `--pantry`, `DEN_PANTRY=1`, or `pantry-env on`.
+    enabled: bool = false,
+    /// Automatically install missing dependencies when entering a Pantry-managed project
+    /// (`deps.yaml`, `pantry.jsonc`, `pantry.lock`, etc.). Non-Pantry projects are never
+    /// auto-installed.
+    auto_install: bool = true,
+    /// Automatically activate/deactivate Pantry environments on directory change
+    /// and on session startup inside a project.
+    auto_activate: bool = true,
+    /// Auto-activation policy matching `PANTRY_AUTOCD`:
+    /// - `optout` (default): activate unless the project sets `autoActivate: false`
+    /// - `optin`: activate only when the project sets `autoActivate: true`
+    mode: AutoActivateMode = .optout,
+    /// Prepend Pantry's global bin directory (`~/.local/share/pantry/global/bin`)
+    /// to PATH when Pantry integration is enabled.
+    global_bin: bool = true,
+    /// Suppress activation and installation notices (also respects `PANTRY_QUIET=1`).
+    quiet: bool = false,
+    /// Optional explicit path to the `pantry` executable.
+    binary: ?[]const u8 = null,
+
+    pub const AutoActivateMode = enum {
+        optout,
+        optin,
+    };
 };
 
 /// Automatic update check and startup prompt configuration
@@ -241,4 +272,11 @@ test "DenConfig default values" {
     try std.testing.expect(config.verbose == false);
     try std.testing.expect(config.history.max_entries == 50000);
     try std.testing.expectEqualStrings("~/.den_history", config.history.file);
+    try std.testing.expect(config.pantry.enabled == false);
+    try std.testing.expect(config.pantry.auto_install == true);
+    try std.testing.expect(config.pantry.auto_activate == true);
+    try std.testing.expectEqual(PantryConfig.AutoActivateMode.optout, config.pantry.mode);
+    try std.testing.expect(config.pantry.global_bin == true);
+    try std.testing.expect(config.pantry.quiet == false);
+    try std.testing.expect(config.pantry.binary == null);
 }
