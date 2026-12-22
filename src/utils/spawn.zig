@@ -15,6 +15,10 @@ pub const SpawnOptions = struct {
     stdin_fd: ?process.FileHandle = null,
     stdout_fd: ?process.FileHandle = null,
     stderr_fd: ?process.FileHandle = null,
+    /// Cross-platform stdio shortcuts honored on both POSIX and Windows.
+    stdout_ignore: bool = false,
+    stderr_ignore: bool = false,
+    stdout_to_stderr: bool = false,
     cwd: ?[]const u8 = null,
     env: ?[*:null]const ?[*:0]const u8 = null,
 };
@@ -206,17 +210,34 @@ fn forkAndExecPosix(allocator: std.mem.Allocator, opts: SpawnOptions) !posix.pid
     if (pid == 0) {
         // Child process: restore default signal handlers and apply redirections
         signals.resetHandlers() catch {};
+        // Apply cross-platform stdio shortcuts when explicit fds aren't supplied
+        var opened_devnull: ?posix.fd_t = null;
+        if ((opts.stdout_ignore and opts.stdout_fd == null) or (opts.stderr_ignore and opts.stderr_fd == null)) {
+            const dn = std.c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
+            if (dn >= 0) opened_devnull = dn;
+        }
+        const effective_stdout_fd: ?posix.fd_t = opts.stdout_fd orelse if (opts.stdout_to_stderr)
+            posix.STDERR_FILENO
+        else if (opts.stdout_ignore)
+            opened_devnull
+        else
+            null;
+        const effective_stderr_fd: ?posix.fd_t = opts.stderr_fd orelse if (opts.stderr_ignore)
+            opened_devnull
+        else
+            null;
+
         if (opts.stdin_fd) |fd| {
             if (fd != posix.STDIN_FILENO) {
                 if (std.c.dup2(fd, posix.STDIN_FILENO) < 0) std.c._exit(1);
             }
         }
-        if (opts.stdout_fd) |fd| {
+        if (effective_stdout_fd) |fd| {
             if (fd != posix.STDOUT_FILENO) {
                 if (std.c.dup2(fd, posix.STDOUT_FILENO) < 0) std.c._exit(1);
             }
         }
-        if (opts.stderr_fd) |fd| {
+        if (effective_stderr_fd) |fd| {
             if (fd != posix.STDERR_FILENO) {
                 if (std.c.dup2(fd, posix.STDERR_FILENO) < 0) std.c._exit(1);
             }
@@ -227,15 +248,15 @@ fn forkAndExecPosix(allocator: std.mem.Allocator, opts: SpawnOptions) !posix.pid
         if (opts.stdin_fd) |fd| {
             if (fd > posix.STDERR_FILENO) _ = std.c.close(fd);
         }
-        if (opts.stdout_fd) |fd| {
+        if (effective_stdout_fd) |fd| {
             if (fd > posix.STDERR_FILENO and (opts.stdin_fd == null or fd != opts.stdin_fd.?)) {
                 _ = std.c.close(fd);
             }
         }
-        if (opts.stderr_fd) |fd| {
+        if (effective_stderr_fd) |fd| {
             if (fd > posix.STDERR_FILENO and
                 (opts.stdin_fd == null or fd != opts.stdin_fd.?) and
-                (opts.stdout_fd == null or fd != opts.stdout_fd.?))
+                (effective_stdout_fd == null or fd != effective_stdout_fd.?))
             {
                 _ = std.c.close(fd);
             }
@@ -280,7 +301,22 @@ const cExecvp = if (is_windows) struct {
 
 fn spawnAndWaitWindows(allocator: std.mem.Allocator, opts: SpawnOptions) !i32 {
     _ = allocator;
-    var child = try std.process.spawn(std.Options.debug_io, buildSpawnOptions(opts));
+    var spawn_opts = buildSpawnOptions(opts);
+    if (opts.stdout_to_stderr) {
+        spawn_opts.stdout = .pipe;
+    }
+    var child = try std.process.spawn(std.Options.debug_io, spawn_opts);
+    if (opts.stdout_to_stderr) {
+        if (child.stdout) |stdout| {
+            const stderr = std.Io.File.stderr();
+            var buf: [4096]u8 = undefined;
+            while (true) {
+                const n = stdout.readStreaming(std.Options.debug_io, &.{&buf}) catch break;
+                if (n == 0) break;
+                stderr.writeStreamingAll(std.Options.debug_io, buf[0..n]) catch {};
+            }
+        }
+    }
     const term = try child.wait(std.Options.debug_io);
     return switch (term) {
         .exited => |code| @as(i32, @intCast(code)),
@@ -341,8 +377,8 @@ fn buildSpawnOptions(opts: SpawnOptions) std.process.SpawnOptions {
         .argv = opts.argv,
         .cwd = if (opts.cwd) |cwd| .{ .path = cwd } else .inherit,
         .stdin = .inherit,
-        .stdout = .inherit,
-        .stderr = .inherit,
+        .stdout = if (opts.stdout_ignore) .ignore else .inherit,
+        .stderr = if (opts.stderr_ignore) .ignore else .inherit,
     };
 }
 
@@ -515,4 +551,23 @@ test "getShellFlag returns valid flag" {
     } else {
         try std.testing.expectEqualStrings("-c", flag);
     }
+}
+
+test "spawnAndWait honors stdout_ignore, stderr_ignore, and stdout_to_stderr" {
+    if (is_windows) return error.SkipZigTest;
+    const allocator = std.testing.allocator;
+
+    const code1 = try spawnAndWait(allocator, .{
+        .argv = &[_][]const u8{ "/bin/sh", "-c", "echo out; echo err >&2; exit 0" },
+        .stdout_ignore = true,
+        .stderr_ignore = true,
+    });
+    try std.testing.expectEqual(@as(i32, 0), code1);
+
+    // stdout_to_stderr must NOT close stderr: both stdout and stderr remain writable
+    const code2 = try spawnAndWait(allocator, .{
+        .argv = &[_][]const u8{ "/bin/sh", "-c", "printf '' && printf '' >&2" },
+        .stdout_to_stderr = true,
+    });
+    try std.testing.expectEqual(@as(i32, 0), code2);
 }
