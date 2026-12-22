@@ -32,6 +32,7 @@ const PantryConfig = types.PantryConfig;
 
 const path_sep: u8 = if (builtin.os.tag == .windows) ';' else ':';
 const max_walk_depth: usize = 16;
+const max_report_cache_entries: usize = 8;
 
 /// Dependency file names in Pantry's exact priority order (`deps/detector.zig`).
 pub const dep_file_names = [_][]const u8{
@@ -118,6 +119,129 @@ const JsonEnvReport = struct {
     @"error": ?[]const u8 = null,
 };
 
+/// In-memory owned copy of a successful `pantry env --json` report for zero-fork
+/// hot switching between recently visited projects.
+const CachedReport = struct {
+    project_root: []u8,
+    dep_file: []u8,
+    dep_stamp: FileStamp,
+    lock_stamp: FileStamp,
+    bin_dir_mtime: i128,
+    env: []u8,
+    path: [][]const u8,
+    library_path_variable: []u8,
+    library_path: [][]const u8,
+    dependencies: [][]const u8,
+    env_vars: []JsonEnvVar,
+    last_used_seq: u64,
+
+    fn dupeStringSlice(allocator: std.mem.Allocator, src: []const []const u8) ![][]const u8 {
+        var out = try allocator.alloc([]const u8, src.len);
+        var filled: usize = 0;
+        errdefer {
+            for (out[0..filled]) |s| allocator.free(@constCast(s));
+            allocator.free(out);
+        }
+        for (src, 0..) |s, i| {
+            out[i] = try allocator.dupe(u8, s);
+            filled = i + 1;
+        }
+        return out;
+    }
+
+    fn freeStringSlice(allocator: std.mem.Allocator, items: [][]const u8) void {
+        for (items) |s| allocator.free(@constCast(s));
+        allocator.free(items);
+    }
+
+    fn fromReport(
+        allocator: std.mem.Allocator,
+        project_root: []const u8,
+        dep_file: []const u8,
+        dep_stamp: FileStamp,
+        lock_stamp: FileStamp,
+        bin_dir_mtime: i128,
+        rep: JsonEnvReport,
+        seq: u64,
+    ) !CachedReport {
+        const root_copy = try allocator.dupe(u8, project_root);
+        errdefer allocator.free(root_copy);
+        const dep_copy = try allocator.dupe(u8, dep_file);
+        errdefer allocator.free(dep_copy);
+        const env_copy = try allocator.dupe(u8, rep.env);
+        errdefer allocator.free(env_copy);
+        const path_copy = try dupeStringSlice(allocator, rep.path);
+        errdefer freeStringSlice(allocator, path_copy);
+        const lib_var_copy = try allocator.dupe(u8, rep.library_path_variable);
+        errdefer allocator.free(lib_var_copy);
+        const lib_path_copy = try dupeStringSlice(allocator, rep.library_path);
+        errdefer freeStringSlice(allocator, lib_path_copy);
+        const deps_copy = try dupeStringSlice(allocator, rep.dependencies);
+        errdefer freeStringSlice(allocator, deps_copy);
+
+        var env_vars_copy = try allocator.alloc(JsonEnvVar, rep.env_vars.len);
+        var ev_filled: usize = 0;
+        errdefer {
+            for (env_vars_copy[0..ev_filled]) |ev| {
+                allocator.free(@constCast(ev.key));
+                allocator.free(@constCast(ev.value));
+            }
+            allocator.free(env_vars_copy);
+        }
+        for (rep.env_vars, 0..) |ev, i| {
+            const k = try allocator.dupe(u8, ev.key);
+            errdefer allocator.free(k);
+            const v = try allocator.dupe(u8, ev.value);
+            env_vars_copy[i] = .{ .key = k, .value = v };
+            ev_filled = i + 1;
+        }
+
+        return .{
+            .project_root = root_copy,
+            .dep_file = dep_copy,
+            .dep_stamp = dep_stamp,
+            .lock_stamp = lock_stamp,
+            .bin_dir_mtime = bin_dir_mtime,
+            .env = env_copy,
+            .path = path_copy,
+            .library_path_variable = lib_var_copy,
+            .library_path = lib_path_copy,
+            .dependencies = deps_copy,
+            .env_vars = env_vars_copy,
+            .last_used_seq = seq,
+        };
+    }
+
+    fn deinit(self: *CachedReport, allocator: std.mem.Allocator) void {
+        allocator.free(self.project_root);
+        allocator.free(self.dep_file);
+        allocator.free(self.env);
+        freeStringSlice(allocator, self.path);
+        allocator.free(self.library_path_variable);
+        freeStringSlice(allocator, self.library_path);
+        freeStringSlice(allocator, self.dependencies);
+        for (self.env_vars) |ev| {
+            allocator.free(@constCast(ev.key));
+            allocator.free(@constCast(ev.value));
+        }
+        allocator.free(self.env_vars);
+    }
+
+    fn toReport(self: *const CachedReport) JsonEnvReport {
+        return .{
+            .ok = true,
+            .root = self.project_root,
+            .env = self.env,
+            .path = self.path,
+            .library_path_variable = self.library_path_variable,
+            .library_path = self.library_path,
+            .dependencies = self.dependencies,
+            .env_vars = self.env_vars,
+            .@"error" = null,
+        };
+    }
+};
+
 pub const PantryManager = struct {
     allocator: std.mem.Allocator,
     enabled: bool = false,
@@ -135,6 +259,7 @@ pub const PantryManager = struct {
     active_dep_mtime: i128 = 0,
     active_dep_size: u64 = 0,
     active_lock_mtime: i128 = 0,
+    active_bin_dir_mtime: i128 = 0,
     active_deps: std.ArrayList([]u8) = .empty,
 
     // Exact PATH / library-path / env-var mutations we applied (for surgical teardown)
@@ -143,8 +268,13 @@ pub const PantryManager = struct {
     added_lib_entries: std.ArrayList([]u8) = .empty,
     saved_env_vars: std.ArrayList(SavedEnvVar) = .empty,
 
+    // In-memory LRU report cache (zero-fork hot project switching)
+    report_cache: std.ArrayList(CachedReport) = .empty,
+    report_cache_seq: u64 = 0,
+
     // Caching & safety guards
     last_checked_cwd: ?[]u8 = null,
+    last_checked_cwd_mtime: i128 = 0,
     failed_install_key: ?[]u8 = null,
     global_bin_prepended: bool = false,
     missing_binary_warned: bool = false,
@@ -183,6 +313,8 @@ pub const PantryManager = struct {
         self.added_path_entries.deinit(self.allocator);
         self.added_lib_entries.deinit(self.allocator);
         self.saved_env_vars.deinit(self.allocator);
+        self.clearReportCache();
+        self.report_cache.deinit(self.allocator);
         if (self.last_checked_cwd) |p| {
             self.allocator.free(p);
             self.last_checked_cwd = null;
@@ -235,6 +367,36 @@ pub const PantryManager = struct {
         self.syncDirectory(shell, false, true);
     }
 
+    /// Lightweight interactive pre-prompt freshness check (`precmd`).
+    /// Detects in-place manifest/lock/bin edits (e.g. `pantry add` or editing `deps.yaml`)
+    /// or newly initialized manifests (`pantry init`) without leaving the directory.
+    /// Zero forks and 1-3 `stat` calls when nothing changed; zero work when disabled.
+    pub fn onBeforePrompt(self: *PantryManager, shell: *Shell) void {
+        if (!self.enabled or !self.auto_activate or self.in_sync) return;
+
+        if (self.active_project != null) {
+            if (self.isActiveStateStillFresh()) return;
+            self.clearLastCheckedCwd();
+            self.syncDirectory(shell, false, true);
+            return;
+        }
+
+        // Not currently in an active project: check if CWD's directory mtime changed
+        // (e.g. user ran `pantry init` or created `deps.yaml` here).
+        var cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const len = std.process.currentPath(std.Options.debug_io, &cwd_buf) catch return;
+        const cwd = cwd_buf[0..len];
+        const dir_mtime = statDirPath(cwd).mtime;
+
+        if (self.last_checked_cwd) |last| {
+            if (std.mem.eql(u8, last, cwd) and dir_mtime == self.last_checked_cwd_mtime) {
+                return;
+            }
+        }
+        self.clearLastCheckedCwd();
+        self.syncDirectory(shell, false, true);
+    }
+
     /// Enable Pantry integration in the live session and immediately sync CWD.
     pub fn enableSession(self: *PantryManager, shell: *Shell) void {
         self.enabled = true;
@@ -266,6 +428,7 @@ pub const PantryManager = struct {
     /// Force a full re-evaluation of the current working directory.
     pub fn reload(self: *PantryManager, shell: *Shell) bool {
         self.deactivate(shell);
+        self.clearReportCache();
         self.clearFailedInstallMemo();
         self.clearLastCheckedCwd();
         if (self.global_bin) {
@@ -344,7 +507,7 @@ pub const PantryManager = struct {
             }
         }
 
-        if (shell.environment.get("HOME")) |home| {
+        if (getHomeDir(shell)) |home| {
             if (home.len > 0) {
                 const global_cand = std.fmt.allocPrint(self.allocator, "{s}/.local/share/pantry/global/bin/{s}", .{ home, exe_name }) catch null;
                 if (global_cand) |cand| {
@@ -409,6 +572,7 @@ pub const PantryManager = struct {
 
         const dep_stamp = statFilePath(discovered.dep_file);
         const lock_stamp = statProjectLock(self.allocator, discovered.project_root);
+        const bin_dir_mtime = statProjectBinDir(self.allocator, discovered.project_root).mtime;
 
         // If this is the exact same project + unchanged manifest as already active, keep it.
         if (!explicit) {
@@ -424,6 +588,15 @@ pub const PantryManager = struct {
         if (!explicit and !depFileAutoActivates(self.allocator, discovered.dep_file, effective_mode)) {
             self.deactivate(shell);
             return false;
+        }
+
+        // Fast path 3: in-memory LRU report cache hit (zero forks on hot A <-> B switching!)
+        if (!explicit) {
+            if (self.lookupCachedReport(discovered.project_root, discovered.dep_file, dep_stamp, lock_stamp, bin_dir_mtime)) |cached| {
+                const cached_rep = cached.toReport();
+                self.applyReport(shell, cached_rep, cached.project_root, cached.dep_file, dep_stamp, lock_stamp, bin_dir_mtime);
+                return true;
+            }
         }
 
         // Locate pantry binary
@@ -526,11 +699,16 @@ pub const PantryManager = struct {
             return false;
         }
 
-        // Re-stat manifest in case `pantry install` updated `pantry.lock`
+        // Re-stat manifest in case `pantry install` updated `pantry.lock` or `pantry/.bin`
         const final_dep_stamp = statFilePath(discovered.dep_file);
         const final_lock_stamp = statProjectLock(self.allocator, effective_root);
+        const final_bin_mtime = statProjectBinDir(self.allocator, effective_root).mtime;
 
-        self.applyReport(shell, rep, effective_root, discovered.dep_file, final_dep_stamp, final_lock_stamp);
+        if (rep.ok) {
+            self.storeCachedReport(effective_root, discovered.dep_file, final_dep_stamp, final_lock_stamp, final_bin_mtime, rep);
+        }
+
+        self.applyReport(shell, rep, effective_root, discovered.dep_file, final_dep_stamp, final_lock_stamp, final_bin_mtime);
         return true;
     }
 
@@ -542,6 +720,7 @@ pub const PantryManager = struct {
         dep_file: []const u8,
         dep_stamp: FileStamp,
         lock_stamp: FileStamp,
+        bin_dir_mtime: i128,
     ) void {
         // Deactivate previous project first so old paths/vars never leak into the new project
         self.deactivate(shell);
@@ -653,6 +832,7 @@ pub const PantryManager = struct {
         self.active_dep_mtime = dep_stamp.mtime;
         self.active_dep_size = dep_stamp.size;
         self.active_lock_mtime = lock_stamp.mtime;
+        self.active_bin_dir_mtime = bin_dir_mtime;
 
         for (rep.dependencies) |dep| {
             const duped = self.allocator.dupe(u8, dep) catch continue;
@@ -688,12 +868,9 @@ pub const PantryManager = struct {
     // =========================================================================
 
     fn queryEnvJson(self: *PantryManager, pantry_bin: []const u8, project_root: []const u8) ?[]u8 {
-        const devnull = openDevNull();
-        defer if (devnull) |fd| closeFd(fd);
-
         const res = spawn.captureOutput(self.allocator, .{
             .argv = &.{ pantry_bin, "env", "--json", "--no-install", "--dir", project_root },
-            .stderr_fd = devnull,
+            .stderr_ignore = true,
         }) catch return null;
         if (res.stdout.len == 0) {
             res.deinit(self.allocator);
@@ -703,30 +880,119 @@ pub const PantryManager = struct {
     }
 
     fn checkPantryRoute(self: *PantryManager, pantry_bin: []const u8, project_root: []const u8) bool {
-        const devnull = openDevNull();
-        defer if (devnull) |fd| closeFd(fd);
-
         const code = spawn.spawnAndWait(self.allocator, .{
             .argv = &.{ pantry_bin, "shell:route", project_root },
-            .stdout_fd = devnull,
-            .stderr_fd = devnull,
+            .stdout_ignore = true,
+            .stderr_ignore = true,
         }) catch return false;
         return code == 0;
     }
 
     fn runPantryInstall(self: *PantryManager, pantry_bin: []const u8, project_root: []const u8) i32 {
         // Stream live install progress to stderr so interactive users see progress
-        // while stdout of `den --pantry -c '...'` stays uncorrupted.
-        const stdout_target: ?@import("../utils/process.zig").FileHandle = if (comptime builtin.os.tag == .windows)
-            null
-        else
-            std.posix.STDERR_FILENO;
-
+        // while stdout of `den --pantry -c '...'` stays uncorrupted (on POSIX & Windows).
         return spawn.spawnAndWait(self.allocator, .{
             .argv = &.{ pantry_bin, "install" },
             .cwd = project_root,
-            .stdout_fd = stdout_target,
+            .stdout_to_stderr = true,
         }) catch 1;
+    }
+
+    // =========================================================================
+    // In-memory LRU Report Cache
+    // =========================================================================
+
+    fn lookupCachedReport(
+        self: *PantryManager,
+        project_root: []const u8,
+        dep_file: []const u8,
+        dep_stamp: FileStamp,
+        lock_stamp: FileStamp,
+        bin_dir_mtime: i128,
+    ) ?*CachedReport {
+        for (self.report_cache.items) |*entry| {
+            if (!std.mem.eql(u8, entry.project_root, project_root)) continue;
+            if (!std.mem.eql(u8, entry.dep_file, dep_file)) continue;
+            if (entry.dep_stamp.exists != dep_stamp.exists or
+                entry.dep_stamp.mtime != dep_stamp.mtime or
+                entry.dep_stamp.size != dep_stamp.size) continue;
+            if (entry.lock_stamp.exists != lock_stamp.exists or
+                entry.lock_stamp.mtime != lock_stamp.mtime) continue;
+            if (entry.bin_dir_mtime != bin_dir_mtime) continue;
+
+            // Verify all cached project-local dirs still exist on disk
+            var all_exist = true;
+            for (entry.path) |dir| {
+                if (dir.len > 0 and isInsideProject(dir, project_root) and !pathIsDirectory(dir)) {
+                    all_exist = false;
+                    break;
+                }
+            }
+            if (!all_exist) continue;
+
+            self.report_cache_seq += 1;
+            entry.last_used_seq = self.report_cache_seq;
+            return entry;
+        }
+        return null;
+    }
+
+    fn storeCachedReport(
+        self: *PantryManager,
+        project_root: []const u8,
+        dep_file: []const u8,
+        dep_stamp: FileStamp,
+        lock_stamp: FileStamp,
+        bin_dir_mtime: i128,
+        rep: JsonEnvReport,
+    ) void {
+        self.report_cache_seq += 1;
+        const fresh = CachedReport.fromReport(
+            self.allocator,
+            project_root,
+            dep_file,
+            dep_stamp,
+            lock_stamp,
+            bin_dir_mtime,
+            rep,
+            self.report_cache_seq,
+        ) catch return;
+
+        // Replace existing entry for the same project_root if present
+        for (self.report_cache.items) |*entry| {
+            if (std.mem.eql(u8, entry.project_root, project_root)) {
+                entry.deinit(self.allocator);
+                entry.* = fresh;
+                return;
+            }
+        }
+
+        // Evict least-recently-used entry if at capacity
+        if (self.report_cache.items.len >= max_report_cache_entries) {
+            var oldest_idx: usize = 0;
+            var oldest_seq = self.report_cache.items[0].last_used_seq;
+            for (self.report_cache.items[1..], 1..) |entry, i| {
+                if (entry.last_used_seq < oldest_seq) {
+                    oldest_seq = entry.last_used_seq;
+                    oldest_idx = i;
+                }
+            }
+            self.report_cache.items[oldest_idx].deinit(self.allocator);
+            self.report_cache.items[oldest_idx] = fresh;
+            return;
+        }
+
+        self.report_cache.append(self.allocator, fresh) catch {
+            var tmp = fresh;
+            tmp.deinit(self.allocator);
+        };
+    }
+
+    fn clearReportCache(self: *PantryManager) void {
+        for (self.report_cache.items) |*entry| {
+            entry.deinit(self.allocator);
+        }
+        self.report_cache.clearRetainingCapacity();
     }
 
     // =========================================================================
@@ -751,7 +1017,7 @@ pub const PantryManager = struct {
     }
 
     fn globalBinDirPath(self: *const PantryManager, shell: *Shell) ?[]u8 {
-        const home = shell.environment.get("HOME") orelse return null;
+        const home = getHomeDir(shell) orelse return null;
         if (home.len == 0) return null;
         return std.fmt.allocPrint(self.allocator, "{s}/.local/share/pantry/global/bin", .{home}) catch null;
     }
@@ -767,7 +1033,10 @@ pub const PantryManager = struct {
         const lock_stamp = statProjectLock(self.allocator, proj);
         if (lock_stamp.mtime != self.active_lock_mtime) return false;
 
-        // Ensure at least one previously added bin dir still exists (catches `rm -rf pantry`)
+        const bin_mtime = statProjectBinDir(self.allocator, proj).mtime;
+        if (bin_mtime != self.active_bin_dir_mtime) return false;
+
+        // Ensure all previously added bin dirs still exist (catches `rm -rf pantry`)
         for (self.added_path_entries.items) |dir| {
             if (!pathIsDirectory(dir)) return false;
         }
@@ -814,6 +1083,7 @@ pub const PantryManager = struct {
         self.active_dep_mtime = 0;
         self.active_dep_size = 0;
         self.active_lock_mtime = 0;
+        self.active_bin_dir_mtime = 0;
 
         for (self.active_deps.items) |d| self.allocator.free(d);
         self.active_deps.clearRetainingCapacity();
@@ -836,6 +1106,7 @@ pub const PantryManager = struct {
         const owned = self.allocator.dupe(u8, cwd) catch return;
         if (self.last_checked_cwd) |old| self.allocator.free(old);
         self.last_checked_cwd = owned;
+        self.last_checked_cwd_mtime = statDirPath(cwd).mtime;
     }
 
     fn clearLastCheckedCwd(self: *PantryManager) void {
@@ -843,6 +1114,7 @@ pub const PantryManager = struct {
             self.allocator.free(old);
             self.last_checked_cwd = null;
         }
+        self.last_checked_cwd_mtime = 0;
     }
 
     fn setFailedInstallMemo(self: *PantryManager, key: []const u8) void {
@@ -903,11 +1175,16 @@ pub fn parseBoolEnv(raw: []const u8) ?bool {
 }
 
 /// True if `cwd` is `project_root` or a subdirectory beneath it.
-/// Distinguishes `/srv/app` from `/srv/app2`.
+/// Distinguishes `/srv/app` from `/srv/app2` and handles POSIX `/` and Windows `C:\`.
 pub fn isInsideProject(cwd: []const u8, project_root: []const u8) bool {
     if (project_root.len == 0) return false;
     if (std.mem.eql(u8, cwd, project_root)) return true;
     if (std.mem.eql(u8, project_root, "/")) return cwd.len > 0 and cwd[0] == '/';
+    if (project_root.len == 3 and project_root[1] == ':' and (project_root[2] == '\\' or project_root[2] == '/')) {
+        return cwd.len >= 3 and
+            std.ascii.toLower(cwd[0]) == std.ascii.toLower(project_root[0]) and
+            cwd[1] == ':' and (cwd[2] == '\\' or cwd[2] == '/');
+    }
     return cwd.len > project_root.len and
         std.mem.startsWith(u8, cwd, project_root) and
         (cwd[project_root.len] == '/' or cwd[project_root.len] == '\\');
@@ -1201,10 +1478,33 @@ fn isExecutableFile(path: []const u8) bool {
     }
 }
 
+fn getHomeDir(shell: *const Shell) ?[]const u8 {
+    if (shell.environment.get("HOME")) |h| {
+        if (h.len > 0) return h;
+    }
+    if (comptime builtin.os.tag == .windows) {
+        if (shell.environment.get("USERPROFILE")) |p| {
+            if (p.len > 0) return p;
+        }
+    }
+    return null;
+}
+
 fn statFilePath(path: []const u8) FileStamp {
     const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch return .{};
     defer file.close(std.Options.debug_io);
     const st = file.stat(std.Options.debug_io) catch return .{};
+    return .{
+        .mtime = st.mtime.nanoseconds,
+        .size = st.size,
+        .exists = true,
+    };
+}
+
+fn statDirPath(path: []const u8) FileStamp {
+    var dir = std.Io.Dir.cwd().openDir(std.Options.debug_io, path, .{}) catch return .{};
+    defer dir.close(std.Options.debug_io);
+    const st = dir.stat(std.Options.debug_io) catch return .{};
     return .{
         .mtime = st.mtime.nanoseconds,
         .size = st.size,
@@ -1218,23 +1518,16 @@ fn statProjectLock(allocator: std.mem.Allocator, project_root: []const u8) FileS
     return statFilePath(lock_path);
 }
 
+fn statProjectBinDir(allocator: std.mem.Allocator, project_root: []const u8) FileStamp {
+    const bin_path = std.fmt.allocPrint(allocator, "{s}/pantry/.bin", .{project_root}) catch return .{};
+    defer allocator.free(bin_path);
+    return statDirPath(bin_path);
+}
+
 fn readFileUpTo(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ?[]u8 {
     const file = std.Io.Dir.cwd().openFile(std.Options.debug_io, path, .{}) catch return null;
     defer file.close(std.Options.debug_io);
     return IO.readFileAlloc(allocator, file, max_bytes) catch null;
-}
-
-fn openDevNull() ?@import("../utils/process.zig").FileHandle {
-    if (comptime builtin.os.tag == .windows) return null;
-    const fd = std.c.open("/dev/null", .{ .ACCMODE = .RDWR }, @as(std.c.mode_t, 0));
-    if (fd < 0) return null;
-    return fd;
-}
-
-fn closeFd(fd: @import("../utils/process.zig").FileHandle) void {
-    if (comptime builtin.os.tag != .windows) {
-        _ = std.c.close(fd);
-    }
 }
 
 // =============================================================================
@@ -1262,6 +1555,57 @@ test "isInsideProject distinguishes subdirectories from sibling prefixes" {
     try testing.expect(!isInsideProject("/srv/app2", "/srv/app"));
     try testing.expect(!isInsideProject("/srv", "/srv/app"));
     try testing.expect(!isInsideProject("/srv/app", ""));
+    // Windows drive roots and backslash separators
+    try testing.expect(isInsideProject("C:\\work\\proj", "C:\\"));
+    try testing.expect(isInsideProject("c:\\work\\proj", "C:\\"));
+    try testing.expect(!isInsideProject("D:\\work", "C:\\"));
+    try testing.expect(isInsideProject("C:\\app\\sub", "C:\\app"));
+    try testing.expect(!isInsideProject("C:\\app2", "C:\\app"));
+}
+
+test "PantryManager LRU report cache hits, invalidates on stamp change, and evicts oldest" {
+    const allocator = testing.allocator;
+    var env = std.StringHashMap([]const u8).init(allocator);
+    defer env.deinit();
+
+    var pm = PantryManager.init(allocator, .{ .enabled = true }, null, &env);
+    defer pm.deinit();
+
+    const stamp1 = FileStamp{ .mtime = 100, .size = 42, .exists = true };
+    const lock1 = FileStamp{ .mtime = 200, .size = 10, .exists = true };
+    const rep = JsonEnvReport{
+        .ok = true,
+        .root = "/tmp/p0",
+        .env = "/tmp/env0",
+        .path = &.{},
+        .library_path_variable = "DYLD_LIBRARY_PATH",
+        .library_path = &.{},
+        .dependencies = &.{"jq 1.7"},
+        .env_vars = &.{.{ .key = "FOO", .value = "bar" }},
+    };
+
+    // Fill cache to capacity + 1 to exercise LRU eviction
+    var i: usize = 0;
+    while (i < max_report_cache_entries + 1) : (i += 1) {
+        var root_buf: [32]u8 = undefined;
+        var dep_buf: [48]u8 = undefined;
+        const root = try std.fmt.bufPrint(&root_buf, "/tmp/p{d}", .{i});
+        const dep = try std.fmt.bufPrint(&dep_buf, "/tmp/p{d}/deps.yaml", .{i});
+        pm.storeCachedReport(root, dep, stamp1, lock1, 300, rep);
+    }
+
+    try testing.expectEqual(max_report_cache_entries, pm.report_cache.items.len);
+    // p0 was evicted as least recently used
+    try testing.expect(pm.lookupCachedReport("/tmp/p0", "/tmp/p0/deps.yaml", stamp1, lock1, 300) == null);
+    // p1 hits with exact stamps
+    const hit = pm.lookupCachedReport("/tmp/p1", "/tmp/p1/deps.yaml", stamp1, lock1, 300);
+    try testing.expect(hit != null);
+    try testing.expectEqualStrings("FOO", hit.?.env_vars[0].key);
+    try testing.expectEqualStrings("bar", hit.?.env_vars[0].value);
+    // Stale manifest mtime, lock mtime, or bin dir mtime misses
+    try testing.expect(pm.lookupCachedReport("/tmp/p1", "/tmp/p1/deps.yaml", .{ .mtime = 101, .size = 42, .exists = true }, lock1, 300) == null);
+    try testing.expect(pm.lookupCachedReport("/tmp/p1", "/tmp/p1/deps.yaml", stamp1, .{ .mtime = 201, .size = 10, .exists = true }, 300) == null);
+    try testing.expect(pm.lookupCachedReport("/tmp/p1", "/tmp/p1/deps.yaml", stamp1, lock1, 301) == null);
 }
 
 test "prependPathEntries and removePathEntries preserve user PATH edits" {

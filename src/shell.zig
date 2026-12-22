@@ -1258,6 +1258,7 @@ pub const Shell = struct {
             // after it. Interactive only, since a script has no prompt to hook.
             if (self.is_interactive) {
                 dir_hooks.runDirectoryHooks(self);
+                self.pantry.onBeforePrompt(self);
                 dir_hooks.runPrecmdHooks(self);
             }
 
