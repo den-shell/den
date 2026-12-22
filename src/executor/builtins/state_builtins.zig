@@ -191,6 +191,12 @@ pub fn bookmark(ctx: *BuiltinContext, command: *types.ParsedCommand) !i32 {
                 return 1;
             }
         }
+        var new_cwd_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        if (std.c.getcwd(&new_cwd_buf, new_cwd_buf.len)) |result| {
+            const new_cwd = std.mem.sliceTo(@as([*:0]u8, @ptrCast(result)), 0);
+            ctx.setEnv("PWD", new_cwd) catch {};
+        }
+        if (ctx.shell) |s| s.onDirectoryChanged();
         try IO.print("{s}\n", .{path});
     } else {
         try IO.eprint("den: bookmark: '{s}' not found\n", .{name});

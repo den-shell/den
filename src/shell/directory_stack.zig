@@ -48,6 +48,8 @@ fn updatePwdEnv(shell: *Shell, old_cwd: []const u8) void {
             gop_pwd.value_ptr.* = shell.allocator.dupe(u8, new_cwd) catch return;
         }
     }
+
+    shell.onDirectoryChanged();
 }
 
 /// Builtin: pushd - push directory onto stack and cd

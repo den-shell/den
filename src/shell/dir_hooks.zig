@@ -75,6 +75,8 @@ pub fn runDirectoryHooks(self: *Shell) void {
     in_hook = true;
     defer in_hook = false;
 
+    self.pantry.onDirectoryChange(self);
+
     callFunction(self, "chpwd");
     callFunctionList(self, "chpwd_functions");
 }

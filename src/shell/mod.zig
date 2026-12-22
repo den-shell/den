@@ -128,6 +128,10 @@ pub const builtinAi = ai_builtin.builtinAi;
 pub const wasm_builtin = @import("wasm_builtin.zig");
 pub const builtinWasm = wasm_builtin.builtinWasm;
 
+// Re-export optional Pantry integration control builtin
+pub const pantry_builtin = @import("pantry_builtin.zig");
+pub const builtinPantryEnv = pantry_builtin.builtinPantryEnv;
+
 // Re-export process builtin functions
 pub const builtinExec = process_builtins.builtinExec;
 pub const builtinKill = process_builtins.builtinKill;

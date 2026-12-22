@@ -17,6 +17,9 @@ fn updatePwdEnvCtx(ctx: *BuiltinContext, old_cwd: []const u8) void {
         const new_cwd = std.mem.sliceTo(@as([*:0]u8, @ptrCast(result)), 0);
         ctx.setEnv("PWD", new_cwd) catch {};
     }
+    if (ctx.hasShell()) {
+        if (ctx.getShell()) |s| s.onDirectoryChanged() else |_| {}
+    }
 }
 
 /// Directory stack builtins: pushd, popd, dirs

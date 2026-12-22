@@ -174,6 +174,7 @@ const compound_exec = @import("shell/compound_execution.zig");
 const compound_parser = @import("parser/compound.zig");
 const dir_hooks = @import("shell/dir_hooks.zig");
 const autoload_builtin = @import("shell/autoload_builtin.zig");
+const pantry_mod = @import("pantry/mod.zig");
 const build_options = @import("build_options");
 const upgrade = @import("upgrade.zig");
 
@@ -276,6 +277,8 @@ pub const StartupMode = struct {
     login: bool = false,
     /// Reading commands from a terminal, or forced with -i/--interactive.
     interactive: bool = false,
+    /// Optional CLI override for Pantry integration (`--pantry` / `--no-pantry`).
+    pantry_override: ?bool = null,
 };
 
 pub const Shell = struct {
@@ -429,6 +432,8 @@ pub const Shell = struct {
     // Background update check notification tracking (interactive sessions only)
     update_notified: bool = false,
     seen_update_gen: u64 = 0,
+    // Optional native Pantry environment & system-dep manager
+    pantry: pantry_mod.PantryManager,
 
     const MultilineMode = enum {
         none,
@@ -784,6 +789,12 @@ pub const Shell = struct {
             .user_widgets = .empty,
             .zstyles = .{},
             .autoloads = std.StringHashMap(void).init(allocator),
+            .pantry = pantry_mod.PantryManager.init(
+                allocator,
+                config.pantry,
+                if (startup_mode) |m| m.pantry_override else null,
+                &env,
+            ),
         };
 
         // Determine interactivity: respect explicit non-interactive mode (-c / script)
@@ -923,6 +934,9 @@ pub const Shell = struct {
             self.allocator.free(w.func);
         }
         self.user_widgets.deinit(self.allocator);
+
+        // Clean up Pantry integration state
+        self.pantry.deinit();
 
         // Clean up the directory recorded for the chpwd hooks
         dir_hooks.reset(self);
@@ -3807,6 +3821,11 @@ pub const Shell = struct {
         }
     }
 
+    /// Notify native directory-change integrations (such as optional Pantry auto-management).
+    pub fn onDirectoryChanged(self: *Shell) void {
+        self.pantry.onDirectoryChange(self);
+    }
+
     /// Check if config file has changed and reload if needed (hot-reload)
     pub fn checkConfigHotReload(self: *Shell) void {
         // Only check if hot-reload is enabled in config
@@ -3847,6 +3866,9 @@ pub const Shell = struct {
             // the config file stays until `bindkey -r` or a restart -- the same
             // way aliases already behave.
             self.loadKeybindingsFromConfig() catch {};
+
+            // Update optional Pantry integration config
+            self.pantry.applyConfig(self, result.config.pantry);
 
             // Notify user (only in interactive mode)
             if (self.is_interactive) {

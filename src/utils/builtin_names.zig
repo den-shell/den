@@ -51,7 +51,7 @@ pub const all = [_][]const u8{
     "shopt",        "caller",      "enable",       "setopt",       "unsetopt",
     "ai",           "wasm",        "bindkey",      "zle",          "zstyle",
     "add-zsh-hook", "compinit",    "bashcompinit", "compdef",      "zmodload",
-    "emulate",      "is-at-least", "autoload",
+    "emulate",      "is-at-least", "autoload",     "pantry-env",
 };
 
 /// Whether `name` is a builtin.

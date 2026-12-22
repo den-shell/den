@@ -52,6 +52,7 @@ pub const CliArgs = struct {
     restricted: bool = false, // Start in restricted mode (invoked as rden)
     login: bool = false, // -l/--login, or argv[0] beginning with `-`
     want_interactive: bool = false, // -i/--interactive, forcing the rc even with -c
+    pantry_override: ?bool = null, // --pantry / --no-pantry session override
     // Ownership tracking: the heap-allocated argv slice (args may be a sub-slice of this)
     // and the process args iterator whose backing memory those slices borrow.
     _owned_argv: ?[]const []const u8 = null,
@@ -132,6 +133,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
     var norc: bool = false;
     var login: bool = false;
     var want_interactive: bool = false;
+    var pantry_override: ?bool = null;
     var remaining_list = std.ArrayList([]const u8).empty;
     errdefer remaining_list.deinit(allocator);
     var i: usize = 0;
@@ -165,6 +167,14 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
         } else if (std.mem.eql(u8, arg, "--norc")) {
             // Skip loading configuration files
             norc = true;
+            i += 1;
+            continue;
+        } else if (std.mem.eql(u8, arg, "--pantry")) {
+            pantry_override = true;
+            i += 1;
+            continue;
+        } else if (std.mem.eql(u8, arg, "--no-pantry")) {
+            pantry_override = false;
             i += 1;
             continue;
         } else if (std.mem.eql(u8, arg, "-l") or std.mem.eql(u8, arg, "--login")) {
@@ -207,6 +217,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
             .restricted = restricted_from_argv0,
             .login = login or login_from_argv0,
             .want_interactive = want_interactive,
+            .pantry_override = pantry_override,
             ._args_iter = args,
         };
     }
@@ -224,6 +235,7 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
         .restricted = restricted_from_argv0,
         .login = login or login_from_argv0,
         .want_interactive = want_interactive,
+        .pantry_override = pantry_override,
         ._owned_argv = remaining_argv,
         ._args_iter = args,
     };
@@ -287,8 +299,8 @@ pub fn execute(cli_args: CliArgs) !u8 {
     // and signaling the shell to use defaults only
     const effective_config_path = if (cli_args.norc) null else cli_args.config_path;
     switch (cli_args.command) {
-        .interactive, .shell => return runInteractiveShell(cli_args.allocator, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = true }),
-        .exec => return execCommand(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
+        .interactive, .shell => return runInteractiveShell(cli_args.allocator, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = true, .pantry_override = cli_args.pantry_override }),
+        .exec => return execCommand(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive, .pantry_override = cli_args.pantry_override }),
         .complete => try getCompletions(cli_args.allocator, cli_args.args),
         .completion => try generateCompletion(cli_args.allocator, cli_args.args),
         .dev_setup => try devSetup(cli_args.allocator),
@@ -299,8 +311,8 @@ pub fn execute(cli_args: CliArgs) !u8 {
         .import_zsh => try import_zsh.run(cli_args.allocator, cli_args.args),
         .version => try showVersion(cli_args.allocator),
         .help => try showHelp(),
-        .script => return runScript(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
-        .command_string => return runCommandString(cli_args.allocator, cli_args.args, effective_config_path, cli_args.json_output, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive }),
+        .script => return runScript(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive, .pantry_override = cli_args.pantry_override }),
+        .command_string => return runCommandString(cli_args.allocator, cli_args.args, effective_config_path, cli_args.json_output, cli_args.norc, cli_args.restricted, .{ .login = cli_args.login, .interactive = cli_args.want_interactive, .pantry_override = cli_args.pantry_override }),
         .lsp => try runLspServer(cli_args.allocator),
         .serve => try runSessionServer(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc),
         .connect => try runSessionClient(cli_args.args),
@@ -432,6 +444,7 @@ fn runInteractiveShell(allocator: std.mem.Allocator, config_path: ?[]const u8, n
 
     // ~/.denenv, then ~/.denprofile for a login shell, then ~/.denrc.
     if (!norc) den_shell.sourceStartupFiles(mode);
+    den_shell.pantry.onStartup(den_shell);
 
     try den_shell.run();
     return @truncate(@as(u32, @bitCast(den_shell.last_exit_code)));
@@ -463,6 +476,7 @@ fn execCommand(allocator: std.mem.Allocator, args: []const []const u8, config_pa
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
     // for a login shell, ~/.denrc only when -i asked for an interactive shell.
     if (!norc) den_shell.sourceStartupFiles(mode);
+    den_shell.pantry.onStartup(den_shell);
 
     // Execute the command
     den_shell.executeCommand(command) catch |err| {
@@ -776,6 +790,8 @@ fn showHelp() !void {
         \\  -c <command>              Execute command string
         \\  --config <path>           Use custom config file
         \\  --norc                    Skip loading configuration files
+        \\  --pantry                  Enable Pantry auto-management for this session
+        \\  --no-pantry               Disable Pantry auto-management for this session
         \\  --json                    Output results in JSON format (with -c)
         \\  --lsp                     Start Language Server Protocol server
         \\
@@ -817,6 +833,7 @@ fn runScript(allocator: std.mem.Allocator, args: []const []const u8, config_path
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
     // for a login shell, ~/.denrc only when -i asked for an interactive shell.
     if (!norc) den_shell.sourceStartupFiles(mode);
+    den_shell.pantry.onStartup(den_shell);
 
     try den_shell.runScript(script_path, "den", script_args);
     den_shell.executeExitTrap();
@@ -881,6 +898,7 @@ fn runCommandString(allocator: std.mem.Allocator, args: []const []const u8, conf
     // Startup files, before the command runs: ~/.denenv always, ~/.denprofile
     // for a login shell, ~/.denrc only when -i asked for an interactive shell.
     if (!norc) den_shell.sourceStartupFiles(mode);
+    den_shell.pantry.onStartup(den_shell);
 
     // If multi-line, process line-by-line using script-style execution
     if (std.mem.indexOfScalar(u8, command, '\n') != null) {

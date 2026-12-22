@@ -110,6 +110,9 @@ pub fn cd(ctx: *BuiltinContext, command: *types.ParsedCommand) !i32 {
             const new_cwd = std.mem.sliceTo(@as([*:0]u8, @ptrCast(result)), 0);
             try ctx.setEnv("PWD", new_cwd);
         }
+        if (ctx.hasShell()) {
+            if (ctx.getShell()) |s| s.onDirectoryChanged() else |_| {}
+        }
         return 0;
     } else {
         // If relative path and CDPATH is set, try CDPATH directories
@@ -144,6 +147,9 @@ pub fn cd(ctx: *BuiltinContext, command: *types.ParsedCommand) !i32 {
                         if (std.c.getcwd(&new_cdpath_cwd_buf, new_cdpath_cwd_buf.len)) |cdpath_result| {
                             const new_cdpath_cwd = std.mem.sliceTo(@as([*:0]u8, @ptrCast(cdpath_result)), 0);
                             try ctx.setEnv("PWD", new_cdpath_cwd);
+                        }
+                        if (ctx.hasShell()) {
+                            if (ctx.getShell()) |s| s.onDirectoryChanged() else |_| {}
                         }
                         return 0;
                     } else {
