@@ -12,6 +12,7 @@ fn eprint(comptime fmt: []const u8, args: anytype) void {
 const LspServer = @import("lsp/server.zig").LspServer;
 const function_definition = @import("shell/function_definition.zig");
 const net_session = @import("net/session.zig");
+const daemon_client = @import("net/daemon_client.zig");
 const build_options = @import("build_options");
 const upgrade = @import("upgrade.zig");
 const import_zsh = @import("import_zsh.zig");
@@ -40,6 +41,7 @@ pub const Command = enum {
     lsp, // Start LSP server for IDE integration
     serve, // Start a distributed shell session server (--serve [addr])
     connect, // Connect to a remote shell session (--connect addr)
+    session, // Manage persistent dend PTY + libghostty-vt sessions (den session ...)
 };
 
 pub const CliArgs = struct {
@@ -285,6 +287,9 @@ pub fn parseArgs(allocator: std.mem.Allocator, process_args: std.process.Args) !
     } else if (std.mem.eql(u8, first_arg, "--connect")) {
         result.command = .connect;
         result.args = sub_args;
+    } else if (std.mem.eql(u8, first_arg, "session")) {
+        result.command = .session;
+        result.args = sub_args;
     } else if (std.mem.eql(u8, first_arg, "-c")) {
         result.command = .command_string;
         result.args = sub_args;
@@ -316,6 +321,7 @@ pub fn execute(cli_args: CliArgs) !u8 {
         .lsp => try runLspServer(cli_args.allocator),
         .serve => try runSessionServer(cli_args.allocator, cli_args.args, effective_config_path, cli_args.norc),
         .connect => try runSessionClient(cli_args.args),
+        .session => return daemon_client.runCli(cli_args.allocator, cli_args.args),
     }
     return 0;
 }
@@ -780,6 +786,7 @@ fn showHelp() !void {
         \\  den set-shell             Set as default shell
         \\  den uninstall             Remove wrapper
         \\  den upgrade [--check]     Check for or install the latest GitHub release
+        \\  den session <cmd>         Manage persistent PTY + libghostty-vt sessions (dend)
         \\  den version               Show version
         \\  den help                  Show this help
         \\  den <script>              Execute script file

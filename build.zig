@@ -1471,4 +1471,66 @@ pub fn build(b: *std.Build) void {
     const run_ansi_example = b.addRunArtifact(ansi_example);
     const ansi_example_step = b.step("example-ansi", "Run ANSI/Terminal example");
     ansi_example_step.dependOn(&run_ansi_example.step);
+
+    // ==================== libghostty-vt Integration (Lazy) ====================
+    // Kept lazy so default `zig build` / `zig build release-target` never pulls
+    // libghostty-vt into the lean `den` shell binary (~1.9 MB, ~2.4 ms start).
+    const vt_test_step = b.step("test-vt", "Run libghostty-vt virtual-terminal editor & prompt tests");
+    const dend_step = b.step("dend", "Build dend persistent PTY + libghostty-vt session daemon");
+    if (b.lazyDependency("ghostty", .{
+        .target = target,
+        .optimize = optimize,
+        .@"emit-lib-vt" = true,
+        .@"emit-exe" = false,
+        .@"emit-docs" = false,
+        .@"emit-themes" = false,
+        .@"emit-terminfo" = false,
+        .@"emit-termcap" = false,
+        .i18n = false,
+        .simd = false,
+    })) |ghostty_dep| {
+        const ghostty_vt_mod = ghostty_dep.module("ghostty-vt");
+
+        const vt_test_mod = b.createModule(.{
+            .root_source_file = b.path("src/test_vt_root.zig"),
+            .target = target,
+            .optimize = optimize,
+        });
+        vt_test_mod.link_libc = true;
+        vt_test_mod.addImport("ghostty-vt", ghostty_vt_mod);
+        vt_test_mod.addImport("compat", compat_module);
+        vt_test_mod.addImport("zunic", unicode);
+        vt_test_mod.addImport("windows_compat", windows_compat_module);
+
+        const vt_tests = b.addTest(.{
+            .name = "vt-editor-tests",
+            .root_module = vt_test_mod,
+        });
+        const run_vt_tests = b.addRunArtifact(vt_tests);
+        vt_test_step.dependOn(&run_vt_tests.step);
+
+        // `dend` persistent PTY + libghostty-vt session daemon (separate lean binary)
+        const dend_mod = b.createModule(.{
+            .root_source_file = b.path("src/dend_main.zig"),
+            .target = target,
+            .optimize = optimize,
+            .strip = strip,
+            .unwind_tables = if (omit_unwind) .none else null,
+            .omit_frame_pointer = if (omit_unwind) true else null,
+        });
+        dend_mod.link_libc = true;
+        dend_mod.addImport("ghostty-vt", ghostty_vt_mod);
+
+        const dend_exe = b.addExecutable(.{
+            .name = "dend",
+            .root_module = dend_mod,
+        });
+        if (is_release) {
+            dend_exe.link_gc_sections = true;
+            dend_exe.discard_local_symbols = true;
+            dend_exe.dead_strip_dylibs = true;
+        }
+        const install_dend = b.addInstallArtifact(dend_exe, .{});
+        dend_step.dependOn(&install_dend.step);
+    }
 }

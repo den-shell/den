@@ -2502,8 +2502,6 @@ pub const Server = struct {
 
     fn countClients(self: *const Server, id: []const u8) usize {
         var count: usize = 0;
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (!c.closed and c.findSub(id) != null) count += 1;
         }

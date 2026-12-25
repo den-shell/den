@@ -9,6 +9,11 @@
             .url = "https://github.com/vrypan/zunic/archive/refs/tags/v0.6.0.tar.gz",
             .hash = "zunic-0.6.0-yeyUTUrSAAEkT3DVzicXLRWNsVJ7-OllC7DtB_8Fu6XE",
         },
+        .ghostty = .{
+            .url = "https://github.com/ghostty-org/ghostty/archive/refs/tags/vt-1.1.0.tar.gz",
+            .hash = "ghostty-1.4.1-dev-5UdBC9VIsAXr_WTePhvqdPvkznxtDut6pE0flQdofJ-u",
+            .lazy = true,
+        },
     },
     .minimum_zig_version = "0.17.1",
     .fingerprint = 0x21f6953b2c78079,
