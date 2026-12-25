@@ -1575,8 +1575,6 @@ pub const Server = struct {
                     return;
                 };
                 defer self.allocator.free(canonical_id);
-                for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-                self.pending_prompts.deinit(self.allocator);
                 for (self.clients.items) |c| {
                     _ = c.unsubscribe(self.allocator, canonical_id);
                 }
@@ -1615,8 +1613,6 @@ pub const Server = struct {
                     self.allocator.free(rid);
                     break;
                 };
-                for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-                self.pending_prompts.deinit(self.allocator);
                 for (self.clients.items) |c| {
                     _ = c.unsubscribe(self.allocator, rid);
                 }
@@ -2037,8 +2033,6 @@ pub const Server = struct {
 
     fn broadcastRawOutput(self: *Server, pane: *const Pane, data: []const u8) void {
         var has_vt_sub = false;
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.findSub(pane.id)) |sub| {
                 if (sub.format == .vt) {
@@ -2062,8 +2056,6 @@ pub const Server = struct {
         out.appendSlice(self.allocator, b64) catch return;
         out.appendSlice(self.allocator, "\"}\n") catch return;
 
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.findSub(pane.id)) |sub| {
                 if (sub.format == .vt) c.enqueue(self.allocator, out.items);
@@ -2210,8 +2202,6 @@ pub const Server = struct {
         //    (preserves DOM text selection on unchanged rows & cuts bandwidth 5-10x!).
         for ([_]bool{ false, true }, 0..) |unwrap, ui| {
             var any_diff_sub = false;
-            for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-            self.pending_prompts.deinit(self.allocator);
             for (self.clients.items) |c| {
                 if (c.findSub(pane.id)) |sub| {
                     if (sub.format == .html and sub.diff and sub.unwrap == unwrap) {
@@ -2270,8 +2260,6 @@ pub const Server = struct {
             proto.appendSessionMetaJson(&out, self.allocator, pane.meta(self.countClients(pane.id))) catch continue;
             out.appendSlice(self.allocator, "}\n") catch continue;
 
-            for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-            self.pending_prompts.deinit(self.allocator);
             for (self.clients.items) |c| {
                 if (c.findSub(pane.id)) |sub| {
                     if (sub.format == .html and sub.diff and sub.unwrap == unwrap) {
@@ -2292,8 +2280,6 @@ pub const Server = struct {
 
         for (variants, 0..) |v, vi| {
             var any_sub = false;
-            for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-            self.pending_prompts.deinit(self.allocator);
             for (self.clients.items) |c| {
                 if (c.findSub(pane.id)) |sub| {
                     if (sub.format == v.fmt and sub.unwrap == v.unwrap and !sub.diff) {
@@ -2329,8 +2315,6 @@ pub const Server = struct {
             const payload = self.wrapRenderedFrameAlloc(pane, v.fmt, rendered, "frame") catch continue;
             defer self.allocator.free(payload);
 
-            for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-            self.pending_prompts.deinit(self.allocator);
             for (self.clients.items) |c| {
                 if (c.findSub(pane.id)) |sub| {
                     if (sub.format == v.fmt and sub.unwrap == v.unwrap and !sub.diff) {
@@ -2405,8 +2389,6 @@ pub const Server = struct {
         const cnt = std.fmt.bufPrint(&buf, ",\"count\":{d}}}\n", .{pane.vt.bell_count}) catch return;
         out.appendSlice(self.allocator, cnt) catch return;
 
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.authenticated and (c.wants_events or c.findSub(pane.id) != null)) {
                 c.enqueue(self.allocator, out.items);
@@ -2425,8 +2407,6 @@ pub const Server = struct {
         proto.appendJsonString(&out, self.allocator, body) catch return;
         out.appendSlice(self.allocator, "}\n") catch return;
 
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.authenticated and (c.wants_events or c.findSub(pane.id) != null)) {
                 c.enqueue(self.allocator, out.items);
@@ -2443,8 +2423,6 @@ pub const Server = struct {
         proto.appendJsonString(&out, self.allocator, text) catch return;
         out.appendSlice(self.allocator, "}\n") catch return;
 
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.authenticated and c.findSub(pane.id) != null) {
                 c.enqueue(self.allocator, out.items);
@@ -2461,8 +2439,6 @@ pub const Server = struct {
         proto.appendSessionMetaJson(&out, self.allocator, pane.meta(self.countClients(pane.id))) catch return;
         out.appendSlice(self.allocator, "}\n") catch return;
 
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.authenticated) c.enqueue(self.allocator, out.items);
         }
@@ -2477,8 +2453,6 @@ pub const Server = struct {
         const code_str = std.fmt.bufPrint(&buf, ",\"exit_code\":{d}}}\n", .{pane.pty.exit_code orelse 0}) catch return;
         out.appendSlice(self.allocator, code_str) catch return;
 
-        for (self.pending_prompts.items) |pp| self.allocator.free(pp.id);
-        self.pending_prompts.deinit(self.allocator);
         for (self.clients.items) |c| {
             if (c.authenticated) c.enqueue(self.allocator, out.items);
         }
