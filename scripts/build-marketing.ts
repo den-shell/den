@@ -168,56 +168,67 @@ const html = `<!doctype html>
         <div class="den-win">
           <div class="den-win-bar">
             <span class="win-dots" aria-hidden="true"><i></i><i></i><i></i></span>
-            <span>~/code/den · main · den 0.4.1</span>
+            <span>~/code/den · den 0.4.1</span>
             <div class="den-win-tabs" aria-hidden="true">
-              <span class="den-win-tab den-win-tab--active">Interactive</span>
-              <span class="den-win-tab">Data Pipes</span>
+              <span class="den-win-tab den-win-tab--active">s1:main</span>
+              <span class="den-win-tab">s2:build</span>
               <span class="den-win-tab">dend</span>
             </div>
           </div>
 
           <div class="den-win-grid">
             <div class="den-pane">
+              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">den</span> -v</div>
+              <div class="den-dim">Den Shell v0.4.1 (zig 0.17.1, arm64-macos)</div>
+              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">den</span> session ls</div>
+              <pre class="den-ascii-table">ID   NAME    HOST        CWD           STATE
+s1   main    local       ~/code/den    <span class="den-ok">attached</span>
+s2   build   build-box   ~/code/den    <span class="den-str">running</span>
+s3   ci      linux-musl  /srv/den      <span class="den-dim">idle</span></pre>
               <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">cat</span> package.json <span class="den-pipe">|</span> <span class="den-cmd">from</span> json <span class="den-pipe">|</span> <span class="den-cmd">get</span> scripts <span class="den-pipe">|</span> <span class="den-cmd">table</span></div>
-              <div class="den-table">
-                <span class="den-table-head">script</span><span class="den-table-head">command</span>
-                <span class="den-str">build</span><span>zig build -Doptimize=ReleaseSmall</span>
-                <span class="den-str">test</span><span>zig build test-all</span>
-                <span class="den-str">docs</span><span>bun --bun bunpress build</span>
-              </div>
-              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">ls</span> <span class="den-pipe">|</span> <span class="den-cmd">where</span> size &gt; 4096 <span class="den-pipe">|</span> <span class="den-cmd">select</span> name size <span class="den-ghost">| table</span></div>
-              <div class="den-ok">✓ 164 builtins compiled in · 0 plugin managers · 1.92 MB stripped</div>
-              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">den</span> --serve --attach build-box</div>
-              <div class="den-dim">dend daemon active · 3 live sessions mirrored across devices</div>
+              <pre class="den-ascii-table">╭──────────┬─────────────────────────────────────╮
+│ <span class="den-cmd">script</span>   │ <span class="den-cmd">command</span>                             │
+├──────────┼─────────────────────────────────────┤
+│ <span class="den-str">build</span>    │ zig build -Doptimize=ReleaseSmall   │
+│ <span class="den-str">test</span>     │ zig build test-all                  │
+│ <span class="den-str">docs</span>     │ bun --bun bunpress build            │
+╰──────────┴─────────────────────────────────────╯</pre>
+              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">den</span> session send build <span class="den-str">"zig build test-all"</span> --enter</div>
+              <div class="den-dim">sent 18 bytes -&gt; s2:build</div>
+              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-git">git:(main)</span> <span class="den-cmd">git</span> che<span class="den-ghost">ckout -b feat/dend-vt</span><span class="den-cursor" aria-hidden="true"></span></div>
             </div>
 
             <div class="den-pane">
               <div class="den-subpane">
-                <div class="den-subhead"><span>Measured · M3 Pro</span><span>hyperfine</span></div>
-                <div class="den-stat-mini"><span>Cold start</span><strong>2.4 ms</strong></div>
-                <div class="den-stat-mini"><span>External spawn</span><strong>1.0 ms</strong></div>
-                <div class="den-stat-mini"><span>Idle RSS</span><strong>2.5 MiB</strong></div>
-                <div class="den-stat-mini"><span>Binary size</span><strong>1.92 MB</strong></div>
+                <div class="den-subhead"><span>s2:build · build-box</span><span>libghostty-vt</span></div>
+                <div><span class="den-prompt">➜</span> ~/code/den <span class="den-cmd">zig</span> build test-all</div>
+                <div class="den-dim">Build Summary: 14/14 steps succeeded</div>
+                <div class="den-ok">✓ lexer, parser, builtins (318 pass)</div>
+                <div class="den-ok">✓ vt, daemon, protocol (94 pass)</div>
+                <div style="margin-top:0.2rem"><span class="den-prompt">➜</span> ~/code/den <span class="den-cmd">ls</span> -lh zig-out/bin/den</div>
+                <div class="den-str">-rwxr-xr-x 1 chris 1.9M den</div>
+                <div><span class="den-prompt">➜</span> ~/code/den <span class="den-cmd">hyperfine</span> <span class="den-str">'den -c true'</span></div>
+                <div class="den-ok">Time (mean ± σ): 2.4 ms ± 0.1 ms</div>
               </div>
               <div class="den-subpane">
-                <div class="den-subhead"><span>dend · Sessions</span><span>3 online</span></div>
-                <div class="den-host-row den-host-row--active"><span>● This Mac · den</span><span>⌘1</span></div>
-                <div class="den-host-row"><span>● Build Box · musl</span><span>⌘2</span></div>
-                <div class="den-host-row"><span>● Staging VM · ssh</span><span>⌘3</span></div>
+                <div class="den-subhead"><span>dend · daemon</span><span>unix sock</span></div>
+                <div class="den-dim"><span class="den-log-ts">[dend]</span> /tmp/dend-501.sock listening</div>
+                <div class="den-dim"><span class="den-log-ts">[dend]</span> vt 120x38 · 2 clients attached</div>
+                <div class="den-ok"><span class="den-log-ts">[dend]</span> synced s2:build -&gt; iPhone (0.3ms)</div>
               </div>
             </div>
           </div>
         </div>
 
         <div class="den-dock" aria-hidden="true">
-          <span class="den-dock-item">⌘</span>
+          <span class="den-dock-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg></span>
           <span class="den-dock-item den-dock-item--active"><img src="/images/logo.svg" alt="" width="24" height="24"></span>
-          <span class="den-dock-item">⚡</span>
-          <span class="den-dock-item">{}</span>
+          <span class="den-dock-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg></span>
+          <span class="den-dock-item"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="16 18 22 12 16 6"/><polyline points="8 6 2 12 8 18"/></svg></span>
         </div>
       </div>
 
-      <div class="hero-phone-card pane" aria-label="Den Remote Companion session synced on iPhone">
+      <div class="hero-phone-card pane" aria-label="Den Remote terminal session mirrored on iPhone via dend">
         <div class="den-iphone">
           <div class="den-iphone-screen">
             <div class="ios-statusbar" aria-hidden="true">
@@ -230,33 +241,39 @@ const html = `<!doctype html>
               <div class="ios-head-id">
                 <img src="/images/logo.svg" width="22" height="22" alt="">
                 <div>
-                  <strong>Den Remote</strong>
-                  <span><i class="ios-dot" aria-hidden="true"></i>~/code/den · dend</span>
+                  <strong>s2:build · ~/code/den</strong>
+                  <span><i class="ios-dot" aria-hidden="true"></i>build-box · dend</span>
                 </div>
               </div>
-              <span class="ios-tag">LIVE</span>
+              <span class="ios-tag">VT</span>
             </div>
 
             <div class="ios-term">
-              <div class="ios-term-card ios-term-card--hi">
-                <div><span class="den-prompt">➜</span> <span class="den-cmd">zig</span> build test-all</div>
-                <div class="den-ok">✓ All shell &amp; VT tests passed</div>
-              </div>
-              <div class="ios-term-card">
-                <div class="den-dim">MIRRORED PIPELINE</div>
-                <div><span class="den-cmd">from</span> json <span class="den-pipe">|</span> <span class="den-cmd">table</span></div>
-                <div class="den-str">build · test · docs (3 rows)</div>
-              </div>
-              <div class="ios-term-card">
-                <div class="den-dim">ACTIVE HOSTS</div>
-                <div>● This Mac · Build Box · CI</div>
-              </div>
+              <div><span class="den-prompt">➜</span> <span class="den-cmd">den</span> session ls</div>
+              <div class="den-dim">s1  main   local     <span class="den-ok">attached</span></div>
+              <div class="den-dim">s2  build  build-box <span class="den-str">running</span></div>
+              <div class="ios-term-sep"></div>
+              <div><span class="den-prompt">➜</span> <span class="den-cmd">zig</span> build test-all</div>
+              <div class="den-dim">Build Summary: 14/14 succeeded</div>
+              <div class="den-ok">✓ 412 passed · 0 failed (1.42s)</div>
+              <div class="ios-term-sep"></div>
+              <div><span class="den-prompt">➜</span> <span class="den-cmd">ls</span> -lh zig-out/bin/den</div>
+              <div class="den-str">-rwxr-xr-x  1.9M  den</div>
+              <div><span class="den-prompt">➜</span> <span class="den-cmd">hyperfine</span> <span class="den-str">'den -c true'</span></div>
+              <div class="den-ok">mean: 2.4 ms ± 0.1 ms</div>
+              <div><span class="den-prompt">➜</span> ~/code/den <span class="den-cursor" aria-hidden="true"></span></div>
             </div>
 
+            <div class="ios-cmd-pill" aria-hidden="true">
+              <span>&gt; den session send...</span>
+              <span>⌘K</span>
+            </div>
             <div class="ios-keys" aria-hidden="true">
+              <span>Esc</span>
               <span>Tab</span>
               <span>Ctrl</span>
               <span>|</span>
+              <span>↑</span>
               <span>↵</span>
             </div>
             <div class="ios-homebar" aria-hidden="true"></div>
@@ -346,17 +363,17 @@ build_release ReleaseSmall</code></pre></div>
 
         <div class="host-picker" aria-label="Den remote session picker">
           <div class="host-picker-head">
-            <span>dend · Persistent Sessions</span>
-            <span>den --serve / --connect</span>
+            <span>dend · Persistent PTY Sessions</span>
+            <span>den session ls / attach</span>
           </div>
-          <div class="host-item host-item--active"><span>● This Mac · ~/code/den</span><code>⌘1 · 0.4ms</code></div>
-          <div class="host-item"><span>● Build Box · linux-musl</span><code>⌘2 · zig build</code></div>
-          <div class="host-item"><span>● Staging VM · production</span><code>⌘3 · tailscale</code></div>
-          <div class="host-item"><span>● CI Runner · benchmarks</span><code>⌘4 · hyperfine</code></div>
+          <div class="host-item host-item--active"><span>● s1 · main (local)</span><code>~/code/den</code></div>
+          <div class="host-item"><span>● s2 · build (build-box)</span><code>zig build test-all</code></div>
+          <div class="host-item"><span>● s3 · ci (linux-musl)</span><code>/srv/den</code></div>
+          <div class="host-item"><span>● s4 · prod (tailscale)</span><code>den --connect</code></div>
         </div>
 
-        <button type="button" class="copy-cmd" data-copy="den --serve">
-          <span><span class="prompt">$</span> den --serve</span>
+        <button type="button" class="copy-cmd" data-copy="den session ls">
+          <span><span class="prompt">$</span> den session ls</span>
           <span class="copy-label">Copy</span>
         </button>
       </section>
