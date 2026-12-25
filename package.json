@@ -40,7 +40,7 @@
     "release:artifacts": "pantry release --artifacts-only",
     "publish:zig": "pantry publish --zig",
     "dev:docs": "bun --bun bunpress dev",
-    "build:docs": "bun --bun bunpress build",
+    "build:docs": "bun --bun bunpress build && bun scripts/build-marketing.ts",
     "preview:docs": "bun --bun bunpress preview",
     "deploy:docs": "bun --bun bunpress deploy"
   },

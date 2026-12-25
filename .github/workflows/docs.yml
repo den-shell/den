@@ -6,6 +6,7 @@ on:
       - main
     paths:
       - 'docs/**'
+      - 'scripts/build-marketing.ts'
       - '.config/bunpress.ts'
       - '.github/workflows/docs.yml'
       - 'package.json'
@@ -16,6 +17,7 @@ on:
       - main
     paths:
       - 'docs/**'
+      - 'scripts/build-marketing.ts'
       - '.config/bunpress.ts'
       - '.github/workflows/docs.yml'
       - 'package.json'
