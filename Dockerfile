@@ -2,7 +2,7 @@
 # Produces minimal Alpine-based image with Den Shell
 
 # Stage 1: Download binary
-FROM alpine:3.21 AS downloader
+FROM alpine:20261128 AS downloader
 
 ARG TARGETARCH
 ARG VERSION=0.2.4
@@ -27,7 +27,7 @@ RUN if [ "$TARGETARCH" = "arm64" ]; then \
     tar -xzf "${ARCHIVE}"
 
 # Stage 2: Final minimal image
-FROM alpine:3.21
+FROM alpine:20261128
 
 ARG VERSION=0.2.4
 
